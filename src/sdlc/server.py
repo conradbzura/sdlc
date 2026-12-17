@@ -8,7 +8,7 @@ from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 
-from sdlc import guides, pr_state
+from sdlc import attribution, guides, ledger, pr_state
 from sdlc import iterate as iterate_state
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -185,6 +185,21 @@ def _read_file(path: Path) -> str:
     return path.read_text()
 
 
+def _review_template(iterate: bool) -> str:
+    """Return the review-document template with its iterate spans kept or stripped.
+
+    The template is appended to every review prompt, so the fields only an
+    iterate round writes — a finding's origin, the dispositions section —
+    are fenced like the skill's iterate rules and cost a fresh round nothing.
+    """
+    return _strip_fences(
+        _read_file(REVIEW_TEMPLATE_PATH),
+        keep_rereview=True,
+        keep_iterate=iterate,
+        source="review-template.md",
+    )
+
+
 def _target_branch_directive(target: str) -> str:
     """Render the target-branch-override directive for a resolved target.
 
@@ -199,11 +214,6 @@ def _target_branch_directive(target: str) -> str:
     )
 
 
-def _metadata_path(document: str) -> str:
-    """Return the reviewed-state metadata path that sits beside ``document``."""
-    return f"{document.removesuffix('.md')}.meta.json"
-
-
 def _review_round_directives(document: str, round: int) -> list[str]:
     """Render the round directives shared by every review mode.
 
@@ -216,7 +226,7 @@ def _review_round_directives(document: str, round: int) -> list[str]:
     """
     return [
         f"\n\nReview round: {round}",
-        f"\n\nReview metadata: {_metadata_path(document)}",
+        f"\n\nReview metadata: {pr_state.metadata_path(document)}",
     ]
 
 
@@ -358,7 +368,9 @@ async def sdlc_implement(
             and appends the `Iterate mode:` directive. Only the fresh and
             feedback prompts have that section: the `implement-continue`
             prompt has none, so the flag changes nothing there, and the loop
-            escalates on receiving it.
+            escalates on receiving it. The feedback prompt also carries a
+            `Reverted remediations:` directive once the run has reverted
+            a remediation.
     """
     try:
         repo = pr_state.resolve_repo()
@@ -394,15 +406,37 @@ async def sdlc_implement(
         return "".join(parts)
     if isinstance(state, pr_state.ReviewFindings):
         skill = _skill("implement-feedback", iterate=iterate)
+        reverted = _implement_reverted_directive(state.issue_number) if iterate else ""
         return (
             f"{skill}\n---\n\nTarget: #{number}\n"
-            f"{state.disclose()}{repo_suffix}"
+            f"{state.disclose()}{reverted}{repo_suffix}"
         )
     skill = _skill("implement-continue", iterate=iterate)
     return (
         f"{skill}\n---\n\n"
         f"Target PR: #{state.pr_number} ({state.url})\n"
         f"Branch: {state.head_ref}{repo_suffix}"
+    )
+
+
+def _implement_reverted_directive(issue_number: int) -> str:
+    """Render the remediator's `Reverted remediations:` directive, or ``""``.
+
+    Read from the run's state on every call, so a `--resume` sees the same
+    reverted set: each reverted finding with the commit and subject of the
+    remediation the loop reverted, which a retry must not repeat. An
+    unreadable state, or a run with no revert, renders nothing.
+    """
+    try:
+        state = iterate_state.load(iterate_state.state_path(issue_number))
+    except ValueError:
+        return ""
+    reverts = iterate_state.reverted_remediations(state)
+    if not reverts:
+        return ""
+    return "\n\nReverted remediations: " + "; ".join(
+        f"`{r['finding']}` — {r['commit'][:7]} \"{r.get('subject', '')}\" ({r['guard']})"
+        for r in reverts
     )
 
 
@@ -493,7 +527,7 @@ def _render_rereview(
     has no round of review `<verify>` (surfaced by `load_review_findings`).
     """
     skill = review_skill(rereview=True, iterate=iterate)
-    template = _read_file(REVIEW_TEMPLATE_PATH)
+    template = _review_template(iterate)
     issue_number = None
     if paths is not None:
         slug = _paths_slug(paths)
@@ -720,9 +754,13 @@ async def sdlc_review(
             uncovered ones, as does a Composition line that cannot be read.
         iterate: Set by the `sdlc_iterate` loop only. Keeps the review
             skill's iterate spans — executing `defect` artifacts, gating
-            advisories, the Pending confirmation ledger, the clean-tree rule —
-            and appends the `Iterate mode:` directive with the run's push
-            policy. Outside it the termination predicate is unchanged.
+            advisories, the Pending confirmation ledger, the clean-tree rule,
+            origin attribution and the dispositions section — and appends the
+            `Iterate mode:` directive with the run's push policy. A re-review
+            also appends `Confirmation answers:` once the batched confirmation
+            has run, and `Reverted remediations:` once the loop has reverted a
+            remediation since the last round. Outside it the termination
+            predicate is unchanged.
     """
     if subagents is None:
         subagents = iterate_state.REVIEWERS_PER_ROLE if iterate else 1
@@ -739,7 +777,7 @@ async def sdlc_review(
     if not roles:
         roles = ["general-purpose"]
     skill = review_skill(rereview=False, iterate=iterate)
-    template = _read_file(REVIEW_TEMPLATE_PATH)
+    template = _review_template(iterate)
     roles_line = ", ".join(roles)
     if paths is not None:
         slug = _paths_slug(paths)
@@ -813,7 +851,8 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
     it reads on disk now (a malformed config raises ``ValueError``). On a
     re-review it also carries the batched confirmation's answers, read from
     the state, for the consolidator to apply to the Pending confirmation
-    ledger.
+    ledger, and the remediations reverted since the last round, so a finding
+    closed by a reverted remediation is restored to its tier.
     """
     state = None
     if issue_number is not None:
@@ -832,6 +871,17 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
             + (", ".join(f"`{i}`" for i in answers["confirmed"]) or "none")
             + "; declined "
             + (", ".join(f"`{i}`" for i in answers["declined"]) or "none")
+        )
+    reverted = iterate_state.reverted_since_last_round(state) if rereview and state else []
+    if reverted:
+        lines.append(
+            "Reverted remediations: "
+            + "; ".join(
+                f"`{r['finding']}` ({r['commit'][:7]}, {r['guard']}, regression "
+                + ", ".join(f"`{i}`" for i in r["regressions"])
+                + ")"
+                for r in reverted
+            )
         )
     return "\n".join(lines)
 
@@ -1034,6 +1084,9 @@ def _render_state(state: dict) -> str:
     if state["to_confirm"]:
         ids = ", ".join(c["id"] for c in state["to_confirm"])
         lines.append(f"Awaiting the batched confirmation: {ids}")
+    if state.get("pending_reverts"):
+        plans = ", ".join(f"{p['commit']} ({p['guard']})" for p in state["pending_reverts"])
+        lines.append(f"Reverts planned, not yet made: {plans} — sdlc_iterate_revert first")
     return "\n".join(lines)
 
 
@@ -1055,6 +1108,53 @@ def _check_report(commit: str, violations: list[iterate_state.Violation]) -> str
         f"the check. The run is escalated and its state saved; write the summary "
         f"and stop.\n{report}"
     )
+
+
+def _save(path: Path, state: dict, issue_number: int) -> str:
+    """Save the run's state, then rebuild the ledger of every review it touched.
+
+    Returns ``""``, or a ``Note:`` line when the ledger could not be written:
+    the state — what ``--resume`` reads — is saved first and stands either
+    way, and the ledger can be rebuilt from it on the next save.
+    """
+    iterate_state.save(path, state)
+    try:
+        ledger.write_all(
+            state, issue_number=issue_number, repo=Path.cwd(), state_path=path.as_posix()
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        return f"\nNote: the iterate ledger was not written: {exc}"
+    return ""
+
+
+def _record_commits(issue_number: int, state: dict, shas: list[str]) -> str:
+    """Map each checked remediation commit to the findings its trailer names, in the ledger.
+
+    Recorded now, at check time, because the finalize autosquash rewrites
+    these shas; a commit with no ``Remediates:`` trailer records nothing.
+    Returns ``""``, or a ``Note:`` line when the map could not be written,
+    which the caller appends after `_save` has saved the state: nothing can
+    rebuild the map later, so its loss is reported rather than silent.
+    """
+    review = ledger.current_review(state)
+    if review is None:
+        return ""
+    path = ledger.ledger_path(issue_number, review)
+    recorded = ledger.load_recorded(path)
+    before = recorded
+    for sha in shas:
+        try:
+            commit = attribution.remediation(Path.cwd(), sha)
+        except ValueError:
+            continue
+        if commit is not None:
+            recorded = ledger.record_commit(recorded, **commit, round=len(state["rounds"]))
+    if recorded != before:
+        try:
+            ledger.update_recorded(path, recorded)
+        except (OSError, ValueError, TypeError) as exc:
+            return f"\nNote: the iterate ledger's commit map was not written: {exc}"
+    return ""
 
 
 @mcp.tool()
@@ -1100,7 +1200,8 @@ async def sdlc_iterate(issue_number: int, resume: bool = False) -> str:
         drift = iterate_state.frozen_drift(
             Path.cwd(), state, criteria=_issue_criteria(issue_number)
         )
-        iterate_state.save(path, state)
+        if note := _save(path, state, issue_number):
+            parts.append(note.lstrip("\n") + "\n")
         escalation = iterate_state.last_escalation(state) or {}
         parts.append(
             f"Resume: from {escalation.get('resume_step', 'the last recorded step')}\n"
@@ -1157,7 +1258,9 @@ async def sdlc_iterate_gate(
     the budget and the push policy together. At a resume, call it again only
     to record a change the user approved: pass only what changed, and every
     other argument is kept. Returns `Gate recorded at <path>.` and the
-    rendered state, or a refusal beginning `Gate not recorded:`.
+    rendered state, or a refusal beginning `Gate not recorded:`. A reply
+    may end with `Note: the iterate ledger was not written: …`; the run's
+    state is saved either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1212,8 +1315,8 @@ async def sdlc_iterate_gate(
             )
     except ValueError as exc:
         return f"Gate not recorded: {exc}"
-    iterate_state.save(path, state)
-    return f"Gate recorded at {path}.\n{_render_state(state)}"
+    note = _save(path, state, issue_number)
+    return f"Gate recorded at {path}.\n{_render_state(state)}{note}"
 
 
 @mcp.tool()
@@ -1226,7 +1329,8 @@ async def sdlc_iterate_freeze(issue_number: int, refreeze: bool = False) -> str:
     committed tree, so commit before freezing. Returns `Frozen at <rev>: …`,
     `Already frozen at <rev>; pass refreeze=True to replace it.` when a
     manifest exists and `refreeze` is not set, or a refusal beginning
-    `Not frozen:`.
+    `Not frozen:`. A reply may end with `Note: the iterate ledger was not
+    written: …`; the run's state is saved either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1255,7 +1359,7 @@ async def sdlc_iterate_freeze(issue_number: int, refreeze: bool = False) -> str:
     state["history"].append(
         {"at": manifest["captured_at"], "event": "refreeze" if refreeze else "freeze"}
     )
-    iterate_state.save(path, state)
+    note = _save(path, state, issue_number)
     criteria_note = (
         "acceptance criteria hashed" if criteria is not None
         else "acceptance criteria NOT frozen (gh unavailable) — say so in the summary"
@@ -1263,7 +1367,7 @@ async def sdlc_iterate_freeze(issue_number: int, refreeze: bool = False) -> str:
     return (
         f"Frozen at {manifest['rev']}: {len(manifest['files'])} guide/role/config "
         f"file(s), {len(manifest['tests'])} test, fixture and helper entr(ies), "
-        f"{criteria_note}."
+        f"{criteria_note}.{note}"
     )
 
 
@@ -1283,7 +1387,11 @@ async def sdlc_iterate_check(issue_number: int, commit: str = "HEAD") -> str:
     is frozen — is recorded as an escalation too, never a `PASS`. Returns
     `PASS: …`, `ESCALATE (<reason>): …` when it recorded an escalation, or
     `Check could not run: <why>. Treat it as an escalation.` when no run
-    state can be read, so nothing was recorded.
+    state can be read, so nothing was recorded. A `PASS` records the
+    commit's `Remediates:` findings in the review's ledger, and may end with
+    `Note: the iterate ledger's commit map was not written: …`. A reply may
+    end with `Note: the iterate ledger was not written: …`; the run's state
+    is saved either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1311,17 +1419,18 @@ async def sdlc_iterate_check(issue_number: int, commit: str = "HEAD") -> str:
             resume_step=f"remediation-check {commit}",
             detail=str(exc),
         )
-        iterate_state.save(path, state)
+        note = _save(path, state, issue_number)
         return (
             f"ESCALATE (check-failed): the check could not run on {commit}: {exc}. "
-            "The run is escalated and its state saved; write the summary and stop."
+            f"The run is escalated and its state saved; write the summary and stop.{note}"
         )
     state = iterate_state.record_check(state, sha)
     if not violations:
-        iterate_state.save(path, state)
-        return f"PASS: {commit} stays inside the frozen judge and the approved scope."
-    iterate_state.save(path, _escalate_check(state, commit, violations))
-    return _check_report(commit, violations)
+        commit_note = _record_commits(issue_number, state, [sha])
+        note = _save(path, state, issue_number)
+        return f"PASS: {commit} stays inside the frozen judge and the approved scope.{note}{commit_note}"
+    note = _save(path, _escalate_check(state, commit, violations), issue_number)
+    return _check_report(commit, violations) + note
 
 
 # Each verdict carries the step it leads to, so the loop's next move is in
@@ -1355,17 +1464,27 @@ async def sdlc_iterate_round(
     Call after every review round, with the document that round wrote. Returns
     one verdict: `continue` (remediate the gating findings), `confirm`
     (nothing gates; run the batched confirmation now), `clean` (finalize), or
-    `stop: <condition>` — `budget`, `max-rounds`, `max-attempts-per-finding`
-    or `stall-rounds` — which this call records as an escalation. The
-    verdict's line ends with ` — next: <step>`, the loop step it leads to. Before
-    folding the round in it checks every commit since the freeze that
+    `stop: <condition>` — `budget`, `max-rounds`, `regression-trip`,
+    `displaced-problem` (inactive until findings record a nature),
+    `max-attempts-per-finding` or `stall-rounds` — which this call records
+    as an escalation. Below it, on a `continue` verdict: a `Revert: <sha> —
+    <guard>` line per remediation the round's new regressions call for
+    (carry them out with `sdlc_iterate_revert`); any other verdict notes
+    them as not reverted, since the loop does not continue. Then a
+    `Recall:` line naming the round's new `latent` findings, a
+    review-quality metric no stop condition reads. The round is also
+    written to the review's ledger, `.sdlc/reviews/issue-#<N>/iterate-<#>.json`.
+    The verdict's line ends with ` — next: <step>`, the loop step it leads
+    to. Before folding the round in it checks every commit since the freeze that
     `sdlc_iterate_check` has not, and returns `ESCALATE` — recorded, the
     round not folded in — when one trips the check. A round after the
     first is refused until `sdlc_iterate_freeze` has run. Calling it
     again with the round recorded last changes nothing and repeats that
     round's verdict, so a retried call is safe. A refusal, recording
     nothing, returns `Not a review round document: <path>` or `Round not
-    recorded: <why>`.
+    recorded: <why>`. A reply may end with `Note: the iterate ledger was not
+    written: …` or `Note: the iterate ledger's commit map was not written:
+    …`; the run's state is saved either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1386,14 +1505,22 @@ async def sdlc_iterate_round(
                 "Round not recorded: the judge is not frozen. Call "
                 "sdlc_iterate_freeze after the first round, before any other is recorded."
             )
-        if iterate_state.unchecked_commits(Path.cwd(), state):
+        commit_note = ""
+        if unchecked := iterate_state.unchecked_commits(Path.cwd(), state):
             state, sha, violations = iterate_state.check_unchecked(
                 Path.cwd(), state, criteria=_issue_criteria(issue_number)
             )
+            passed = [c for c in unchecked if c in state["checked"] and c != sha]
+            commit_note = _record_commits(issue_number, state, passed)
             if sha is not None:
-                iterate_state.save(path, _escalate_check(state, sha, violations))
-                return _check_report(sha, violations)
-        state, verdict = iterate_state.record_round(state, document, tokens_used=tokens_used)
+                note = _save(path, _escalate_check(state, sha, violations), issue_number)
+                return _check_report(sha, violations) + note + commit_note
+        state, verdict = iterate_state.record_round(
+            state,
+            document,
+            tokens_used=tokens_used,
+            head=attribution.round_head(review_document),
+        )
     except (ValueError, OSError) as exc:
         return f"Round not recorded: {exc}"
     lines = []
@@ -1406,11 +1533,18 @@ async def sdlc_iterate_round(
             f"stop: {verdict.condition} — {verdict.detail} — next: {_NEXT_STEP['stop']}"
         )
     else:
-        lines.append(f"{verdict.verdict} — next: {_NEXT_STEP[verdict.verdict]}")
-    if not verdict.repeat:
-        iterate_state.save(path, state)
+        step = _NEXT_STEP[verdict.verdict]
+        if verdict.reverts:
+            step = step.replace("step 7: ", "step 7: sdlc_iterate_revert for the Revert: lines, then ", 1)
+        lines.append(f"{verdict.verdict} — next: {step}")
+    note = "" if verdict.repeat else _save(path, state, issue_number)
     if verdict.gating:
         lines.append(f"Gating: {', '.join(verdict.gating)}")
+    for plan in verdict.reverts:
+        lines.append(
+            f"Revert: {plan['commit']} — {plan['guard']}: it remediated "
+            f"{plan['finding']} and caused {', '.join(plan['regressions'])}"
+        )
     if verdict.debt:
         lines.append(f"Remaining debt (advisories no longer gate): {', '.join(verdict.debt)}")
     for item in verdict.confirm:
@@ -1420,14 +1554,19 @@ async def sdlc_iterate_round(
             f"Note: {review_document} is already the last recorded round; the "
             "state is unchanged and this is the verdict recorded for it."
         )
-    lines.extend(f"Note: {note}" for note in verdict.notes)
-    return "\n".join(lines)
+    if verdict.latent:
+        lines.append(
+            f"Recall: {', '.join(verdict.latent)} latent — missed by an earlier "
+            "round; a review-quality metric no stop condition reads"
+        )
+    lines.extend(f"Note: {item}" for item in verdict.notes)
+    return "\n".join(lines) + note + commit_note
 
 
 @mcp.tool()
 async def sdlc_iterate_record(
     issue_number: int,
-    event: Literal["stage", "escalate", "confirm", "finish"],
+    event: Literal["stage", "escalate", "confirm", "finish", "hypothesis", "finalize"],
     stage: str | None = None,
     passed: bool | None = None,
     reason: str | None = None,
@@ -1436,6 +1575,9 @@ async def sdlc_iterate_record(
     confirmed: list[str] | None = None,
     declined: list[str] | None = None,
     condition: str | None = None,
+    finding: str | None = None,
+    hypothesis: str | None = None,
+    base: str | None = None,
 ) -> str:
     """Record a loop event in the iterate run's state.
 
@@ -1453,17 +1595,30 @@ async def sdlc_iterate_record(
     * `finish` — the run ended: pass `condition` (normally `clean`). `clean`
       is refused while a removal awaits confirmation or the last round did
       not end clean; it is the only event that ends a run clean.
+    * `hypothesis` — before each remediation, the one-line hypothesis: pass
+      `finding` and `hypothesis` (what will change, and the evidence
+      expected to close the finding). Recorded in the review's ledger,
+      `iterate-<#>.json`, which is the only place it exists.
+    * `finalize` — after the finalize autosquash and any regroup: pass
+      `base`, the merge-base it rebased onto. Maps each recorded remediation
+      sha to the commit it was folded into, so the finding → sha map
+      survives.
 
     Returns, per event: `stage` → `ok`, `retry` or `escalate`; `escalate` →
     `escalated`; `confirm` → `clean`, or `continue` when an answer declined
-    a removal; `finish` → `finished`. A refused event returns `Event not
-    recorded: <why>`; one missing its arguments returns `A stage event needs
-    stage and passed.`, `An escalate event needs reason and resume_step.` or
-    `A finish event needs condition.`
+    a removal; `finish` → `finished`; `hypothesis` and `finalize` →
+    `recorded`. A refused event returns `Event not recorded: <why>`; one
+    missing its arguments returns `A stage event needs stage and passed.`,
+    `An escalate event needs reason and resume_step.`, `A finish event needs
+    condition.`, `A hypothesis event needs finding and hypothesis.` or `A
+    finalize event needs base.` A recorded event's reply may end with
+    `Note: the iterate ledger was not written: …`; the run's state is saved
+    either way.
 
     Args:
         issue_number: The issue being iterated on.
-        event: `stage`, `escalate`, `confirm` or `finish`.
+        event: `stage`, `escalate`, `confirm`, `finish`, `hypothesis` or
+            `finalize`.
         stage: The stage attempted (`implement`, `test`, `commit`, `pr`);
             `stage` events only.
         passed: Whether the stage attempt completed; `stage` events only.
@@ -1477,10 +1632,19 @@ async def sdlc_iterate_record(
         declined: The ids the user declined; `confirm` events only.
         condition: The ending: `clean`, or the condition the user ended the
             run on; `finish` events only.
+        finding: The finding id the hypothesis is for; `hypothesis` events
+            only.
+        hypothesis: The one-line hypothesis; `hypothesis` events only.
+        base: The merge-base the finalize autosquash rebased onto;
+            `finalize` events only.
     """
     path = iterate_state.state_path(issue_number)
     try:
         state = iterate_state.load(path)
+        if event in ("hypothesis", "finalize"):
+            return _record_ledger_event(
+                issue_number, state, event, finding=finding, hypothesis=hypothesis, base=base
+            )
         if event == "stage":
             if stage is None or passed is None:
                 return "A stage event needs stage and passed."
@@ -1505,8 +1669,265 @@ async def sdlc_iterate_record(
             outcome = "finished"
     except ValueError as exc:
         return f"Event not recorded: {exc}"
-    iterate_state.save(path, state)
-    return outcome
+    return outcome + _save(path, state, issue_number)
+
+
+def _record_ledger_event(
+    issue_number: int,
+    state: dict,
+    event: str,
+    *,
+    finding: str | None,
+    hypothesis: str | None,
+    base: str | None,
+) -> str:
+    """Record a `hypothesis` or `finalize` event in the current review's ledger."""
+    if event == "hypothesis" and (not finding or not hypothesis):
+        return "A hypothesis event needs finding and hypothesis."
+    if event == "finalize" and not base:
+        return "A finalize event needs base."
+    if state["status"] != "running":
+        raise ValueError(f"the run is {state['status']}")
+    review = ledger.current_review(state)
+    if review is None:
+        raise ValueError("no review round has been recorded, so there is no ledger yet")
+    path = ledger.ledger_path(issue_number, review)
+    recorded = ledger.load_recorded(path)
+    if event == "hypothesis":
+        recorded = ledger.record_hypothesis(
+            recorded, finding=finding, hypothesis=" ".join(hypothesis.split()), round=len(state["rounds"])
+        )
+    else:
+        recorded = ledger.map_squashed(Path.cwd(), recorded, base)
+    try:
+        ledger.update_recorded(path, recorded)
+    except (OSError, ValueError, TypeError) as exc:
+        # The hypothesis or the map is the event, and nothing can rebuild it.
+        return f"Event not recorded: {exc}"
+    return "recorded" + _save(iterate_state.state_path(issue_number), state, issue_number)
+
+
+@mcp.tool()
+async def sdlc_iterate_origin(issue_number: int, findings: list[dict]) -> str:
+    """Attribute each new finding of the round being consolidated to its cause.
+
+    Call from the review's step 8 in an iterate re-review, for every finding
+    the round adds (not the carried ones, which keep their origin). The
+    question is whether the finding held at the previous round's HEAD — the
+    `head` of the last recorded round's metadata. Returns one line per
+    finding:
+
+    * `<id>: origin: <value>` — write `**Origin:** <value>` on the finding:
+      `latent` (it held there), `regression of <id>@<k> (<sha>)` (it did
+      not, and bisecting the commits since names the one responsible),
+      `baseline` (an omission or issue-level finding no commit deleted code
+      for), or `undetermined (<reason>)`.
+    * `<id>: check: <sha> at <path>` — judge whether the finding holds in
+      the tree at `<path>` (that commit, extracted), then call again with
+      `held` extended by `{"<sha>": true|false}`; remove the tree when done.
+      A `defect` with an artifact never asks: its artifact is run there.
+
+    An `origin:` line is final. Call again with only the objects whose line
+    was `check:`, each carrying all its `held` answers so far; the loop ends
+    when every finding has an `origin:` line.
+
+    A refusal returns `Origin not attributed: <why>` — an unreadable state,
+    or a finding object with a missing or unknown key.
+
+    Args:
+        issue_number: The issue being iterated on.
+        findings: One object per new finding: `id`, `reference` (its
+            `**Reference:**` value), `basis` (`defect`, `criterion`, `rule`,
+            `judgement`, the bare word), `artifact` (a `defect`'s command),
+            `omission` (true when the finding reports a change that should
+            have been made and was not), and `held` (your answers so far,
+            sha → bool).
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        state = iterate_state.load(path)
+        requests = [attribution.OriginRequest(**item) for item in findings]
+    except (ValueError, TypeError) as exc:
+        return f"Origin not attributed: {exc}"
+    previous = state["rounds"][-1]["document"] if state["rounds"] else None
+    head = attribution.round_head(previous) if previous else None
+    round = len(state["rounds"]) + 1
+    lines = []
+    for request in requests:
+        step, value, where = attribution.attribute(
+            Path.cwd(), request, previous_head=head, round=round
+        )
+        if step == "check":
+            lines.append(f"{request.id}: check: {value} at {where}")
+        else:
+            lines.append(f"{request.id}: origin: {value}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def sdlc_iterate_churn(issue_number: int, finding: str) -> str:
+    """Check a staged remediation for churn before it is committed.
+
+    Call with the remediation's files staged, before its commit. A patch
+    that reverses more than `churn-share` of an earlier `Remediates:`
+    commit's lines is churn. Lines are matched by text per file, not by
+    position, so an identical line elsewhere in the file can count. Returns
+    one of:
+
+    * `PASS` — commit as usual.
+    * `ADMIT: …` — the finding is a `defect` the last round confirmed with a
+      failing artifact, so the earlier remediation was the bug: recorded
+      with the flag; commit as usual.
+    * `ESCALATE (churn): …` — recorded with the finding flagged (never
+      dropped): commit nothing, leave the patch staged, write the summary
+      and stop.
+    * `Churn not checked: <why>` — a refusal; treat it as an escalation.
+
+    An `ADMIT` or `ESCALATE` reply may end with `Note: the iterate ledger was
+    not written: …`; the run's state is saved either way.
+
+    Args:
+        issue_number: The issue being iterated on.
+        finding: The id of the finding the staged patch remediates.
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        state = iterate_state.load(path)
+        if state["frozen"] is None:
+            raise ValueError("the judge is not frozen; call sdlc_iterate_freeze after round 1")
+        share = state["caps"].get("churn-share", iterate_state.DEFAULT_CHURN_SHARE)
+        entries = attribution.churn(Path.cwd(), state["frozen"]["rev"], share=share)
+    except ValueError as exc:
+        return f"Churn not checked: {exc}. Treat it as an escalation."
+    if not entries:
+        return f"PASS: the staged patch reverses no remediation beyond {share:.0%}."
+    report = "; ".join(
+        f"{e['commit'][:7]} (remediates {', '.join(e['remediates'])}): {e['share']:.0%} reversed"
+        for e in entries
+    )
+    finding_record = _last_round_finding(issue_number, state, finding)
+    admitted = (
+        finding_record is not None
+        and finding_record.basis == "defect"
+        and finding_record.escalated is None
+    )
+    state = iterate_state.record_churn(state, finding, entries, admitted=admitted)
+    if admitted:
+        note = _save(path, state, issue_number)
+        return (
+            f"ADMIT: {finding} is a defect the last round confirmed with a failing "
+            "artifact, so the earlier remediation was the bug; commit as usual. "
+            f"Churn: {report}.{note}"
+        )
+    state = iterate_state.escalate(
+        state,
+        reason="churn",
+        resume_step="remediate",
+        detail=f"{finding} reverses earlier remediation: {report}",
+    )
+    note = _save(path, state, issue_number)
+    return (
+        f"ESCALATE (churn): the staged patch for {finding} reverses {report}. "
+        "Lines are matched by text per file, so an identical line elsewhere can count: "
+        "the user resolving this should check the hunks. "
+        "The finding stays open, flagged; commit nothing, write the summary and stop."
+        f"{note}"
+    )
+
+
+def _last_round_finding(
+    issue_number: int, state: dict, finding: str
+) -> pr_state.ReviewFinding | None:
+    if not state["rounds"]:
+        return None
+    document = state["rounds"][-1]["document"]
+    parsed = ledger.parse_round(document, issue_number, pr_state.iteration_of(document) or 1)
+    if parsed is None:
+        return None
+    return next((f for f in parsed.findings if f.id == finding), None)
+
+
+@mcp.tool()
+async def sdlc_iterate_revert(issue_number: int) -> str:
+    """Carry out the reverts the last round's verdict planned (its `Revert:` lines).
+
+    Call at the start of step 7 when the round tool printed `Revert:` lines,
+    before any remediation. Each planned commit is reverted as its own
+    commit, newest first, with a `Reverts: <id> — regression <ids>
+    (<guard>)` trailer; each revert is recorded and passes
+    `sdlc_iterate_check`. `sdlc_implement(iterate=True)` then lists the
+    reverted findings under `Reverted remediations:` for a retry with
+    another option. Returns `Reverted …`, `Nothing to revert.`,
+    `ESCALATE (revert-failed): …` when a revert conflicts (aborted,
+    recorded), or `Revert not run: <why>` when the state or a planned commit
+    cannot be read. A reply may end with `Note: the iterate ledger was not
+    written: …`; the run's state is saved either way.
+
+    Args:
+        issue_number: The issue being iterated on.
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        state = iterate_state.load(path)
+    except ValueError as exc:
+        return f"Revert not run: {exc}"
+    plans = list(state.get("pending_reverts", []))
+    if not plans:
+        return "Nothing to revert."
+    top = Path.cwd()
+    resolved = []
+    try:
+        for plan in plans:
+            sha = iterate_state.resolve_commit(top, plan["commit"])
+            resolved.append((plan, sha))
+        order = attribution.commits_between(top, state["frozen"]["rev"]) if state["frozen"] else []
+    except ValueError as exc:
+        return f"Revert not run: {exc}"
+    rank = {sha: i for i, sha in enumerate(order)}
+    resolved.sort(key=lambda item: rank.get(item[1], -1), reverse=True)
+    done = []
+    for plan, sha in resolved:
+        trailer = f"Reverts: {plan['finding']} — regression {', '.join(plan['regressions'])} ({plan['guard']})"
+        try:
+            attribution.git(top, "revert", "--no-commit", sha)
+            subject = attribution.subject(attribution.message_of(top, sha))
+            # A revert of a `fixup!` remediation is itself a `fixup!` of the
+            # same target, so the finalize autosquash folds the remediation
+            # and its revert into one commit and neither survives.
+            title = subject if subject.startswith("fixup! ") else f'Revert "{subject}"'
+            attribution.git(
+                top,
+                "commit",
+                "-m",
+                title,
+                "-m",
+                f"This reverts commit {sha}.",
+                "-m",
+                trailer,
+            )
+            revert_commit = attribution.git(top, "rev-parse", "HEAD").strip()
+        except ValueError as exc:
+            try:
+                attribution.git(top, "revert", "--abort")
+            except ValueError:
+                pass
+            state = iterate_state.escalate(
+                state,
+                reason="revert-failed",
+                resume_step="remediate",
+                detail=f"git revert {sha[:7]} failed: {exc}",
+            )
+            note = _save(path, state, issue_number)
+            return (
+                f"ESCALATE (revert-failed): reverting {sha[:7]} failed and was aborted: "
+                f"{exc}. Write the summary and stop.{note}"
+            )
+        state = iterate_state.record_revert(
+            state, plan, revert_commit=revert_commit, reverted=sha, subject=subject
+        )
+        done.append(f"{sha[:7]} → {revert_commit[:7]} ({plan['guard']}; retry {plan['finding']} differently)")
+    note = _save(path, state, issue_number)
+    return "Reverted " + "; ".join(done) + "." + note
 
 
 @mcp.resource("sdlc://guides/test/{stem}")
@@ -1541,8 +1962,13 @@ async def role_template() -> str:
 
 @mcp.resource("sdlc://review-template")
 async def review_template() -> str:
-    """Return the bundled consolidated-review-document template."""
-    return _read_file(REVIEW_TEMPLATE_PATH)
+    """Return the consolidated-review-document template, iterate fields included.
+
+    The fence lines are stripped and the iterate-only spans kept (the
+    `**Origin:**` line, the `## Dispositions this round` section), so the
+    resource is a superset of the template an ordinary review is handed.
+    """
+    return _review_template(iterate=True)
 
 
 @mcp.resource("sdlc://review-rationale")

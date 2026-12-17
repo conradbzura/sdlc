@@ -39,6 +39,9 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 **Reference:** `<file>:<line>` — use `file:line` when a single changed line applies; otherwise a file-level reference (`<file>`) or an issue-level one (`(cross-cutting — no single line)` / `issue acceptance criterion #<n>`) for omissions and diff-spanning concerns that have no single line.
 **Basis:** <defect — `<test path or command>` — <failing output> | criterion — "<verbatim criterion>" — <observable violation> | rule — "<verbatim rule>" (`<guide URI or path>`) | judgement — <what it rests on>>
 **Escalated:** <Only when escalated — the reason: `judgement basis`, `no basis`, `quote does not match its source`, `artifact not found`, `no failing output`, or (iterate) `unconfirmed — <artifact> passed at <sha>` / `unconfirmed — <artifact> errored (exit <n>) at <sha>`, output quoted.>
+<!-- iterate:begin -->
+**Origin:** <(iterate) `baseline` (round 1, or as `sdlc_iterate_origin` returns it for an omission or an `issue acceptance criterion #<n>` finding) | `latent` (it held at the previous round's HEAD; a judged answer adds `— held at <sha7>: "<quoted line>"`) | `regression of <id>@<k> (<sha>)` (a judged one adds `— absent at <sha7>: "<quoted line>"`) | `undetermined (<reason>)` — what `sdlc_iterate_origin` returned for a new finding; a carried finding keeps its origin.>
+<!-- iterate:end -->
 
 **Issue:** <What is wrong and why it matters. State the evidence concretely — quote the offending text or name the exact symbol — and tie it to the guide rule, correctness property, or role lens it violates. If roles disagreed on severity, say so here and explain the dissent.>
 
@@ -105,6 +108,14 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 - `<id>` — <title> (`<reference>`) — closed: <reason>, quoting `<remediating text>` at `<file:line>`
 - `<id>` — <title> (`<reference>`) — closed by pin: `<pin>` fails at tree `<raised tree>` (`<failing output, quoted>`), passes at `<HEAD sha>`; pin exercises: <one line> *(a `defect` finding)*
 
+<!-- iterate:begin -->
+## Dispositions this round
+
+<Iterate re-review only. One line per seeded finding: its consolidated disposition (`close`, `carry`, `reject`, `reopen`, or `unexamined` when nobody judged it), the agreement among the reviewers dispatched it, and the `applied` answer most of them gave (on a tie, `—`, so the `Remediates:` commits decide). `unanimous` means every reviewer dispatched it returned the consolidated disposition. Per round, not cumulative.>
+
+- `<id>` — <close | carry | reject | reopen | unexamined> — <unanimous | majority | split | missing> — applied <yes | no | —>
+
+<!-- iterate:end -->
 ## Pending confirmation
 
 <Iterate mode only — omit otherwise. Cumulative: copy it forward every round. One line per escalation and per gated removal that had neither a verified pin nor two reviewers agreeing, each waiting for the batched user confirmation at loop end. A pending removal has left the tiers provisionally; a declined one is restored. The run cannot report clean while this section holds an entry.>
