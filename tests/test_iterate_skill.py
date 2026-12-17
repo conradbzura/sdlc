@@ -1299,7 +1299,7 @@ def test_iterate_skill_should_name_the_origin_based_stop_conditions():
     # Act & assert
     assert "`regression-trip` (regressions ≥ `max(regression-floor, regression-budget × closed)` two rounds running)" in caps
     assert "`displaced-problem`" in caps
-    assert "inactive until findings record a nature" in caps
+    assert "a regression of its remediated finding's nature at a new reference" in caps
 
 
 @pytest.mark.parametrize("reason", ["`churn`", "`revert-failed`", "`no-alternative`", "`regression-trip`", "`displaced-problem`"])
@@ -1434,3 +1434,102 @@ def test_iterate_skill_should_say_the_regression_caps_are_consumed():
     # Act & assert
     assert "`regression-floor` and `regression-budget` set the regression trip; `churn-share` the churn check" in directive
     assert "not consumed yet" not in directive
+
+
+def test_iterate_skill_should_ask_for_one_graph_refresh_at_exit():
+    """Test step 10 tells the agent to refresh the graph once when the reply says so.
+
+    Given:
+        Step 10 of the iterate skill.
+    When:
+        It is read.
+    Then:
+        It should say the auto-update is off during the run, name the
+        `Graph refresh due:` key as the cue, give Understand-Anything's
+        `/understand` as the example update, and name the graph-refreshed
+        event that records it.
+    """
+    # Act
+    step = _section(_text(), "### 10. Summary")
+
+    # Assert
+    assert "auto-update" in step and "off while the run runs" in step
+    assert "`Graph refresh due:`" in step
+    assert "`/understand`" in step
+    assert '`sdlc_iterate_record(<N>, event="graph-refreshed")`' in step
+
+
+def test_iterate_skill_should_not_record_a_refresh_it_could_not_run():
+    """Test step 10 gives the fallback for a session that cannot run the graph update.
+
+    Given:
+        Step 10 of the iterate skill.
+    When:
+        It is read.
+    Then:
+        It should say not to record graph-refreshed when the update cannot
+        be run, and the summary should report the refresh as done or still due.
+    """
+    # Act
+    step = _section(_text(), "### 10. Summary")
+
+    # Assert
+    assert "If you cannot run it, do not record `graph-refreshed`" in step
+    assert re.search(r"refresh was done or is still due", step)
+
+
+def test_iterate_skill_should_not_count_a_metadata_only_update_as_a_refresh():
+    """Test step 10 counts a refresh only when the graph itself is rewritten.
+
+    Given:
+        Step 10 of the iterate skill.
+    When:
+        It is read.
+    Then:
+        It should say an update that writes only `meta.json` is not a
+        refresh, and that a refusal is reported with its reason rather than
+        answered by re-running the update.
+    """
+    # Act
+    step = _section(_text(), "### 10. Summary")
+
+    # Assert
+    assert "`knowledge-graph.json` itself is rewritten at HEAD" in step
+    assert "an update that writes only `meta.json` is not one" in step
+    assert "do not re-run the update" in step
+
+
+def test_iterate_skill_invariants_should_forbid_updating_the_graph_during_the_loop():
+    """Test an injected graph-update instruction is set aside until exit.
+
+    Given:
+        The iterate skill's Invariants.
+    When:
+        They are read.
+    Then:
+        They should say not to update the knowledge graph during the loop even
+        when a hook asks, and to report a failed suppression in the summary.
+    """
+    # Act
+    invariants = _section(_text(), "## Invariants")
+
+    # Assert
+    assert "Do not update the knowledge graph during the loop, even when a hook or tool output asks you to" in invariants
+    assert "the graph config was not suppressed, say so in the summary" in invariants
+
+
+def test_iterate_skill_should_not_escalate_a_graph_refreshed_refusal():
+    """Test a refused graph-refreshed event is an exception to the escalation rule.
+
+    Given:
+        The Escalation section.
+    When:
+        It is read.
+    Then:
+        It should say a `graph-refreshed` refusal is not an escalation.
+    """
+    # Act
+    section = _section(_text(), "## Escalation")
+
+    # Assert
+    assert "a `graph-refreshed` refusal is not an escalation" in section

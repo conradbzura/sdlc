@@ -1911,3 +1911,153 @@ def test_load_state_should_merge_a_user_iterate_section(tmp_path, monkeypatch):
     # Assert
     assert state.config["iterate"]["stall-rounds"] == 4
     assert state.config["iterate"]["max-rounds"] == 5
+
+
+# ---------------------------------------------------------------------------
+# The subsystems section
+# ---------------------------------------------------------------------------
+
+
+def test_load_package_default_should_ship_no_subsystems():
+    """Test no subsystem map ships by default, so every file falls back to its directory.
+
+    Given:
+        The shipped config.json.
+    When:
+        load_package_default is called.
+    Then:
+        It should carry no subsystems section.
+    """
+    # Act
+    config = load_package_default()
+
+    # Assert
+    assert "subsystems" not in config
+
+
+def test_load_user_config_should_accept_a_subsystems_map(tmp_path, monkeypatch):
+    """Test a user config with a subsystems glob map loads unchanged.
+
+    Given:
+        A .sdlc/config.json mapping two globs to subsystem names.
+    When:
+        load_user_config is called.
+    Then:
+        It should return the map in its declared order.
+    """
+    # Arrange
+    section = {"src/sdlc/skills/**": "skills", "tests/**": "tests"}
+    _write_user_config(tmp_path, monkeypatch, {"subsystems": section})
+
+    # Act
+    config, _ = load_user_config(tmp_path)
+
+    # Assert
+    assert list(config["subsystems"].items()) == list(section.items())
+
+
+@pytest.mark.parametrize(
+    ("section", "match"),
+    [
+        (["src/**"], "'subsystems' must be an object"),
+        ({"src/**": ""}, "must be a non-empty string"),
+        ({"src/**": "  "}, "must be a non-empty string"),
+        ({"src/**": 3}, "must be a non-empty string"),
+        ({"src/**": "unresolved"}, "may not be 'unresolved'"),
+        ({"src/**": " Unresolved "}, "may not be 'unresolved'"),
+        ({"src/**": "unresolved (legacy)"}, "may not be 'unresolved'"),
+        ({"src/**": "Unresolved(x)"}, "may not be 'unresolved'"),
+    ],
+)
+def test_load_user_config_should_raise_on_a_malformed_subsystems_map(
+    tmp_path, monkeypatch, section, match
+):
+    """Test a malformed subsystems map is rejected at load, naming the pattern.
+
+    Given:
+        A subsystems section that is not an object, maps a pattern to an
+        empty or non-string name, or uses the reserved name `unresolved` in
+        any case, alone or followed by a parenthetical reason.
+    When:
+        load_user_config is called.
+    Then:
+        It should raise ValueError saying what is wrong.
+    """
+    # Arrange
+    _write_user_config(tmp_path, monkeypatch, {"subsystems": section})
+
+    # Act & assert
+    with pytest.raises(ValueError, match=match):
+        load_user_config(tmp_path)
+
+
+def test_load_user_config_should_still_reject_unknown_top_level_keys_beside_subsystems(
+    tmp_path, monkeypatch
+):
+    """Test allowing subsystems did not loosen the top-level check.
+
+    Given:
+        A config with a valid subsystems map and an unknown key `subsystem`.
+    When:
+        load_user_config is called.
+    Then:
+        It should raise ValueError naming the unknown key.
+    """
+    # Arrange
+    _write_user_config(
+        tmp_path, monkeypatch, {"subsystems": {"src/**": "core"}, "subsystem": {"x/**": "x"}}
+    )
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"unknown top-level keys: \['subsystem'\]"):
+        load_user_config(tmp_path)
+
+
+def test_merge_configs_should_merge_subsystems_shallowly():
+    """Test the user's subsystem patterns merge onto the default's like a guide-map namespace.
+
+    Given:
+        A default with two subsystem patterns and a user config replacing one
+        and adding another.
+    When:
+        merge_configs is called.
+    Then:
+        The replaced pattern should take the user's name in its original
+        position, the other default pattern should stay, and the user's new
+        pattern should follow them.
+    """
+    # Arrange
+    default = {"subsystems": {"src/**": "core", "docs/**": "docs"}}
+    user = {"subsystems": {"src/**": "engine", "tests/**": "tests"}}
+
+    # Act
+    merged = merge_configs(default, user)
+
+    # Assert
+    assert list(merged["subsystems"].items()) == [
+        ("src/**", "engine"),
+        ("docs/**", "docs"),
+        ("tests/**", "tests"),
+    ]
+    assert default == {"subsystems": {"src/**": "core", "docs/**": "docs"}}
+
+
+def test_load_config_should_carry_the_user_subsystems_into_the_merged_config(tmp_path, monkeypatch):
+    """Test the merged config the facets tool reads holds the user's map.
+
+    Given:
+        A user .sdlc/config.json with a subsystems map.
+    When:
+        load_config is called.
+    Then:
+        The merged config should carry that map beside the default sections.
+    """
+    # Arrange
+    _write_user_config(tmp_path, monkeypatch, {"subsystems": {"src/**": "core"}})
+
+    # Act
+    config, _ = load_config(tmp_path)
+
+    # Assert
+    assert config["subsystems"] == {"src/**": "core"}
+    assert "guide-map" in config and "iterate" in config

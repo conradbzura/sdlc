@@ -373,7 +373,7 @@ def test_build_should_stamp_the_file_and_every_round(built):
 
     # Assert
     assert stamps == [(ledger.SCHEMA_VERSION, ledger.producer())] * 3
-    assert ledger.SCHEMA_VERSION == 1
+    assert ledger.SCHEMA_VERSION == 2
 
 
 def test_build_should_record_the_baseline_and_flag_an_under_powered_one(built):
@@ -437,6 +437,39 @@ def test_build_should_list_new_latent_and_regression_findings(built):
     assert second["new"] == ["B2", "A2"]
     assert second["latent"] == ["A2"]
     assert second["regressions"] == [{"id": "B2", "of": ["B1"], "round": 1, "commit": "1111111"}]
+
+
+@pytest.mark.parametrize(
+    ("nature_line", "expected"),
+    [("", ["B2"]), ("**Nature:** doc-drift\n", ["B2"]), ("**Nature:** correctness\n", [])],
+    ids=["absent", "misspelled", "taxonomy"],
+)
+def test_build_should_list_regressions_whose_nature_is_unassigned(tmp_path, nature_line, expected):
+    """Test a regression the displaced-problem check had to skip is named in the round.
+
+    Given:
+        Round 2 adding regression B2 of B1 with no Nature line, a misspelled
+        one (`doc-drift`), or a taxonomy value, and latent A2 with none.
+    When:
+        The ledger is built.
+    Then:
+        Round 2's unassigned_natures should name B2 for the absent and
+        misspelled natures and nothing for the taxonomy value; the latent A2
+        is never listed.
+    """
+    # Arrange
+    paths = _write_rounds(tmp_path)
+    origin = "**Origin:** regression of B1@1 (1111111)\n"
+    Path(paths[1]).write_text(_ROUND_2.replace(origin, origin + nature_line))
+
+    # Act
+    built = ledger.build(
+        _state(paths), issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="state.json"
+    )
+
+    # Assert
+    assert built["rounds"][0]["unassigned_natures"] == []
+    assert built["rounds"][1]["unassigned_natures"] == expected
 
 
 def test_build_should_keep_carried_unexamined_apart_from_carried(built):
@@ -856,7 +889,7 @@ def test_update_recorded_should_create_a_stamped_ledger_or_replace_the_section(t
     replaced = json.loads(path.read_text())
 
     # Assert
-    assert created["schema"] == 1 and created["producer"] == ledger.producer()
+    assert created["schema"] == 2 and created["producer"] == ledger.producer()
     assert created["recorded"] == _recorded()
     assert replaced["rounds"] == ["kept"] and replaced["recorded"] == ledger.empty_recorded()
 
@@ -878,3 +911,210 @@ def test_reviews_of_should_list_each_review_the_rounds_belong_to():
     assert ledger.reviews_of(state) == [1, 2]
     assert ledger.current_review(state) == 2
     assert ledger.current_review({"rounds": []}) is None
+
+
+# ---------------------------------------------------------------------------
+# Facets and the knowledge graph
+# ---------------------------------------------------------------------------
+
+
+_FACETED = """# Review
+
+Composition: `2` reviewer(s) per role across role(s) `general-purpose`.
+
+## Tier 1 — Blocking
+
+### B1 — Off by one **(BLOCKING)** — general-purpose
+**Reference:** `src/app.py:3`
+**Basis:** defect — `pytest tests/test_app.py` — 1 failed
+**Origin:** baseline
+**Subsystem:** core
+**Nature:** correctness
+**Anchor:** `function:src/app.py:run` @ `abc1234`
+
+**Issue:** Off by one.
+
+**Remediation:**
+- [x] Fix it.
+
+## Tier 2 — Advisory
+
+### A1 — Criterion unmet — general-purpose
+**Reference:** issue acceptance criterion #2
+**Basis:** criterion — "Documented." — no docstring
+**Origin:** baseline
+**Subsystem:** unresolved (the reference names no file)
+**Nature:** none — a question, not a defect
+
+Unmet.
+
+**Remediation:**
+- [x] Add one.
+
+### A2 — Legacy — general-purpose
+**Reference:** `src/app.py:1`
+
+Written before facets.
+
+**Remediation:**
+- [x] Defer.
+
+## Cross-cutting decisions
+
+None.
+"""
+
+_GRAPH_STATUS = {"status": "stale", "commit": "c" * 40, "reason": "graph at ccccccc, round HEAD aaaaaaa"}
+
+
+@pytest.fixture
+def faceted(tmp_path):
+    """The ledger of a one-round review whose findings carry facets and whose metadata records the graph."""
+    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory.mkdir(parents=True)
+    (directory / "review-1.md").write_text(_FACETED)
+    (directory / "review-1.meta.json").write_text(json.dumps({"head": "a" * 40, "graph": _GRAPH_STATUS}))
+    state = _state([str(directory / "review-1.md")] * 2)
+    state["rounds"] = state["rounds"][:1]
+    state["graph"] = {
+        "auto_update": "suppressed",
+        "config": ".understand-anything/config.json",
+        "active": False,
+        "original": '{"autoUpdate": true}',
+        "tracked": False,
+        "refresh": "due",
+    }
+    return ledger.build(state, issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="s.json")
+
+
+def test_build_should_record_every_findings_facets(faceted):
+    """Test each round records every open finding's severity, basis, origin and facets.
+
+    Given:
+        A round with a fully faceted blocking finding, an advisory with an
+        unresolved subsystem and nature `none`, and a legacy advisory.
+    When:
+        The ledger is built.
+    Then:
+        Its findings map should carry each one's facets, the anchor as node
+        and commit, and the legacy one's defaults.
+    """
+    # Act
+    findings = faceted["rounds"][0]["findings"]
+
+    # Assert
+    assert findings == {
+        "B1": {"severity": "blocking", "basis": "defect", "origin": "baseline", "subsystem": "core",
+               "nature": "correctness", "anchor": {"node": "function:src/app.py:run", "commit": "abc1234"}},
+        "A1": {"severity": "advisory", "basis": "criterion", "origin": "baseline", "subsystem": "unresolved",
+               "nature": "none", "anchor": None},
+        "A2": {"severity": "advisory", "basis": "unrecorded", "origin": None, "subsystem": None,
+               "nature": "unassigned", "anchor": None},
+    }
+
+
+def test_build_should_list_the_unresolved_subsystems(faceted):
+    """Test a finding whose subsystem could not be resolved is reported, not dropped.
+
+    Given:
+        A round where A1's reference names no file.
+    When:
+        The ledger is built.
+    Then:
+        The round's unresolved_subsystems should name A1 only.
+    """
+    # Act
+    unresolved = faceted["rounds"][0]["unresolved_subsystems"]
+
+    # Assert
+    assert unresolved == ["A1"]
+
+
+def test_build_should_not_list_a_name_that_only_begins_with_the_reserved_word(tmp_path):
+    """Test a resolved subsystem named like the reserved word is not reported unresolved.
+
+    Given:
+        A round whose B1 resolved to the subsystem `unresolved-legacy`.
+    When:
+        The ledger is built.
+    Then:
+        B1 should keep that subsystem, and only A1 (whose reference names no
+        file) should be listed as unresolved.
+    """
+    # Arrange
+    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory.mkdir(parents=True)
+    (directory / "review-1.md").write_text(_FACETED.replace("**Subsystem:** core", "**Subsystem:** unresolved-legacy"))
+    state = _state([str(directory / "review-1.md")] * 2)
+    state["rounds"] = state["rounds"][:1]
+
+    # Act
+    built = ledger.build(state, issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="s.json")
+
+    # Assert
+    assert built["rounds"][0]["findings"]["B1"]["subsystem"] == "unresolved-legacy"
+    assert built["rounds"][0]["unresolved_subsystems"] == ["A1"]
+
+
+def test_build_should_copy_the_rounds_graph_status_from_its_metadata(faceted):
+    """Test the round records which of absent, incompatible or stale the graph was.
+
+    Given:
+        A round whose metadata recorded a stale graph.
+    When:
+        The ledger is built.
+    Then:
+        The round's graph should be that status.
+    """
+    # Assert
+    assert faceted["rounds"][0]["graph"] == _GRAPH_STATUS
+
+
+def test_build_should_record_no_graph_status_for_a_round_without_one(built):
+    """Test a round whose metadata predates the graph status records none.
+
+    Given:
+        Rounds whose metadata carries only a head.
+    When:
+        The ledger is built.
+    Then:
+        Each round's graph should be None and no subsystem unresolved.
+    """
+    # Assert
+    assert [r["graph"] for r in built["rounds"]] == [None, None]
+    assert [r["unresolved_subsystems"] for r in built["rounds"]] == [[], []]
+
+
+def test_build_should_record_the_auto_update_without_the_stored_config(faceted):
+    """Test the ledger says what the run did to the graph's auto-update, minus the config text.
+
+    Given:
+        A run whose state recorded a suppressed auto-update with its original
+        config text and a refresh due.
+    When:
+        The ledger is built.
+    Then:
+        The ledger's graph should carry the record without the original text.
+    """
+    # Assert
+    assert faceted["graph"] == {
+        "auto_update": "suppressed",
+        "config": ".understand-anything/config.json",
+        "active": False,
+        "tracked": False,
+        "refresh": "due",
+    }
+
+
+def test_build_should_record_no_auto_update_before_the_first_save(built):
+    """Test a state that never recorded the auto-update gives the ledger none.
+
+    Given:
+        A state with no graph record.
+    When:
+        The ledger is built.
+    Then:
+        The ledger's graph should be None.
+    """
+    # Assert
+    assert built["graph"] is None

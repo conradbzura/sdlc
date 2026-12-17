@@ -3052,3 +3052,185 @@ def test_agents_md_should_not_claim_a_blindness_self_review_lacks():
     assert "phase-1 reviewers are not told" not in text
     assert "out of the brief's instructions" in text
     assert "known limit of self-review" in rationale
+
+
+# ---------------------------------------------------------------------------
+# Finding facets
+# ---------------------------------------------------------------------------
+
+
+def test_step8_should_have_the_consolidator_record_the_facets():
+    """Test step 8 tells the consolidator how to write each finding's facets.
+
+    Given:
+        Step 8 of the review skill.
+    When:
+        Its facets bullet is read.
+    Then:
+        It should call sdlc_review_facets with the ids, references and the
+        round's metadata once every round, with an empty list when no finding
+        needs facets, report an unresolved subsystem rather than drop it,
+        write an Anchor only where one was returned, and have the
+        consolidator and no reviewer assign the nature (or `none — <why>`).
+    """
+    # Act
+    bullet = _line(_step8(), "- **Record the facets**")
+
+    # Assert
+    assert 'sdlc_review_facets([{"id": …, "reference": …}, …], "<Review metadata>")' in bullet
+    assert "once every round" in bullet
+    assert "`[]`" in bullet
+    assert "`unresolved (<why>)`" in bullet and "never dropped" in bullet
+    assert "`**Anchor:**` line only where it returned one" in bullet
+    assert "`**Nature:**`" in bullet and "`none — <why>`" in bullet
+    assert "no reviewer assigns one" in bullet
+
+
+def test_step8_should_keep_a_carried_findings_facets_and_fill_missing_ones():
+    """Test a carried finding keeps its facets, and one written before facets is given them.
+
+    Given:
+        Step 8 of the review skill.
+    When:
+        Its facets bullet is read.
+    Then:
+        It should say a carried finding keeps the facets it was written with,
+        and that one with no Subsystem or Nature line is given them now.
+    """
+    # Act
+    bullet = _line(_step8(), "- **Record the facets**")
+
+    # Assert
+    assert "A carried finding keeps the facets it was written with" in bullet
+    assert re.search(r"no `\*\*Subsystem:\*\*` or `\*\*Nature:\*\*` line is given them now", bullet)
+
+
+def test_the_nature_rule_should_fix_a_new_findings_nature_before_its_origin():
+    """Test the iterate-only order: nature from the finding's own text, before attribution.
+
+    Given:
+        Step 8's iterate-fenced rules.
+    When:
+        The nature rule is read.
+    Then:
+        It should be its own bullet, placed immediately before the origin
+        rule, giving each new finding's Nature from its own Issue text before
+        any origin is attributed and not revising it afterwards.
+    """
+    # Arrange
+    spans = _iterate_spans()
+
+    # Act
+    rule = _line(spans, "- **(iterate)** Assign every new finding's `**Nature:**` now")
+
+    # Assert
+    assert "from its own Issue text, before any origin is attributed" in rule
+    assert "do not revise it afterwards" in rule
+    assert spans.index(rule) < spans.index(_origin_rule())
+    assert "`**Nature:**`" not in _origin_rule()
+
+
+def test_step8_facets_bullet_should_drop_the_facets_of_a_finding_whose_reference_moved():
+    """Test a finding moved to another file is given facets for its new reference.
+
+    Given:
+        Step 8 of the review skill.
+    When:
+        Its facets bullet is read.
+    Then:
+        It should say a finding whose Reference moved to another file loses
+        its Subsystem and Anchor lines and is passed to the tool again.
+    """
+    # Act
+    bullet = _line(_step8(), "- **Record the facets**")
+
+    # Assert
+    assert "`Reference` this round moved to another file" in bullet
+    assert "loses its `**Subsystem:**` and `**Anchor:**` lines" in bullet
+
+
+def test_step8_facets_bullet_should_say_what_to_do_on_a_refusal_and_without_metadata():
+    """Test the facets call's refusal and the absent-metadata case are covered.
+
+    Given:
+        Step 8 of the review skill.
+    When:
+        Its facets bullet is read.
+    Then:
+        It should retry a `Facets not resolved:` refusal once and then write
+        the refusal as an unresolved subsystem reported in step 11, and omit
+        the metadata argument when no `Review metadata:` directive exists.
+    """
+    # Act
+    bullet = _line(_step8(), "- **Record the facets**")
+
+    # Assert
+    assert "`Facets not resolved:`" in bullet and "retry once" in bullet
+    assert "`**Subsystem:** unresolved (<the refusal>)`" in bullet
+    assert "step 11" in bullet
+    assert "With no `Review metadata:` directive, omit the second argument" in bullet
+
+
+def test_step8_facets_bullet_should_apply_in_every_mode():
+    """Test the facets rule is not fenced to iterate or re-review rounds.
+
+    Given:
+        The review skill assembled for a fresh ordinary round.
+    When:
+        It is searched for the facets bullet.
+    Then:
+        The bullet should be present.
+    """
+    # Act
+    fresh = review_skill(rereview=False)
+
+    # Assert
+    assert "- **Record the facets** — once ids are assigned, call `sdlc_review_facets(" in fresh
+
+
+@pytest.mark.parametrize("tier", ["## Tier 1 — Blocking", "## Tier 2 — Advisory", "## Tier 3 — Incidental"])
+def test_review_template_should_give_every_tier_the_facet_lines(tier):
+    """Test each tier's finding skeleton carries the Subsystem and Nature lines.
+
+    Given:
+        The review template.
+    When:
+        Each tier's section is read.
+    Then:
+        It should carry a `**Subsystem:**` and a `**Nature:**` line.
+    """
+    # Arrange
+    template = TEMPLATE.read_text()
+    start = template.index(tier)
+    nxt = template.find("\n## ", start + len(tier))
+
+    # Act
+    section = template[start : nxt if nxt != -1 else len(template)]
+
+    # Assert
+    assert "**Subsystem:**" in section
+    assert "**Nature:**" in section
+
+
+def test_review_template_should_keep_the_facet_lines_outside_the_iterate_fence():
+    """Test an ordinary round's template carries the facet lines, the Anchor's condition included.
+
+    Given:
+        The review template.
+    When:
+        Its iterate spans are removed.
+    Then:
+        The Subsystem, Nature and Anchor lines should remain, the Anchor
+        written only when sdlc_review_facets returned one.
+    """
+    # Arrange
+    template = TEMPLATE.read_text()
+
+    # Act
+    ordinary = re.sub(r"<!-- iterate:begin -->.*?<!-- iterate:end -->\n", "", template, flags=re.DOTALL)
+
+    # Assert
+    assert "**Subsystem:** <What `sdlc_review_facets` returned for the finding" in ordinary
+    assert "**Nature:** <One value of the Nature legend, or `none — <why>`.>" in ordinary
+    assert "**Anchor:** <Only when `sdlc_review_facets` returned one — the graph matched HEAD" in ordinary
+    assert "Omit the line otherwise." in ordinary
