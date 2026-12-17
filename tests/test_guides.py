@@ -1594,7 +1594,8 @@ def test_load_package_default_should_ship_the_iterate_defaults():
         load_package_default is called.
     Then:
         It should carry the iterate section the issue specifies, plus
-        max-stage-attempts, and validate against the iterate schema.
+        max-stage-attempts and churn-share, and validate against the
+        iterate schema.
     """
     # Act
     section = load_package_default()["iterate"]
@@ -1607,6 +1608,7 @@ def test_load_package_default_should_ship_the_iterate_defaults():
         "stall-rounds": 2,
         "regression-floor": 2,
         "regression-budget": 1.0,
+        "churn-share": 0.5,
         "max-remediation-lines": 200,
         "max-stage-attempts": 3,
         "budget": {"wall-clock": "2h", "tokens": None},
@@ -1633,6 +1635,7 @@ def test_load_user_config_should_accept_an_iterate_section(tmp_path, monkeypatch
         "stall-rounds": 1,
         "regression-floor": 4,
         "regression-budget": 0,
+        "churn-share": 1,
         "max-remediation-lines": 50,
         "max-stage-attempts": 2,
         "budget": {"wall-clock": "30m", "tokens": 100_000},
@@ -1657,6 +1660,10 @@ def test_load_user_config_should_accept_an_iterate_section(tmp_path, monkeypatch
         ({"max-remediation-lines": 1.5}, "'iterate.max-remediation-lines' must be"),
         ({"regression-budget": -0.5}, "regression-budget' must be a non-negative number"),
         ({"regression-budget": False}, "regression-budget' must be a non-negative number"),
+        ({"churn-share": 0}, "'iterate.churn-share' must be a number greater than 0 and at most 1"),
+        ({"churn-share": 1.5}, "'iterate.churn-share' must be a number greater than 0 and at most 1"),
+        ({"churn-share": True}, "'iterate.churn-share' must be a number greater than 0 and at most 1"),
+        ({"churn-share": "half"}, "'iterate.churn-share' must be a number greater than 0 and at most 1"),
         ({"push": "always"}, "'iterate.push' must be one of"),
         ({"budget": "2h"}, "'iterate.budget' must be an object"),
         ({"budget": {"time": "2h"}}, "'iterate.budget' has unknown keys"),

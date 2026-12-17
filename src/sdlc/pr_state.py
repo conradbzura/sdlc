@@ -74,6 +74,9 @@ class Findings:
 # observation that does not pertain to the issue the PR closes, deferred rather
 # than dismissed.
 _Severity = Literal["blocking", "advisory", "incidental"]
+# The tiers in gate order, derived from the alias so the vocabulary has one
+# source of truth.
+SEVERITIES: tuple[str, ...] = get_args(_Severity)
 
 # What a finding rests on, stated as the repair question: would fixing it
 # require changing code or an acceptance criterion? ``defect`` names a runnable
@@ -106,6 +109,8 @@ class ReviewFinding:
       recognised, the whole value of the ``**Basis:**`` line.
     * ``escalated`` — the ``**Escalated:**`` reason, or ``None`` unless the
       consolidator escalated the finding. An escalated finding keeps its tier.
+    * ``origin`` — the ``**Origin:**`` value an iterate round recorded, or
+      ``None``.
     """
 
     id: str
@@ -126,6 +131,11 @@ class ReviewFinding:
     # The `**Escalated:**` reason, when the consolidator escalated the finding
     # to the user. Escalation never moves a finding between tiers.
     escalated: str | None = None
+    # The `**Origin:**` value an iterate consolidator recorded — `baseline`,
+    # `latent`, `regression of <id>@<k> (<sha>)` or `undetermined (<reason>)`
+    # (`attribution.parse_origin` reads it) — or `None` when the finding has
+    # no origin line, as every finding outside iterate mode does.
+    origin: str | None = None
 
 
 def basis_may_gate(basis: str, *, iterate: bool, rule_gates: bool = True) -> bool:
@@ -184,6 +194,8 @@ def _render_finding(index: int, finding: ReviewFinding) -> list[str]:
     lines.append(f"     Basis: {basis}")
     if finding.escalated is not None:
         lines.append(f"     Escalated: {finding.escalated}")
+    if finding.origin is not None:
+        lines.append(f"     Origin: {finding.origin}")
     lines.append("     Remediation:")
     lines.extend(f"       {line}" for line in finding.remediation.splitlines())
     if finding.touched_commit is not None:
@@ -239,8 +251,12 @@ class ReviewFindings:
     ``pending_kinds`` maps each of those ids to its entry's kind (``close``,
     ``reject``, ``re-tier`` or ``escalated``), and ``closed`` and
     ``rejected`` list the ids in the ``## Closed this round`` and
-    ``## Rejected in earlier passes`` ledgers. All three are read under the
-    same fence mask as the findings, so a quoted ledger sample is not one.
+    ``## Rejected in earlier passes`` ledgers. ``dispositions`` maps each
+    seeded id in the iterate-only ``## Dispositions this round`` section to
+    ``{"disposition", "agreement", "applied"}``, lower-cased, with
+    ``applied`` ``—`` when unstated; it is empty outside an iterate
+    re-review. All four are read under the same fence mask as the findings,
+    so a quoted ledger sample is not one.
     """
 
     issue_number: int
@@ -272,6 +288,7 @@ class ReviewFindings:
     closed: list[str] = field(default_factory=list)
     # Ids in the cumulative `## Rejected in earlier passes` ledger.
     rejected: list[str] = field(default_factory=list)
+    dispositions: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def format(self, label: str = "Review document") -> str:
         """Render the review document as a human-readable feedback block.
@@ -486,6 +503,7 @@ _TIER_INCIDENTAL = re.compile(r"^##\s+Tier\s+3\b.*Incidental", re.IGNORECASE)
 _PENDING_SECTION = re.compile(r"^##\s+Pending confirmation\b", re.IGNORECASE)
 _CLOSED_SECTION = re.compile(r"^##\s+Closed this round\b", re.IGNORECASE)
 _REJECTED_SECTION = re.compile(r"^##\s+Rejected in earlier passes\b", re.IGNORECASE)
+_DISPOSITIONS_SECTION = re.compile(r"^##\s+Dispositions this round\b", re.IGNORECASE)
 _LEDGER_ENTRY = re.compile(r"^\s*[-*]\s+`(?P<id>[^`\s]+)`(?:\s*—\s*(?P<rest>.*))?")
 
 # Fenced code blocks inside a finding's prose hold Markdown samples, and this
@@ -503,8 +521,9 @@ _LEDGER_ENTRY = re.compile(r"^\s*[-*]\s+`(?P<id>[^`\s]+)`(?:\s*—\s*(?P<rest>.*
 #   1. EVERY scanner over review-document text matches structure only on lines
 #      where `in_fence` is False. There are four — `_extract_field`,
 #      `_extract_issue`, `_extract_remediation` and `parse_review_document` —
-#      plus `parse_composition_roles` over the header. A scanner added without
-#      the mask reads a quoted sample as document structure.
+#      plus `_composition_line` over the header, which `parse_composition_roles`
+#      and `parse_reviewers_per_role` share. A scanner added without the mask
+#      reads a quoted sample as document structure.
 #   2. EVERY generator that embeds text this package did not write — a GitHub
 #      comment body, say — fences it. A generator that does not can manufacture
 #      a document the parser cannot read, which is worse than a parser that
@@ -563,12 +582,12 @@ def _fenced(lines: list[str]) -> list[bool]:
 
 
 # Where every review document lives, relative to the working directory. Named
-# once: `_reviews_dir` builds the issue-keyed case from it, and
+# once: `reviews_dir` builds the issue-keyed case from it, and
 # `render_findings` refuses a path that resolves outside it.
 _REVIEWS_ROOT = Path(".sdlc/reviews")
 
 
-def _reviews_dir(issue_number: int) -> Path:
+def reviews_dir(issue_number: int) -> Path:
     """Return the review-document directory for ``issue_number``.
 
     Mirrors the cwd-relative convention `sdlc_review` writes to:
@@ -584,12 +603,12 @@ def _iterations(
 
     Globs ``review-*.md`` in the review directory and parses the trailing
     integer from each filename. When ``directory`` is given, that explicit
-    directory is scanned; otherwise the issue-keyed ``_reviews_dir`` applies.
+    directory is scanned; otherwise the issue-keyed ``reviews_dir`` applies.
     Returns an empty list when the directory is absent or holds no parseable
     ``review-<int>.md`` or ``review-<int>.<round>.md`` file.
     """
     if directory is None:
-        directory = _reviews_dir(issue_number)
+        directory = reviews_dir(issue_number)
     if not directory.is_dir():
         return []
     # A later round, `review-<N>.<k>.md`, belongs to review `<N>` and is not a
@@ -624,7 +643,7 @@ def _next_iteration(
     When ``directory`` is given, the next unused iteration is computed over that
     explicit directory (the slug-aware paths-mode and PR-mode location the
     server supplies); when ``None``, behavior is keyed on the issue-keyed
-    ``_reviews_dir(issue_number)`` location.
+    ``reviews_dir(issue_number)`` location.
     """
     iterations = _iterations(issue_number, directory)
     return (iterations[-1] if iterations else 0) + 1
@@ -634,6 +653,15 @@ def _round_of(path: str | Path) -> int:
     """Return the round a review document's filename names, defaulting to 1."""
     match = re.fullmatch(r"review-\d+\.(\d+)", Path(path).stem)
     return int(match.group(1)) if match else 1
+
+
+def metadata_path(document: str | Path) -> str:
+    """Return the reviewed-state metadata path that sits beside a round ``document``.
+
+    ``review-<N>.md`` records its state in ``review-<N>.meta.json`` and
+    ``review-<N>.<k>.md`` in ``review-<N>.<k>.meta.json``.
+    """
+    return f"{str(document).removesuffix('.md')}.meta.json"
 
 
 def round_path(directory: Path, iteration: int, round: int) -> Path:
@@ -725,6 +753,7 @@ def _parse_finding_block(
     touched_commit = _extract_field(body, "Touched commit")
     basis, basis_evidence = _parse_basis(_extract_field(body, "Basis"))
     escalated = _extract_field(body, "Escalated")
+    origin = _extract_field(body, "Origin")
 
     # The issue text is the labelled `**Issue:**` paragraph for blocking
     # findings; advisory findings carry a bare paragraph between the Reference
@@ -743,6 +772,7 @@ def _parse_finding_block(
         basis=basis,
         basis_evidence=basis_evidence,
         escalated=escalated or None,
+        origin=origin or None,
     )
 
 
@@ -897,34 +927,23 @@ def parse_composition_roles(path: str | Path) -> list[str]:
     raises the endpoint's coverage warning, so it is the reportable outcome for
     a malformed header, not a reason to keep scanning.
     """
-    lines = Path(path).read_text().splitlines()
-    for line, in_fence in zip(lines, _fenced(lines)):
-        # Anchored to the header line, and fence-aware, per rule 1 above. The
-        # literal `role(s)` appears in ordinary finding prose whenever a review
-        # discusses this contract — which reviews of this repository routinely
-        # do — so an unanchored scan lets a finding body shadow a malformed
-        # header and the pass inherits a role nobody ran. Stopping at the first
-        # anchored line is deliberate: a header that names no stems yields
-        # nothing to inherit, which the caller reports as a coverage warning.
-        # Reading on would replace that visible failure with a silent wrong
-        # answer, and the warning is the only signal the composition drifted.
-        if in_fence or "Composition" not in line or "role(s)" not in line:
-            continue
-        match = _COMPOSITION_ROLES.search(line)
-        if match is None:
-            return []
-        stems = [
-            stem.strip() for stem in re.findall(r"`([^`]+)`", match.group("roles"))
-        ]
-        # An unfilled template still has its `<role-a>` placeholders. Treat
-        # those as nothing to inherit rather than dispatching a role by that
-        # name, which no `guide-map.role` entry could ever match.
-        return [
-            stem
-            for stem in stems
-            if stem and not (stem.startswith("<") and stem.endswith(">"))
-        ]
-    return []
+    line = _composition_line(Path(path).read_text().splitlines())
+    if line is None:
+        return []
+    match = _COMPOSITION_ROLES.search(line)
+    if match is None:
+        return []
+    stems = [
+        stem.strip() for stem in re.findall(r"`([^`]+)`", match.group("roles"))
+    ]
+    # An unfilled template still has its `<role-a>` placeholders. Treat those
+    # as nothing to inherit rather than dispatching a role by that name, which
+    # no `guide-map.role` entry could ever match.
+    return [
+        stem
+        for stem in stems
+        if stem and not (stem.startswith("<") and stem.endswith(">"))
+    ]
 
 
 def parse_review_document(
@@ -991,6 +1010,9 @@ def parse_review_document(
     pending_kinds: dict[str, str] = {}
     closed: list[str] = []
     rejected: list[str] = []
+    # Seeded ids by their disposition entry; read in the dispositions section.
+    dispositions: dict[str, dict[str, str]] = {}
+    dispositions_ids: list[str] = []
     # The ledger the current `## ` section is, if any.
     ledger: list[str] | None = None
 
@@ -1094,14 +1116,17 @@ def parse_review_document(
                     pending_confirmation if _PENDING_SECTION.match(line)
                     else closed if _CLOSED_SECTION.match(line)
                     else rejected if _REJECTED_SECTION.match(line)
+                    else dispositions_ids if _DISPOSITIONS_SECTION.match(line)
                     else None
                 )
                 continue
             if ledger is not None and (entry := _LEDGER_ENTRY.match(line)) is not None:
                 ledger.append(entry.group("id"))
+                rest = entry.group("rest") or ""
                 if ledger is pending_confirmation:
-                    rest = entry.group("rest") or ""
                     pending_kinds[entry.group("id")] = rest.split("—", 1)[0].strip()
+                elif ledger is dispositions_ids:
+                    dispositions[entry.group("id")] = _parse_disposition(rest)
                 continue
         if pending is not None:
             body_lines.append(line)
@@ -1118,7 +1143,24 @@ def parse_review_document(
         pending_kinds=pending_kinds,
         closed=closed,
         rejected=rejected,
+        dispositions=dispositions,
     )
+
+
+_REVIEWERS_PER_ROLE = re.compile(r"Composition:\s*`?(?P<n>\d+)`?\s*reviewer")
+
+
+def parse_reviewers_per_role(path: str | Path) -> int | None:
+    """Return the reviewers per role a document's Composition line records.
+
+    The line is selected as ``parse_composition_roles`` selects it — the first
+    line outside a fence carrying both ``Composition`` and ``role(s)`` — so a
+    finding body that quotes a Composition line cannot stand in for a header.
+    ``None`` when there is no such line or it does not state a number.
+    """
+    line = _composition_line(Path(path).read_text().splitlines())
+    match = _REVIEWERS_PER_ROLE.search(line) if line is not None else None
+    return int(match.group("n")) if match is not None else None
 
 
 def may_report_clean(
@@ -1223,6 +1265,7 @@ _OUTLINE_KEEP = (
     "**Reference:**",
     "**Basis:**",
     "**Escalated:**",
+    "**Origin:**",
     "**Touched commit:**",
     "**Tests to add:**",
     "**Corroboration:**",
@@ -1247,6 +1290,7 @@ _FIELD_LABELS = (
     "**Reference:**",
     "**Basis:**",
     "**Escalated:**",
+    "**Origin:**",
     "**Remediation:**",
     "**Tests to add:**",
     "**Touched commit:**",
@@ -1259,7 +1303,7 @@ _FIELD_LABELS = (
 # The single-line fields that may sit between `**Reference:**` and a bare
 # advisory paragraph. Only these are skipped while looking for the paragraph;
 # every other label ends it, so Remediation prose is never read as the issue.
-_PRECURSOR_LABELS = ("**Basis:**", "**Escalated:**")
+_PRECURSOR_LABELS = ("**Basis:**", "**Escalated:**", "**Origin:**")
 
 _ELIDED = "**Elided:** _(body elided — fetch with `sdlc_review_findings`)_"
 
@@ -1466,7 +1510,7 @@ def load_review_findings(
     When ``directory`` is given, ``review-*.md`` is globbed and resolved under
     that explicit directory (the slug-aware paths-mode and PR-mode location the
     server supplies); when ``None``, behavior is exactly as the issue-keyed
-    ``_reviews_dir(issue_number)`` location. With ``iteration=None`` the latest
+    ``reviews_dir(issue_number)`` location. With ``iteration=None`` the latest
     review is loaded; with an explicit integer, that review. Either way the
     document returned is the review's LATEST ROUND — ``review-<N>.<k>.md`` for
     the highest ``k`` on disk, or ``review-<N>.md`` when no later round exists. Raises ``ValueError`` with a clear
@@ -1474,7 +1518,7 @@ def load_review_findings(
     ``review-*.md``, or the requested explicit iteration's file does not exist.
     """
     if directory is None:
-        directory = _reviews_dir(issue_number)
+        directory = reviews_dir(issue_number)
     if not directory.is_dir():
         raise ValueError(
             f"No review documents found: directory {directory} does not "
@@ -1678,7 +1722,7 @@ def convert_pr_review_to_document(
     document = _render_github_findings_as_document(
         issue_number, iteration, pr_url, threads, body_findings
     )
-    directory = _reviews_dir(issue_number)
+    directory = reviews_dir(issue_number)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"review-{iteration}.md"
     path.write_text(document)
@@ -1913,7 +1957,7 @@ def _try_local_review(
     Returns ``None`` (rather than raising) when the directory or the requested
     iteration is absent, so callers can fall through to a ``gh``-based path.
     """
-    directory = _reviews_dir(issue_number)
+    directory = reviews_dir(issue_number)
     if not directory.is_dir():
         return None
     if iteration is None:
@@ -1957,3 +2001,48 @@ def fetch_issue_body(issue_number: int, repo: Repo | None = None) -> str:
         )
     )
     return body or ""
+
+
+_DISPOSITION_ENTRY = re.compile(
+    r"^(?P<disposition>[\w-]+)?\s*(?:—\s*(?!applied\b)(?P<agreement>[\w-]+))?"
+    r"(?:\s*—\s*applied\s+(?P<applied>\S+))?"
+)
+
+
+def _parse_disposition(rest: str) -> dict[str, str]:
+    """Read ``<disposition> — <agreement> — applied <yes|no|—>`` into a dict.
+
+    The dispositions are ``close``, ``carry``, ``reject``, ``reopen`` and
+    ``unexamined`` — a carry nobody judged, whose agreement is ``missing``,
+    kept apart from a carry so the ledger can report the two separately. The
+    agreements are ``unanimous``, ``majority``, ``split`` and ``missing``.
+    Values are lower-cased and kept as written even outside their
+    vocabularies, so a malformed entry reaches the ledger where it can be
+    seen rather than being dropped; a missing field reads as ``""``, and a
+    missing ``applied`` as ``—``.
+    """
+    match = _DISPOSITION_ENTRY.match(rest.strip())
+    groups = match.groupdict() if match else {}
+    return {
+        "disposition": (groups.get("disposition") or "").lower(),
+        "agreement": (groups.get("agreement") or "").lower(),
+        "applied": (groups.get("applied") or "—").lower(),
+    }
+
+
+def _composition_line(lines: list[str]) -> str | None:
+    """Return a review document's Composition header line, or ``None``.
+
+    The line is the FIRST one outside a code fence carrying both the literal
+    ``Composition`` and the literal ``role(s)`` — see rule 1 above. The
+    literal ``role(s)`` appears in ordinary finding prose whenever a review
+    discusses this contract, so an unanchored scan lets a finding body shadow
+    a malformed header. Stopping at the first anchored line is deliberate:
+    the callers report a header they cannot read (the roles parser as a
+    coverage warning), and reading on would replace that visible failure with
+    a silent wrong answer.
+    """
+    for line, in_fence in zip(lines, _fenced(lines)):
+        if not in_fence and "Composition" in line and "role(s)" in line:
+            return line
+    return None

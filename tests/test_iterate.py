@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -85,6 +85,46 @@ def _round(state, *findings, closed=(), rejected=(), pending=(), tokens_used=Non
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
+
+
+def test_write_json_should_leave_no_temporary_file_when_the_data_cannot_be_serialised(tmp_path):
+    """Test a failed atomic write raises and cleans up after itself.
+
+    Given:
+        Data holding a value json cannot serialise.
+    When:
+        write_json writes it.
+    Then:
+        It should raise TypeError, leave no file at the path and no
+        temporary file beside it.
+    """
+    # Arrange
+    path = tmp_path / "out" / "data.json"
+
+    # Act & assert
+    with pytest.raises(TypeError):
+        iterate.write_json(path, {"bad": object()}, prefix=".tmp.")
+    assert list(path.parent.iterdir()) == []
+
+
+def test_timestamp_should_format_a_moment_in_utc():
+    """Test the run's one timestamp writer.
+
+    Given:
+        A moment in a non-UTC zone.
+    When:
+        timestamp is called with it.
+    Then:
+        It should render the same instant in UTC with a trailing Z.
+    """
+    # Arrange
+    moment = datetime(2026, 1, 1, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+
+    # Act
+    rendered = iterate.timestamp(moment)
+
+    # Assert
+    assert rendered == "2026-01-01T12:00:00Z"
 
 
 def test_state_path_should_key_the_run_by_issue():
@@ -2406,3 +2446,634 @@ def test_saved_state_should_be_plain_json(tmp_path):
     # Assert
     data = json.loads(path.read_text())
     assert data["rounds"][0]["gating"] == ["B1"]
+
+
+# ---------------------------------------------------------------------------
+# Attribution in the round tool
+# ---------------------------------------------------------------------------
+
+
+def _attributed(finding_id, origin, severity="blocking", basis="defect", reference="`src/mod.py:1`"):
+    return ReviewFinding(
+        id=finding_id,
+        title=f"Finding {finding_id}",
+        severity=severity,
+        reference=reference,
+        issue="",
+        remediation="",
+        touched_commit=None,
+        basis=basis,
+        origin=origin,
+    )
+
+
+_B1 = _attributed("B1", "baseline")
+
+
+def test_record_round_should_record_new_regressions_and_latent_findings():
+    """Test a round's new findings are split by origin and latent ones reported.
+
+    Given:
+        Round 1 with B1, then round 2 carrying B1 and adding a regression of
+        B1 and a latent advisory.
+    When:
+        record_round folds round 2 in.
+    Then:
+        The summary should list both as new, the regression and the latent
+        apart, and the verdict should report the latent one.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+
+    # Act
+    state, verdict = _round(
+        state,
+        _B1,
+        _attributed("B2", "regression of B1@1 (abc1234)"),
+        _attributed("A2", "latent", severity="advisory", basis="criterion"),
+    )
+
+    # Assert
+    summary = state["rounds"][-1]
+    assert summary["new"] == ["B2", "A2"]
+    assert summary["regressions"] == ["B2"]
+    assert summary["latent"] == ["A2"]
+    assert verdict.latent == ["A2"]
+
+
+def test_record_round_should_not_call_a_reopened_finding_new():
+    """Test an id an earlier round closed is a reopen, not a new finding.
+
+    Given:
+        B1 open in round 1, closed in round 2, back in round 3 as latent.
+    When:
+        record_round folds round 3 in.
+    Then:
+        It should list nothing new and no latent finding.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state, _ = _round(state, closed=["B1"])
+
+    # Act
+    state, verdict = _round(state, _attributed("B1", "latent"))
+
+    # Assert
+    assert state["rounds"][-1]["new"] == []
+    assert verdict.latent == []
+
+
+def test_record_round_should_release_a_new_latent_judgement_finding_from_round_3():
+    """Test the frozen gating scope: from round 3 a latent finding gates only on a defect or criterion.
+
+    Given:
+        Two rounds with B1, then round 3 adding a latent rule finding and a
+        latent defect.
+    When:
+        record_round folds round 3 in.
+    Then:
+        The rule finding should be released — not gating, reported as debt —
+        and the defect should still gate.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state, _ = _round(state, _B1)
+
+    # Act
+    state, verdict = _round(
+        state, _B1, _attributed("B5", "latent", basis="rule"), _attributed("B6", "latent", basis="defect")
+    )
+
+    # Assert
+    assert state["rounds"][-1]["released"] == ["B5"]
+    assert "B5" not in verdict.gating and "B5" in verdict.debt
+    assert "B6" in verdict.gating
+
+
+def test_record_round_should_keep_a_released_latent_finding_released_while_it_stays_open():
+    """Test a release is a property of the finding, not of the round that released it.
+
+    Given:
+        Two rounds with B1, a third adding a latent rule finding B5 (released),
+        a fourth carrying both, and a fifth closing B1 and carrying B5 alone.
+    When:
+        record_round folds rounds 3, 4 and 5 in.
+    Then:
+        B5 should be out of the gating set and in the debt in rounds 3 and 4,
+        never be charged an attempt, and round 5, whose only open finding is
+        B5, should be clean.
+    """
+    # Arrange
+    released = _attributed("B5", "latent", basis="rule")
+    state, _ = _round(_state(), _B1)
+    state, _ = _round(state, _B1)
+
+    # Act
+    state, third = _round(state, _B1, released)
+    state, fourth = _round(state, _B1, released)
+    state, fifth = _round(state, released, closed=["B1"])
+
+    # Assert
+    for verdict in (third, fourth):
+        assert "B5" not in verdict.gating
+        assert verdict.debt.count("B5") == 1
+    assert state["rounds"][3]["released"] == ["B5"]
+    assert state["attempts"].get("B5", 0) == 0
+    assert fifth.verdict == "clean"
+    assert "B5" in fifth.debt
+
+
+def test_record_round_should_note_a_new_finding_with_no_recorded_origin():
+    """Test a new finding the consolidator gave no origin is named in a note.
+
+    Given:
+        Round 1 with B1, then round 2 carrying B1 and adding B2 with no
+        Origin line.
+    When:
+        record_round folds round 2 in.
+    Then:
+        The summary should list B2 as unrecorded and the verdict carry a note
+        that attribution did not run for it.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+
+    # Act
+    state, verdict = _round(state, _B1, _attributed("B2", None))
+
+    # Assert
+    assert state["rounds"][-1]["unrecorded"] == ["B2"]
+    assert any("B2" in note and "attribution did not run" in note for note in verdict.notes)
+
+
+def test_new_finding_ids_should_exclude_ids_any_earlier_round_held_closed_or_rejected():
+    """Test the one statement of what makes a finding new.
+
+    Given:
+        Earlier rounds that held B1, closed B2 and rejected A3.
+    When:
+        new_finding_ids is called with B1, B2, A3 and B4.
+    Then:
+        It should return only B4.
+    """
+    # Act
+    new = iterate.new_finding_ids([({"B1"}, {"B2"}, set()), (set(), set(), {"A3"})], ["B1", "B2", "A3", "B4"])
+
+    # Assert
+    assert new == ["B4"]
+
+
+def test_record_round_should_gate_a_new_latent_rule_finding_before_round_3():
+    """Test the release starts at round 3, not before.
+
+    Given:
+        Round 1 with B1, then round 2 adding a latent rule finding.
+    When:
+        record_round folds round 2 in.
+    Then:
+        The latent rule finding should gate and nothing be released.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+
+    # Act
+    state, verdict = _round(state, _B1, _attributed("B5", "latent", basis="rule"))
+
+    # Assert
+    assert state["rounds"][-1]["released"] == []
+    assert "B5" in verdict.gating
+
+
+def test_record_round_should_not_confirm_a_released_finding_that_leaves():
+    """Test a released latent finding that later disappears needs no confirmation.
+
+    Given:
+        A latent rule finding released in round 3, absent from round 4.
+    When:
+        record_round folds round 4 in.
+    Then:
+        It should not join the batched confirmation.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state, _ = _round(state, _B1)
+    state, _ = _round(state, _B1, _attributed("B5", "latent", basis="rule"))
+
+    # Act
+    state, _ = _round(state, _B1)
+
+    # Assert
+    assert [c["id"] for c in state["to_confirm"]] == []
+
+
+def test_record_round_should_plan_reverts_on_a_continue():
+    """Test revert on regression is planned when the loop continues.
+
+    Given:
+        B1 still open in round 2 alongside a new regression of the commit
+        that remediated it.
+    When:
+        record_round folds round 2 in.
+    Then:
+        It should continue, plan a revert-on-regression of that commit, and
+        store it as pending.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+
+    # Act
+    state, verdict = _round(state, _B1, _attributed("B2", "regression of B1@1 (abc1234)"))
+
+    # Assert
+    assert verdict.verdict == "continue"
+    assert verdict.reverts == [
+        {"commit": "abc1234", "finding": "B1", "regressions": ["B2"], "guard": "revert-on-regression"}
+    ]
+    assert state["pending_reverts"] == verdict.reverts
+
+
+def test_record_round_should_plan_a_balloon_revert():
+    """Test the balloon guard fires through the round tool.
+
+    Given:
+        Round 1 with B1, B2 and B3 in src/a; round 2 closing B1 and B3 while
+        a blocking regression of B1's commit appears in src/b.
+    When:
+        record_round folds round 2 in.
+    Then:
+        It should continue and plan a balloon revert of that commit.
+    """
+    # Arrange
+    in_a = [_attributed(i, "baseline", reference=f"`src/a/{i}.py:1`") for i in ("B1", "B2", "B3")]
+    state, _ = _round(_state(), *in_a)
+
+    # Act
+    state, verdict = _round(
+        state,
+        in_a[1],
+        _attributed("B4", "regression of B1@1 (abc1234)", reference="`src/b/w.py:2`"),
+        closed=["B1", "B3"],
+    )
+
+    # Assert
+    assert verdict.verdict == "continue"
+    assert [(r["commit"], r["finding"], r["guard"]) for r in verdict.reverts] == [("abc1234", "B1", "balloon")]
+
+
+def test_record_round_should_only_name_the_reverts_when_the_loop_stops():
+    """Test a run that stops makes no revert, and says which it would have made.
+
+    Given:
+        max-rounds 2, and round 2 with B1 open and a regression of its commit.
+    When:
+        record_round folds round 2 in.
+    Then:
+        It should stop on max-rounds, plan nothing, and note the revert not made.
+    """
+    # Arrange
+    state, _ = _round(_state(caps=_caps(**{"max-rounds": 2})), _B1)
+
+    # Act
+    state, verdict = _round(state, _B1, _attributed("B2", "regression of B1@1 (abc1234)"))
+
+    # Assert
+    assert (verdict.verdict, verdict.condition) == ("stop", "max-rounds")
+    assert verdict.reverts == [] and state["pending_reverts"] == []
+    assert any(n.startswith("Not reverted, because the loop does not continue: abc1234") for n in verdict.notes)
+
+
+def test_record_round_should_stop_on_the_regression_trip_before_the_attempt_cap():
+    """Test two consecutive rounds of regressions trip, ahead of the per-finding caps.
+
+    Given:
+        regression-floor 1, and rounds 2 and 3 each adding a regression,
+        with B1 also exhausting max-attempts-per-finding (2) in round 3.
+    When:
+        record_round folds round 3 in.
+    Then:
+        It should stop on regression-trip, not max-attempts-per-finding.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"regression-floor": 1, "regression-budget": 1.0}))
+    state, _ = _round(state, _B1)
+    regression_2 = _attributed("B2", "regression of B1@1 (abc1234)", reference="`src/mod.py:9`")
+    state, second = _round(state, _B1, regression_2)
+
+    # Act
+    state, verdict = _round(state, _B1, regression_2, _attributed("B3", "regression of B1@2 (def5678)"))
+
+    # Assert
+    assert second.verdict == "continue"
+    assert (verdict.verdict, verdict.condition) == ("stop", "regression-trip")
+    assert verdict.detail.startswith("regressions in 2 consecutive rounds")
+
+
+def test_record_round_should_never_trip_on_latent_findings():
+    """Test recall noise is excluded from the regression trip.
+
+    Given:
+        regression-floor 1, and rounds 2 and 3 each adding latent findings.
+    When:
+        record_round folds round 3 in.
+    Then:
+        It should not stop on regression-trip.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"regression-floor": 1, "stall-rounds": 9, "max-attempts-per-finding": 9}))
+    state, _ = _round(state, _B1)
+    state, _ = _round(state, _B1, _attributed("B2", "latent"))
+
+    # Act
+    state, verdict = _round(state, _B1, _attributed("B2", "latent"), _attributed("B3", "latent"))
+
+    # Assert
+    assert verdict.verdict == "continue"
+
+
+def test_record_round_should_not_exhaust_the_attempts_of_a_latent_finding():
+    """Test max-attempts-per-finding does not read a latent finding.
+
+    Given:
+        max-attempts-per-finding 1, and a latent defect B2 new in round 2
+        and still open in rounds 3 and 4.
+    When:
+        record_round folds round 4 in.
+    Then:
+        It should continue rather than stop on the attempt cap.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"max-attempts-per-finding": 1, "stall-rounds": 9}))
+    state, _ = _round(state, _attributed("A1", "baseline", severity="advisory", basis="judgement"))
+    latent = _attributed("B2", "latent")
+    state, _ = _round(state, latent)
+    state, _ = _round(state, latent)
+
+    # Act
+    state, verdict = _round(state, latent)
+
+    # Assert
+    assert state["attempts"]["B2"] >= 1
+    assert verdict.verdict == "continue"
+
+
+def test_record_round_should_record_the_head_it_reviewed():
+    """Test the round's head is kept on its summary.
+
+    Given:
+        A gated run.
+    When:
+        record_round is called with a head.
+    Then:
+        The summary should carry it.
+    """
+    # Arrange
+    document = _document(_B1)
+
+    # Act
+    state, _ = iterate.record_round(_state(), document, head="a" * 40, now=T0)
+
+    # Assert
+    assert state["rounds"][-1]["head"] == "a" * 40
+
+
+# ---------------------------------------------------------------------------
+# Reverts and churn
+# ---------------------------------------------------------------------------
+
+
+_PLAN = {"commit": "abc1234", "finding": "B1", "regressions": ["B2"], "guard": "revert-on-regression"}
+
+
+def test_record_revert_should_record_the_event_without_charging_a_revert_on_regression():
+    """Test a carried-out revert-on-regression is recorded and exempted, not charged again.
+
+    Given:
+        A state with one round recorded and a revert-on-regression pending.
+    When:
+        record_revert is called.
+    Then:
+        It should record the event in round 1 with the reverted commit's
+        subject, leave B1's attempts as they
+        were (the round charged them), record the revert commit as checked,
+        clear the plan, and not mutate the input.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state["pending_reverts"] = [dict(_PLAN)]
+
+    # Act
+    result = iterate.record_revert(
+        state, _PLAN, revert_commit="r" * 40, reverted="abc1234" + "0" * 33, subject="fixup! feat: app", now=T0
+    )
+
+    # Assert
+    assert result["reverts"] == [
+        {
+            "commit": "abc1234" + "0" * 33,
+            "subject": "fixup! feat: app",
+            "revert_commit": "r" * 40,
+            "finding": "B1",
+            "regressions": ["B2"],
+            "guard": "revert-on-regression",
+            "round": 1,
+            "at": "2026-01-01T12:00:00Z",
+        }
+    ]
+    assert result["attempts"].get("B1", 0) == state["attempts"].get("B1", 0)
+    assert "r" * 40 in result["checked"]
+    assert result["pending_reverts"] == []
+    assert result["history"][-1]["event"] == "revert"
+    assert state["pending_reverts"] == [_PLAN]
+
+
+def test_record_revert_should_charge_a_balloon_reverts_closed_finding_an_attempt():
+    """Test a balloon revert charges the closed finding whose remediation it undid.
+
+    Given:
+        A state with one round recorded and a balloon revert of B1's
+        remediation pending.
+    When:
+        record_revert is called.
+    Then:
+        B1 should be charged exactly one attempt.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    plan = dict(_PLAN, guard="balloon")
+    state["pending_reverts"] = [plan]
+
+    # Act
+    result = iterate.record_revert(state, plan, revert_commit="r" * 40, reverted="1" * 40, now=T0)
+
+    # Assert
+    assert result["attempts"]["B1"] == state["attempts"].get("B1", 0) + 1
+
+
+def test_record_revert_should_leave_one_attempt_after_a_planned_revert_on_regression():
+    """Test a remediation undone by revert-on-regression costs its finding one attempt in all.
+
+    Given:
+        Round 1 with B1, then round 2 carrying B1 and adding a regression of
+        B1 that plans a revert-on-regression.
+    When:
+        The planned revert is carried out with record_revert.
+    Then:
+        B1 should have exactly one attempt.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state, verdict = _round(state, _B1, _attributed("B2", "regression of B1@1 (abc1234)"))
+    [plan] = verdict.reverts
+
+    # Act
+    result = iterate.record_revert(state, plan, revert_commit="r" * 40, reverted="abc1234" + "0" * 33, now=T0)
+
+    # Assert
+    assert plan["guard"] == "revert-on-regression"
+    assert result["attempts"]["B1"] == 1
+
+
+def test_reverted_since_last_round_should_return_only_this_rounds_reverts():
+    """Test the next review is told only of reverts made since the last round.
+
+    Given:
+        A revert recorded after round 1, then round 2 recorded and another revert.
+    When:
+        reverted_since_last_round is called after each.
+    Then:
+        It should return the first revert, then only the second.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state = iterate.record_revert(state, _PLAN, revert_commit="r" * 40, reverted="1" * 40, now=T0)
+    first = iterate.reverted_since_last_round(state)
+    state, _ = _round(state, _B1)
+    state = iterate.record_revert(state, dict(_PLAN, commit="def5678"), revert_commit="s" * 40, reverted="2" * 40, now=T0)
+
+    # Act
+    second = iterate.reverted_since_last_round(state)
+
+    # Assert
+    assert [r["commit"] for r in first] == ["1" * 40]
+    assert [r["commit"] for r in second] == ["2" * 40]
+
+
+def test_reverted_remediations_should_return_every_revert_oldest_first():
+    """Test the remediator is told of every revert the run has made.
+
+    Given:
+        A revert recorded after round 1, then round 2 recorded and another revert.
+    When:
+        reverted_remediations is called.
+    Then:
+        It should return both reverts, oldest first.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state = iterate.record_revert(state, _PLAN, revert_commit="r" * 40, reverted="1" * 40, now=T0)
+    state, _ = _round(state, _B1)
+    state = iterate.record_revert(state, dict(_PLAN, commit="def5678"), revert_commit="s" * 40, reverted="2" * 40, now=T0)
+
+    # Act
+    reverts = iterate.reverted_remediations(state)
+
+    # Assert
+    assert [r["commit"] for r in reverts] == ["1" * 40, "2" * 40]
+
+
+def test_reverted_remediations_should_return_nothing_before_a_revert():
+    """Test a run with no revert has nothing to retry.
+
+    Given:
+        A run with one round recorded and no revert.
+    When:
+        reverted_remediations is called.
+    Then:
+        It should return an empty list.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+
+    # Act
+    reverts = iterate.reverted_remediations(state)
+
+    # Assert
+    assert reverts == []
+
+
+def test_record_churn_should_flag_the_finding_without_dropping_it():
+    """Test churn is recorded per reversed commit with its admission flag.
+
+    Given:
+        Two reversed commits for B1.
+    When:
+        record_churn is called, not admitted.
+    Then:
+        It should record two flags naming B1, unadmitted, in round 1, and
+        leave the finding's open state untouched.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    entries = [{"commit": "1" * 40, "share": 0.75}, {"commit": "2" * 40, "share": 0.6}]
+
+    # Act
+    result = iterate.record_churn(state, "B1", entries, admitted=False, now=T0)
+
+    # Assert
+    assert [(c["commit"], c["finding"], c["admitted"], c["round"]) for c in result["churn"]] == [
+        ("1" * 40, "B1", False, 1),
+        ("2" * 40, "B1", False, 1),
+    ]
+    assert result["rounds"] == state["rounds"]
+    assert "churn" not in state or state["churn"] == []
+
+
+def test_default_regression_floor_should_equal_the_bundled_config():
+    """Test DEFAULT_REGRESSION_FLOOR cannot drift from config.json's `regression-floor`.
+
+    Given:
+        The bundled config's iterate section.
+    When:
+        DEFAULT_REGRESSION_FLOOR, the fallback for a pre-origin state, is compared with it.
+    Then:
+        It should equal the bundled `regression-floor`.
+    """
+    # Arrange
+    bundled = guides.load_package_default()["iterate"]
+
+    # Act & assert
+    assert iterate.DEFAULT_REGRESSION_FLOOR == bundled["regression-floor"]
+
+
+def test_default_regression_budget_should_equal_the_bundled_config():
+    """Test DEFAULT_REGRESSION_BUDGET cannot drift from config.json's `regression-budget`.
+
+    Given:
+        The bundled config's iterate section.
+    When:
+        DEFAULT_REGRESSION_BUDGET, the fallback for a pre-origin state, is compared with it.
+    Then:
+        It should equal the bundled `regression-budget`.
+    """
+    # Arrange
+    bundled = guides.load_package_default()["iterate"]
+
+    # Act & assert
+    assert iterate.DEFAULT_REGRESSION_BUDGET == bundled["regression-budget"]
+
+
+def test_default_churn_share_should_equal_the_bundled_config():
+    """Test DEFAULT_CHURN_SHARE cannot drift from config.json's `churn-share`.
+
+    Given:
+        The bundled config's iterate section.
+    When:
+        DEFAULT_CHURN_SHARE, the fallback for a pre-origin state, is compared with it.
+    Then:
+        It should equal the bundled `churn-share`.
+    """
+    # Arrange
+    bundled = guides.load_package_default()["iterate"]
+
+    # Act & assert
+    assert iterate.DEFAULT_CHURN_SHARE == bundled["churn-share"]

@@ -17,6 +17,7 @@
     "stall-rounds": 2,
     "regression-floor": 2,
     "regression-budget": 1.0,
+    "churn-share": 0.5,
     "max-remediation-lines": 200,
     "max-stage-attempts": 3,
     "budget": { "wall-clock": "2h", "tokens": null },

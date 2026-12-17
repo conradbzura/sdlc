@@ -37,6 +37,11 @@ def _section(text: str, heading: str) -> str:
     return text[start : nxt if nxt != -1 else len(text)]
 
 
+def _line(text: str, prefix: str) -> str:
+    """Return the single line starting with ``prefix``; Markdown prose here is never hard-wrapped."""
+    return next(line for line in text.splitlines() if line.startswith(prefix))
+
+
 def _waiver(name: str) -> tuple[str, str]:
     """Return ``(fenced Iterate mode span, the rest of the skill)`` for a stage skill."""
     text = (SKILLS / f"{name}.md").read_text()
@@ -894,6 +899,9 @@ def test_review_skill_should_fence_the_clean_tree_rule():
         "sdlc_iterate_check",
         "sdlc_iterate_round",
         "sdlc_iterate_record",
+        "sdlc_iterate_origin",
+        "sdlc_iterate_churn",
+        "sdlc_iterate_revert",
     ],
 )
 def test_agents_md_should_list_each_iterate_tool(tool):
@@ -1169,3 +1177,260 @@ def test_iterate_skill_should_keep_the_closure_rule_out_of_the_escalation_list()
     # Assert
     assert not any("closure rules" in item for item in items)
     assert "A gated removal that fails the closure rules does not escalate" in section
+
+
+# ---------------------------------------------------------------------------
+# Attribution, reverts, churn and the ledger
+# ---------------------------------------------------------------------------
+
+
+def test_iterate_skill_should_revert_before_remediating():
+    """Test a planned revert is carried out before the next remediation.
+
+    Given:
+        Step 7 of the iterate skill.
+    When:
+        It is read.
+    Then:
+        A Revert step should come before Remediate, call sdlc_iterate_revert
+        and name both guards.
+    """
+    # Arrange
+    step = _section(_text(), "### 7. Remediation rounds")
+
+    # Act & assert
+    revert = step.index("0. **Revert.**")
+    assert revert < step.index("1. **Remediate.**")
+    assert "`sdlc_iterate_revert(<N>)`" in step
+    assert "the balloon guard" in step
+
+
+def test_iterate_skill_should_retry_each_reverted_finding_where_it_gates():
+    """Test a reverted finding is retried in the round it gates, from injected data.
+
+    Given:
+        Step 7's Revert step.
+    When:
+        It is read.
+    Then:
+        A revert-on-regression finding should be retried by step 1 through
+        the `Reverted remediations:` directive, and a balloon-reverted
+        finding once the next review restores it.
+    """
+    # Arrange
+    revert = _line(_section(_text(), "### 7. Remediation rounds"), "0. **Revert.**")
+
+    # Act & assert
+    assert "step 1" in revert
+    assert "`Reverted remediations:`" in revert
+    assert "balloon-reverted finding" in revert
+    assert "the next review restores it" in revert
+
+
+def test_iterate_skill_should_record_a_hypothesis_and_check_churn_before_each_commit():
+    """Test each remediation is preceded by its hypothesis and checked for churn.
+
+    Given:
+        Step 7's Remediate step.
+    When:
+        It is read.
+    Then:
+        It should record a hypothesis before each remediation and run
+        sdlc_iterate_churn before each commit, routing its three answers.
+    """
+    # Arrange
+    remediate = _line(_section(_text(), "### 7. Remediation rounds"), "1. **Remediate.**")
+
+    # Act & assert
+    assert 'records a one-line hypothesis (`sdlc_iterate_record(event="hypothesis")`)' in remediate
+    assert "with the files staged, runs `sdlc_iterate_churn`" in remediate
+    assert "`PASS` or `ADMIT` → commit; `ESCALATE` → step 10, committing nothing" in remediate
+
+
+def test_iterate_skill_should_check_churn_before_committing_the_rest():
+    """Test step 7.2's leftover remediations are churn-checked before their commit.
+
+    Given:
+        Step 7's Commit-the-rest step.
+    When:
+        It is read.
+    Then:
+        It should call sdlc_iterate_churn before sdlc_commit(iterate=True).
+    """
+    # Arrange
+    rest = _line(_section(_text(), "### 7. Remediation rounds"), "2. **Commit the rest.**")
+
+    # Act & assert
+    assert rest.index("sdlc_iterate_churn") < rest.index("sdlc_commit(iterate=True)")
+
+
+def test_iterate_skill_invariants_should_churn_check_every_remediation_commit():
+    """Test the Invariants require a churn check before each remediation commit.
+
+    Given:
+        The Invariants section.
+    When:
+        Its commit rule is read.
+    Then:
+        It should name sdlc_iterate_churn beside the `Remediates:` trailer.
+    """
+    # Arrange
+    rule = _line(_section(_text(), "## Invariants"), "- MUST commit every remediation")
+
+    # Act & assert
+    assert "`Remediates:" in rule
+    assert "sdlc_iterate_churn" in rule
+
+
+def test_iterate_skill_should_name_the_origin_based_stop_conditions():
+    """Test the caps paragraph states the regression trip and the displaced problem.
+
+    Given:
+        Step 7's statement of the caps the round tool enforces.
+    When:
+        It is read.
+    Then:
+        It should give the regression trip's formula over two rounds and the
+        displaced-problem condition.
+    """
+    # Arrange
+    caps = _line(_section(_text(), "### 7. Remediation rounds"), "The round tool enforces the caps:")
+
+    # Act & assert
+    assert "`regression-trip` (regressions ≥ `max(regression-floor, regression-budget × closed)` two rounds running)" in caps
+    assert "`displaced-problem`" in caps
+    assert "inactive until findings record a nature" in caps
+
+
+@pytest.mark.parametrize("reason", ["`churn`", "`revert-failed`", "`no-alternative`", "`regression-trip`", "`displaced-problem`"])
+def test_iterate_skill_should_name_each_new_ending_in_the_summary(reason):
+    """Test the summary can name every new reason the loop ends on.
+
+    Given:
+        Step 10's list of ending conditions.
+    When:
+        It is read.
+    Then:
+        It should name the reason.
+    """
+    # Arrange
+    ending = _line(_section(_text(), "### 10. Summary"), "- **names the condition that ended the loop**")
+
+    # Act & assert
+    assert reason in ending
+
+
+def test_iterate_skill_should_escalate_on_churn_and_a_failed_revert():
+    """Test the escalation list covers the new tools' escalations.
+
+    Given:
+        The Escalation section.
+    When:
+        It is read.
+    Then:
+        It should name churn, a failed revert and no alternative.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act & assert
+    for token in ("`ESCALATE (churn)`", "`ESCALATE (revert-failed)`", "`no-alternative`"):
+        assert token in section, token
+
+
+@pytest.mark.parametrize("shape", ["`ADMIT`", "`Reverted`", "`Nothing to revert.`", "`recorded`", "`<id>: origin:`", "`<id>: check:`"])
+def test_iterate_skill_should_accept_the_new_tools_success_shapes(shape):
+    """Test a new tool's success reply is not mistaken for an escalation.
+
+    Given:
+        The Escalation section's list of success shapes.
+    When:
+        It is read.
+    Then:
+        It should list the shape.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act & assert
+    assert shape in section
+
+
+def test_iterate_skill_should_retry_a_refused_origin_request_once():
+    """Test a refused origin request is corrected and retried, not escalated at once.
+
+    Given:
+        The Escalation section.
+    When:
+        Its retry exception is read.
+    Then:
+        It should name the origin tool's refusal among the replies retried once.
+    """
+    # Arrange
+    retry = _line(_section(_text(), "## Escalation"), "An escalation ends the run")
+
+    # Act & assert
+    exception = retry[retry.index("Except:"):]
+    assert "`Origin not attributed:`" in exception
+    assert "retried once" in exception
+
+
+def test_iterate_skill_should_map_the_shas_after_the_autosquash_and_the_regroup():
+    """Test the finalize event runs once the history is final.
+
+    Given:
+        Step 9's autosquash item.
+    When:
+        It is read.
+    Then:
+        The finalize event should follow the autosquash's diff check and the
+        regroup, so the map never names a commit the regroup dissolved.
+    """
+    # Arrange
+    item = _line(_section(_text(), "### 9. Finalize pass"), "2. **The deferred autosquash.**")
+
+    # Act
+    finalize = item.index('sdlc_iterate_record(<N>, event="finalize", base=<that merge-base>)')
+
+    # Assert
+    assert item.index('`git diff "$pre" HEAD` MUST print nothing') < item.index("regroup it") < finalize
+
+
+def test_iterate_skill_should_read_the_ledger_into_the_summary():
+    """Test the summary reports attribution from the ledger.
+
+    Given:
+        Step 10.
+    When:
+        It is read.
+    Then:
+        It should read iterate-<#>.json for regressions, reverts, the three
+        outcomes and latent findings as recall, not progress.
+    """
+    # Arrange
+    summary = _section(_text(), "### 10. Summary")
+
+    # Act & assert
+    assert "`.sdlc/reviews/issue-#<N>/iterate-<#>.json`" in summary
+    for outcome in ("strategy-right", "strategy-wrong", "execution-poor"):
+        assert outcome in summary, outcome
+    assert "recall, not progress" in summary
+
+
+def test_iterate_skill_should_say_the_regression_caps_are_consumed():
+    """Test the caps directive no longer says the regression caps are unused.
+
+    Given:
+        The Arguments section's caps directive.
+    When:
+        It is read.
+    Then:
+        It should say the regression caps set the trip and churn-share the
+        churn check, and not that they are not consumed.
+    """
+    # Arrange
+    directive = _line(_section(_text(), "## Arguments"), "- `Iterate caps: {…}`")
+
+    # Act & assert
+    assert "`regression-floor` and `regression-budget` set the regression trip; `churn-share` the churn check" in directive
+    assert "not consumed yet" not in directive

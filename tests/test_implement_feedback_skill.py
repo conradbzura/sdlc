@@ -1,9 +1,10 @@
-"""Pin the `implement-feedback` skill's treatment of the three severity tiers.
+"""Pin the `implement-feedback` skill's treatment of the three severity tiers and its loop rules.
 
 The skill is an instruction document, so its prose is its contract: an agent
 following it has no way to discover that the review document it is walking
 carries a tier the skill never mentions. These tests assert the tiers the
-document can hold are the tiers the walk accounts for.
+document can hold are the tiers the walk accounts for, and that a loop's
+remediator records its hypothesis and checks churn before each commit.
 """
 
 from __future__ import annotations
@@ -226,3 +227,119 @@ def test_implement_feedback_should_name_the_basis_among_finding_fields():
     # Act & assert
     assert "a `Basis` (`defect`, `criterion`, `rule` or `judgement`" in text
     assert "`unrecorded` on a document that predates the field" in text
+
+
+def _iterate_span() -> str:
+    """The skill's fenced Iterate mode section."""
+    text = _skill_text()
+    start = text.index("<!-- iterate:begin -->")
+    return text[start : text.index("<!-- iterate:end -->", start)]
+
+
+def test_the_iterate_span_should_record_a_hypothesis_then_check_churn_before_committing():
+    """Test a loop's remediator states its hypothesis first and checks churn before each commit.
+
+    Given:
+        The fenced Iterate mode section.
+    When:
+        Its hypothesis and churn instruction is read.
+    Then:
+        The hypothesis call should come before the churn call, the churn
+        call should run on staged files before the commit, and its three
+        answers should be routed.
+    """
+    # Arrange
+    span = _iterate_span()
+
+    # Act
+    hypothesis = span.index('sdlc_iterate_record(<N>, event="hypothesis", finding="<id>", hypothesis="<…>")')
+    churn = span.index('sdlc_iterate_churn(<N>, "<id>")')
+
+    # Assert
+    assert hypothesis < churn
+    assert "Before editing for a finding, record a one-line hypothesis" in span
+    paragraph = next(line for line in span.splitlines() if "sdlc_iterate_churn" in line)
+    assert "staged" in paragraph
+    assert paragraph.index("sdlc_iterate_churn") < paragraph.index("→ commit")
+    assert "`PASS` or `ADMIT` → commit; `ESCALATE (churn)` → commit nothing" in span
+
+
+def _reverted_rule() -> str:
+    span = _iterate_span()
+    start = span.index("A finding named in the `Reverted remediations:` directive")
+    return span[start:span.index("\n", start)]
+
+
+def test_the_iterate_span_should_except_a_reverted_finding_from_the_pre_selected_option():
+    """Test the waiver's apply-the-[x] rule yields to the reverted set.
+
+    Given:
+        The fenced Iterate mode section's approval-gate waiver.
+    When:
+        It is read.
+    Then:
+        It should except a reverted finding from applying its `[x]`.
+    """
+    # Arrange
+    waiver = next(line for line in _iterate_span().splitlines() if line.startswith("- **The per-finding approval gate**"))
+
+    # Act & assert
+    assert "pre-selected `[x]` remediation without asking (a reverted finding excepted" in waiver
+
+
+def test_the_iterate_span_should_take_a_reverted_finding_from_the_injected_directive():
+    """Test the reverted set is read from the endpoint's directive.
+
+    Given:
+        The fenced Iterate mode section.
+    When:
+        Its reverted-finding rule is read.
+    Then:
+        It should name the `Reverted remediations:` directive as the source
+        and a listed `[ ]` alternative as what is applied.
+    """
+    # Act
+    rule = _reverted_rule()
+
+    # Assert
+    assert "`Reverted remediations:`" in rule
+    assert "`[ ]` alternative" in rule
+
+
+def test_the_iterate_span_should_escalate_no_alternative_when_only_other_remains():
+    """Test a reverted finding with nothing else to try escalates.
+
+    Given:
+        The fenced Iterate mode section.
+    When:
+        Its reverted-finding rule is read.
+    Then:
+        It should escalate `no-alternative` when only `Other` remains.
+    """
+    # Act
+    rule = _reverted_rule()
+
+    # Assert
+    assert "only `Other` remains" in rule
+    assert "`no-alternative`" in rule
+
+
+def test_the_hypothesis_and_churn_rules_should_stay_inside_the_iterate_fence():
+    """Test an ordinary remediation never pays for the loop's ledger rules.
+
+    Given:
+        The skill with its iterate span removed.
+    When:
+        It is searched for the loop's ledger tools.
+    Then:
+        Neither tool should be named.
+    """
+    # Arrange
+    text = _skill_text()
+    start = text.index("<!-- iterate:begin -->")
+    end = text.index("<!-- iterate:end -->", start)
+    outside = text[:start] + text[end:]
+
+    # Act & assert
+    assert "sdlc_iterate_churn" not in outside
+    assert 'event="hypothesis"' not in outside

@@ -2589,17 +2589,17 @@ def test_the_iterate_rules_should_define_an_escalation_entrys_outcomes():
     assert "declining one makes it gate again" in pending
 
 
-def test_the_iterate_rules_should_freeze_gating_scope_inactively():
-    """Test the frozen gating scope is stated and stated inactive.
+def test_the_iterate_rules_should_freeze_gating_scope():
+    """Test the frozen gating scope is stated and active.
 
     Given:
-        The origin facet that freezing depends on arrives in a later issue.
+        Findings now record an origin.
     When:
         The iterate-fenced rules are read.
     Then:
         From round 3 a new latent finding should gate only on a defect or
-        criterion basis, and the rule should say it is inactive until
-        findings record an origin.
+        criterion basis, the round tool recording any other as debt, and
+        the rule should no longer say it is inactive.
     """
     # Arrange
     rules = _iterate_spans()
@@ -2607,7 +2607,287 @@ def test_the_iterate_rules_should_freeze_gating_scope_inactively():
     # Act & assert
     assert "From round 3 a new finding whose origin is `latent`" in rules
     assert "gates only on a `defect` or `criterion` basis" in rules
-    assert "inactive until findings record an origin" in rules
+    assert "the round tool records any other as debt" in rules
+    assert "inactive until findings record an origin" not in rules
+
+
+def _origin_rule() -> str:
+    return _line(_iterate_spans(), "- **(iterate)** Give every finding an `**Origin:**` line")
+
+
+def test_the_origin_rule_should_make_round_1_baseline_and_keep_earlier_origins():
+    """Test round 1 is baseline and carried or restored findings keep their origin.
+
+    Given:
+        The iterate-fenced origin rule at step 8.
+    When:
+        It is read.
+    Then:
+        Round 1 should be `baseline`, and a carried or restored finding
+        should keep the origin recorded earlier.
+    """
+    # Arrange
+    rule = _origin_rule()
+
+    # Act & assert
+    assert "Round 1: `baseline`" in rule
+    assert re.search(r"carried[^.;]*keeps", rule)
+    assert re.search(r"restored[^.;]*earlier round", rule)
+
+
+def test_the_origin_rule_should_show_one_concrete_origin_request():
+    """Test the origin call shows a finding object with its values, `held` included.
+
+    Given:
+        The iterate-fenced origin rule at step 8.
+    When:
+        It is read.
+    Then:
+        It should call sdlc_iterate_origin with an example object carrying
+        the bare basis word, the omission flag and `held`, and put the
+        probe answers in that finding's `held`.
+    """
+    # Arrange
+    rule = _origin_rule()
+
+    # Act & assert
+    assert "`sdlc_iterate_origin(<N>," in rule
+    for token in ('"basis": "defect"', '"omission": false', '"held": {}', "`basis` the bare word"):
+        assert token in rule, token
+    assert "`held` on that finding's object" in rule
+
+
+def test_the_origin_rule_should_define_omission_by_what_the_finding_reports():
+    """Test the omission flag is defined by the finding, not by a touched commit.
+
+    Given:
+        The iterate-fenced origin rule at step 8.
+    When:
+        It is read.
+    Then:
+        It should define `omission` as a change that should have been made
+        and was not, and never by `(no commit — omission)`.
+    """
+    # Arrange
+    rule = _origin_rule()
+
+    # Act & assert
+    assert "`omission` true when the finding reports a change that should have been made and was not" in rule
+    assert "(no commit — omission)" not in rule
+
+
+def test_the_origin_rule_should_call_the_tool_once_ids_are_assigned():
+    """Test the origin call waits for the ids it echoes.
+
+    Given:
+        The iterate-fenced origin rule at step 8.
+    When:
+        It is read.
+    Then:
+        It should defer the call until "Assign stable IDs" has run.
+    """
+    # Act & assert
+    assert 'once "Assign stable IDs" below has given them ids' in _origin_rule()
+
+
+def test_the_origin_rule_should_accept_undetermined_and_hide_origin_from_phase_1():
+    """Test the consolidator never guesses and phase-1 reviewers never see origin.
+
+    Given:
+        The iterate-fenced origin rule at step 8.
+    When:
+        It is read.
+    Then:
+        `undetermined (<reason>)` should be an answer, and only phase-1
+        reviewers should be denied an origin.
+    """
+    # Arrange
+    rule = _origin_rule()
+
+    # Act & assert
+    assert "`undetermined (<reason>)` is an answer" in rule
+    assert "Phase-1 reviewers are never given an origin" in rule
+    assert "No reviewer is given an origin." not in rule
+
+
+def test_the_origin_rule_should_resend_only_the_probed_findings_until_each_has_an_origin():
+    """Test the origin round trip names what to resend and when it ends.
+
+    Given:
+        The iterate-fenced origin rule at step 8.
+    When:
+        It is read.
+    Then:
+        It should resend only the findings whose line was `check:`, treat an
+        `origin:` line as final, and end when every finding has one.
+    """
+    # Arrange
+    rule = _origin_rule()
+
+    # Act & assert
+    assert re.search(r"[Rr]esend only[^.]*`check:`", rule)
+    assert re.search(r"`origin:` line is final", rule)
+    assert re.search(r"ends when every finding has one", rule)
+
+
+def test_the_origin_rule_should_require_a_quoted_line_for_a_judged_answer():
+    """Test a judged `held` answer records the line it rests on.
+
+    Given:
+        The iterate-fenced origin rule at step 8.
+    When:
+        It is read.
+    Then:
+        A judged `latent` should cite a quoted line where the finding held,
+        and a judged regression one where it did not.
+    """
+    # Arrange
+    rule = _origin_rule()
+
+    # Act & assert
+    assert 'held at <sha7>: "' in rule
+    assert 'absent at <sha7>: "' in rule
+
+
+def test_the_reviewer_brief_should_carry_no_origin():
+    """Test phase-1 reviewers never see origin.
+
+    Given:
+        The phase-1 reviewer brief.
+    When:
+        It is read.
+    Then:
+        It should name no origin, origin line or origin tool.
+    """
+    # Act & assert
+    assert not re.search(r"\borigins?\b", _reviewer_brief(), flags=re.IGNORECASE)
+
+
+def test_the_dispositions_rule_should_reach_only_an_iterate_re_review():
+    """Test the dispositions section is asked for only on a loop's re-review.
+
+    Given:
+        The review skill assembled for each mode.
+    When:
+        The dispositions rule is looked for.
+    Then:
+        It should appear only when assembled for both re-review and iterate.
+    """
+    # Arrange
+    marker = "Write the `## Dispositions this round` section"
+
+    # Act
+    assembled = {
+        (rereview, iterate): marker in review_skill(rereview=rereview, iterate=iterate)
+        for rereview in (False, True)
+        for iterate in (False, True)
+    }
+
+    # Assert
+    assert assembled == {(False, False): False, (False, True): False, (True, False): False, (True, True): True}
+
+
+def _dispositions_rule() -> str:
+    return _line(review_skill(rereview=True, iterate=True), "- **(iterate, re-review)** Write the `## Dispositions this round` section")
+
+
+@pytest.mark.parametrize(
+    "level",
+    ["`unanimous` (every reviewer dispatched it", "`majority` (more than half)", "`split`", "`missing` (none, disposition `unexamined`)"],
+)
+def test_the_dispositions_rule_should_define_each_agreement_level(level):
+    """Test the dispositions rule defines every agreement level.
+
+    Given:
+        The iterate re-review rule for the dispositions section.
+    When:
+        It is read.
+    Then:
+        It should define the level.
+    """
+    # Act & assert
+    assert level in _dispositions_rule()
+
+
+def test_the_dispositions_rule_should_restore_a_reverted_closure_from_an_earlier_round():
+    """Test a closed finding whose remediation was reverted is restored with its body.
+
+    Given:
+        The iterate re-review rule for the dispositions section.
+    When:
+        It is read.
+    Then:
+        A `Reverted remediations:` finding should be restored as a reopen,
+        its body fetched with sdlc_review_findings from an earlier round.
+    """
+    # Arrange
+    rule = _dispositions_rule()
+
+    # Act & assert
+    assert "`Reverted remediations:`" in rule
+    assert "as a reopen" in rule
+    assert "`sdlc_review_findings(<the latest earlier round that held it open>, [<id>])`" in rule
+
+
+def test_the_dispositions_rule_should_move_a_reverted_findings_selection():
+    """Test the consolidator moves a reverted finding's `[x]` off the reverted option.
+
+    Given:
+        The iterate re-review rule for the dispositions section.
+    When:
+        It is read.
+    Then:
+        Every finding the directive names, restored or carried, should have
+        its `[x]` moved to an untried `[ ]` alternative and its revert noted.
+    """
+    # Arrange
+    rule = _dispositions_rule()
+
+    # Act & assert
+    assert "restored or carried, move the `[x]` off the option the reverted commit implemented" in rule
+    assert "untried `[ ]` alternative" in rule
+    assert "note the revert on the finding" in rule
+
+
+def test_the_dispositions_rule_should_route_an_applied_tie_to_the_commits():
+    """Test a tied `applied` answer falls back to the remediation commits.
+
+    Given:
+        The iterate re-review rule for the dispositions section.
+    When:
+        It is read.
+    Then:
+        A tie should record `applied —`, which the `Remediates:` commits
+        decide.
+    """
+    # Arrange
+    rule = _dispositions_rule()
+
+    # Act & assert
+    assert re.search(r"tie[^.]*`applied —`[^.]*`Remediates:`", rule)
+
+
+def test_the_template_should_fence_its_iterate_only_fields():
+    """Test the origin line and dispositions section sit inside iterate fences.
+
+    Given:
+        The review template.
+    When:
+        Its iterate spans are read.
+    Then:
+        Both the Origin line and the Dispositions this round section should
+        be inside them, and nowhere outside.
+    """
+    # Arrange
+    depths = list(_iterate_depths(TEMPLATE.read_text()))
+
+    # Act
+    inside = "\n".join(line for line, depth in depths if depth)
+    outside = "\n".join(line for line, depth in depths if not depth)
+
+    # Assert
+    assert "**Origin:**" in inside and "**Origin:**" not in outside
+    assert "## Dispositions this round" in inside and "## Dispositions this round" not in outside
 
 
 def test_step11_should_surface_every_escalation():

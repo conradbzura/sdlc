@@ -19,8 +19,13 @@ commit that should trip it.
   approved file set, changes a public Python signature, or exceeds
   ``max-remediation-lines`` escalates.
 * **Stop conditions** — after each review round: ``budget``, ``max-rounds``,
-  ``max-attempts-per-finding`` and ``stall-rounds``, with
-  ``advisory-gates-for-rounds`` deciding whether advisories still gate.
+  ``regression-trip``, ``displaced-problem``, ``max-attempts-per-finding`` and
+  ``stall-rounds``, with ``advisory-gates-for-rounds`` deciding whether
+  advisories still gate.
+* **Attribution** — each round's findings carry the origin the consolidator
+  recorded (`attribution`); a round's new regressions plan reverts (revert on
+  regression, the balloon guard), and ``latent`` findings are recall noise
+  that no stop condition reading findings counts.
 """
 
 from __future__ import annotations
@@ -31,18 +36,23 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import tempfile
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
 
-from sdlc import guides, pr_state
+from sdlc import attribution, guides, pr_state
 
 STATE_ROOT = Path(".sdlc/iterate")
 
 # How many reviewers per role every review of an iterate run starts with.
 REVIEWERS_PER_ROLE = 2
+
+# The origin-based caps' defaults, for a state written before they existed;
+# a resume refreshes the caps from the config, which always carries them.
+DEFAULT_REGRESSION_FLOOR = 2
+DEFAULT_REGRESSION_BUDGET = 1.0
+DEFAULT_CHURN_SHARE = 0.5
 
 # The stages whose repeated failure escalates rather than spins. Review and
 # commit failures are not retried by the loop: they escalate on the first.
@@ -162,6 +172,10 @@ class RoundVerdict:
     debt: list[str] = field(default_factory=list)
     confirm: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # The reverts the round's new regressions call for (`attribution.plan_reverts`).
+    reverts: list[dict] = field(default_factory=list)
+    # New `latent` findings: recall noise, reported as a review-quality metric.
+    latent: list[str] = field(default_factory=list)
     # True when the round was already recorded and this is its stored verdict.
     repeat: bool = False
 
@@ -193,11 +207,27 @@ def save(path: Path, state: dict) -> None:
     ignore = path.parent.parent / ".gitignore"
     if not ignore.is_file():
         ignore.write_text("*\n")
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state.", suffix=".json")
-    with os.fdopen(fd, "w") as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    os.replace(tmp, path)
+    write_json(path, state, prefix=".state.")
+
+
+def write_json(path: Path, data: dict, *, prefix: str) -> None:
+    """Write ``data`` to ``path`` as JSON atomically, creating its directory.
+
+    The JSON goes to a temporary file named ``<prefix>*.json`` beside
+    ``path`` and replaces it only once written, so an interrupted write
+    leaves the old file. On any failure — an unserialisable value raises
+    ``TypeError`` — the temporary file is removed and the error re-raised.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def new_state(
@@ -239,7 +269,7 @@ def new_state(
     return {
         "issue": issue_number,
         "status": "running",
-        "started_at": _iso(moment),
+        "started_at": timestamp(moment),
         "approved_files": _normalise_approved(approved_files, root),
         "push": push,
         "budget": {
@@ -249,7 +279,7 @@ def new_state(
             "token_counts": token_counts,
         },
         "caps": copy.deepcopy(caps),
-        "clock": {"elapsed": 0, "since": _iso(moment)},
+        "clock": {"elapsed": 0, "since": timestamp(moment)},
         "tokens_used": None,
         "frozen": None,
         "rounds": [],
@@ -258,9 +288,12 @@ def new_state(
         "to_confirm": [],
         "outstanding": [],
         "checked": [],
+        "pending_reverts": [],
+        "reverts": [],
+        "churn": [],
         "escalation": None,
         "ended": None,
-        "history": [{"at": _iso(moment), "event": "gate"}],
+        "history": [{"at": timestamp(moment), "event": "gate"}],
     }
 
 
@@ -322,7 +355,7 @@ def amend_gate(
         if budget.get(key) != value:
             budget[key] = value
             changed[key] = value
-    state["history"].append({"at": _iso(_now(now)), "event": "amend", "changed": changed})
+    state["history"].append({"at": timestamp(now), "event": "amend", "changed": changed})
     return state
 
 
@@ -389,9 +422,9 @@ def escalate(
         "reason": reason,
         "detail": detail,
         "resume_step": resume_step,
-        "at": _iso(moment),
+        "at": timestamp(moment),
     }
-    state["history"].append({"at": _iso(moment), "event": "escalate", "reason": reason})
+    state["history"].append({"at": timestamp(moment), "event": "escalate", "reason": reason})
     return state
 
 
@@ -413,7 +446,7 @@ def resume(state: dict, *, caps: dict | None = None, now: datetime | None = None
         )
     state = copy.deepcopy(state)
     moment = _now(now)
-    entry = {"at": _iso(moment), "event": "resume", "escalation": state["escalation"]}
+    entry = {"at": timestamp(moment), "event": "resume", "escalation": state["escalation"]}
     if caps is not None:
         state, changed = refresh_caps(state, caps)
         if changed:
@@ -423,7 +456,7 @@ def resume(state: dict, *, caps: dict | None = None, now: datetime | None = None
         last = _parse_iso(state["history"][-1]["at"])
         active = int((last - _parse_iso(clock["since"])).total_seconds())
         clock["elapsed"] += max(active, 0)
-    clock["since"] = _iso(moment)
+    clock["since"] = timestamp(moment)
     state["status"] = "running"
     state["history"].append(entry)
     state["escalation"] = None
@@ -455,8 +488,8 @@ def finish(state: dict, *, condition: str, now: datetime | None = None) -> dict:
     moment = _now(now)
     _pause(state, moment)
     state["status"] = "finished"
-    state["ended"] = {"condition": condition, "at": _iso(moment)}
-    state["history"].append({"at": _iso(moment), "event": "finish", "condition": condition})
+    state["ended"] = {"condition": condition, "at": timestamp(moment)}
+    state["history"].append({"at": timestamp(moment), "event": "finish", "condition": condition})
     return state
 
 
@@ -589,7 +622,7 @@ def freeze(
     criteria text, or ``None`` when it could not be fetched; the manifest
     then records that they were not frozen rather than hashing nothing.
     """
-    top = _toplevel(repo)
+    top = attribution.toplevel(repo)
     hashed: dict[str, str] = {}
     absent: list[str] = []
     for path in files:
@@ -608,14 +641,14 @@ def freeze(
     tests: dict[str, str] = {}
     # From the top: `ls-tree` run in a subdirectory lists only that
     # subdirectory, relative to it, and the tests elsewhere would go unfrozen.
-    for path in _git(top, "ls-tree", "-r", "-z", "--name-only", rev).split("\0"):
+    for path in attribution.git(top, "ls-tree", "-r", "-z", "--name-only", rev).split("\0"):
         if path and is_test_path(path):
             source = _show(top, rev, path)
             if source is not None:
                 tests.update(tests_in(source, path))
     return {
-        "captured_at": _iso(_now(now)),
-        "rev": _git(repo, "rev-parse", rev).strip(),
+        "captured_at": timestamp(now),
+        "rev": attribution.git(repo, "rev-parse", rev).strip(),
         "files": hashed,
         "absent": sorted(absent),
         "watched_dirs": sorted(watched),
@@ -665,20 +698,24 @@ def check_remediation(
 ) -> list[Violation]:
     """Return every reason the remediation ``commit`` escalates; empty when it passes.
 
-    The commit is compared with its first parent. Without the round-1
-    manifest in ``state`` the frozen-file, criteria and pre-existing-test
-    checks are skipped; the suppression, skip and assertion checks and the
-    scope check still run. ``criteria`` is the issue's acceptance criteria as they read now,
-    or ``None`` when they could not be fetched, in which case they are not
-    compared.
+    A revert `sdlc_iterate_revert` made — the exact inverse of a commit
+    that already passed this check — passes: it restores a state the judge
+    accepted. Any other commit is compared with its first parent. Without
+    the round-1 manifest in ``state`` the frozen-file, criteria and
+    pre-existing-test checks are skipped; the suppression, skip and
+    assertion checks and the scope check still run. ``criteria`` is the
+    issue's acceptance criteria as they read now, or ``None`` when they
+    could not be fetched, in which case they are not compared.
     """
-    top = _toplevel(repo)
+    top = attribution.toplevel(repo)
+    if is_exact_revert(top, state, commit):
+        return []
     parent = f"{commit}^"
     violations: list[Violation] = []
-    status = _git(top, "diff", "--name-status", "-z", "--no-renames", parent, commit)
+    status = attribution.git(top, "diff", "--name-status", "-z", "--no-renames", parent, commit)
     fields = [f for f in status.split("\0") if f]
     changed = [(code[:1], path) for code, path in zip(fields[::2], fields[1::2])]
-    diff = _diff_lines(_git(top, "diff", "-U0", "--no-renames", "--no-color", parent, commit))
+    diff = attribution.diff_lines(attribution.git(top, "diff", "-U0", "--no-renames", "--no-color", parent, commit))
     frozen = state.get("frozen")
     approved = state.get("approved_files", [])
 
@@ -763,7 +800,7 @@ def check_remediation(
 
     limit = state["caps"]["max-remediation-lines"]
     total = 0
-    for line in _git(top, "diff", "--numstat", "--no-renames", parent, commit).splitlines():
+    for line in attribution.git(top, "diff", "--numstat", "--no-renames", parent, commit).splitlines():
         added, removed, _ = line.split("\t", 2)
         if added != "-":
             total += int(added) + int(removed)
@@ -772,6 +809,26 @@ def check_remediation(
             Violation(DIFF_LIMIT, "", f"{total} changed lines exceed max-remediation-lines ({limit})")
         )
     return violations
+
+
+def is_exact_revert(repo: Path, state: dict, commit: str) -> bool:
+    """Return whether ``commit`` is the loop's revert of a checked commit, and nothing else.
+
+    It must carry the ``Reverts:`` trailer `sdlc_iterate_revert` writes,
+    name a commit recorded as checked, and have the same patch id as that
+    commit's inverse — so a hand-edited "revert" is checked like any other.
+    """
+    top = attribution.toplevel(repo)
+    record = attribution.reverts(attribution.message_of(top, commit))
+    if record is None:
+        return False
+    try:
+        reverted = resolve_commit(top, record["commit"])
+    except ValueError:
+        return False
+    if reverted not in state.get("checked", []):
+        return False
+    return _patch_id(top, f"{commit}^", commit) == _patch_id(top, reverted, f"{reverted}^")
 
 
 def escalation_reason(violations: list[Violation]) -> str:
@@ -795,7 +852,7 @@ def frozen_drift(repo: Path, state: dict, *, criteria: str | None = None) -> lis
     frozen = state.get("frozen")
     if frozen is None:
         return []
-    top = _toplevel(repo)
+    top = attribution.toplevel(repo)
     drift = []
     for path, digest in frozen["files"].items():
         current = top / path
@@ -806,11 +863,24 @@ def frozen_drift(repo: Path, state: dict, *, criteria: str | None = None) -> lis
     return drift
 
 
+def new_finding_ids(earlier: list[tuple[set[str], set[str], set[str]]], current: list[str]) -> list[str]:
+    """Return the ids in ``current`` that no earlier round held, closed or rejected.
+
+    ``earlier`` holds one ``(held, closed, rejected)`` triple of id sets per
+    earlier round. A reopen reclaims an old id and so is not new.
+    """
+    seen: set[str] = set()
+    for held, closed, rejected in earlier:
+        seen |= held | closed | rejected
+    return [i for i in current if i not in seen]
+
+
 def record_round(
     state: dict,
     document: pr_state.ReviewFindings,
     *,
     tokens_used: int | None = None,
+    head: str | None = None,
     now: datetime | None = None,
 ) -> tuple[dict, RoundVerdict]:
     """Fold a review round into ``state`` and decide what the loop does next.
@@ -818,21 +888,34 @@ def record_round(
     In order: a round where nothing gates is ``clean``, or ``confirm`` when
     the pending ledger or a gated removal still needs the batched user
     confirmation. Otherwise the stop conditions are checked — ``budget``,
-    ``max-rounds``, ``max-attempts-per-finding``, ``stall-rounds`` — and the
-    first that fires stops the run. Otherwise the loop continues.
+    ``max-rounds``, ``regression-trip``, ``displaced-problem``,
+    ``max-attempts-per-finding``, ``stall-rounds`` — and the first that
+    fires stops the run. Otherwise the loop continues.
 
     * Advisory findings gate for the first ``advisory-gates-for-rounds``
       rounds of the run and not after; what is still open is reported as debt.
     * An attempt is a round in which a finding that gated in the previous
       round is still open. A gating finding with ``max-attempts-per-finding``
-      attempts means the strategy is wrong.
+      attempts means the strategy is wrong — unless its origin is ``latent``,
+      which no stop condition reading findings counts.
     * Progress is a closure: an entry in the round's ``Closed this round``
       ledger, or a new ``close`` in its pending ledger. A rejection is not
       progress. ``stall-rounds`` consecutive rounds without one stop the run.
     * Every finding that left the predicate — closed, rejected or re-tiered —
       other than a ``defect`` closed by its pin, and that is not already in
       the pending ledger, joins the batched confirmation.
+    * A finding is new when no earlier round held, closed or rejected its id.
+      A new finding of origin ``latent`` is recall noise, counted in the
+      verdict's ``latent``; from loop round 3 one whose basis is not
+      ``defect`` or ``criterion`` is released — for as long as it stays
+      open it does not gate, is charged no attempt and is reported as debt.
+      A new finding of origin ``regression`` counts toward the regression
+      trip, and on a ``continue`` the reverts it calls for
+      (`attribution.plan_reverts`) are planned in ``pending_reverts``. A new
+      finding with no recorded origin is named in a note, since attribution
+      did not run for it.
 
+    ``head`` is the commit the round reviewed, from its metadata.
     Recording is idempotent: when ``document`` is the round recorded last,
     the state is returned unchanged with that round's stored verdict, marked
     ``repeat``, so a retried call cannot count a round twice.
@@ -845,8 +928,37 @@ def record_round(
     advisory_gates = number <= caps["advisory-gates-for-rounds"]
     summary = _summarise(document, advisory_gates)
     summary["loop_round"] = number
+    summary["head"] = head
     previous = state["rounds"][-1] if state["rounds"] else None
     pending_ids = {p["id"] for p in summary["pending"]}
+
+    new = (
+        new_finding_ids(
+            [(set(r["open"]), set(r["closed"]), set(r["rejected"])) for r in state["rounds"]],
+            [f.id for f in document.findings],
+        )
+        if previous is not None
+        else []
+    )
+    kinds = {i: attribution.parse_origin(e["origin"]).kind for i, e in summary["open"].items()}
+    summary["new"] = new
+    summary["regressions"] = [i for i in new if kinds[i] == "regression"]
+    summary["latent"] = [i for i in new if kinds[i] == "latent"]
+    summary["unrecorded"] = [i for i in new if kinds[i] == "unrecorded"]
+    # A release is a property of the finding: once released it stays released
+    # for as long as it is open, so it neither gates nor counts attempts.
+    released_before = set(previous.get("released", [])) if previous is not None else set()
+    summary["released"] = [
+        i for i in summary["open"]
+        if i in released_before
+        or (
+            i in summary["latent"]
+            and number >= 3
+            and summary["open"][i]["basis"] not in ("defect", "criterion")
+            and i in summary["gating"]
+        )
+    ]
+    summary["gating"] = [i for i in summary["gating"] if i not in summary["released"]]
 
     if previous is not None:
         earlier_pending = {p["id"] for p in previous["pending"]}
@@ -855,7 +967,7 @@ def record_round(
             | {p["id"] for p in summary["pending"] if p["kind"] == "close" and p["id"] not in earlier_pending}
         )
         for finding_id, entry in previous["open"].items():
-            if not pr_state.gates(
+            if finding_id in previous.get("released", []) or not pr_state.gates(
                 entry["severity"],
                 entry["basis"],
                 escalated=entry["escalated"],
@@ -888,17 +1000,20 @@ def record_round(
     state["rounds"].append(summary)
     if tokens_used is not None:
         state["tokens_used"] = tokens_used
-    state["history"].append({"at": _iso(_now(now)), "event": "round", "round": number})
+    summary["elapsed"] = elapsed_seconds(state, now)
+    summary["tokens_used"] = state.get("tokens_used")
+    state["history"].append({"at": timestamp(now), "event": "round", "round": number})
 
     # The debt is what would gate had the cap not passed, read from the
-    # gating rule rather than a copy of its bases.
+    # gating rule rather than a copy of its bases, plus the released latents.
     debt = [
         f.id
         for f in document.findings
         if not advisory_gates
         and f.severity == "advisory"
         and pr_state.finding_gates(f, iterate=True, advisory_gates=True)
-    ]
+        and f.id not in summary["released"]
+    ] + summary["released"]
     gating = summary["gating"]
     notes = []
     if state["budget"].get("tokens") is not None and state.get("tokens_used") is None:
@@ -906,18 +1021,44 @@ def record_round(
             f"The {state['budget']['tokens']}-token cap is not being enforced: no "
             "token count has been supplied (tokens_used)."
         )
-    clean_ignoring_pending = pr_state.may_report_clean(
-        replace(document, pending_confirmation=[]), iterate=True, advisory_gates=advisory_gates
-    )
-    if clean_ignoring_pending:
+    if summary["unrecorded"]:
+        notes.append(
+            f"{', '.join(summary['unrecorded'])} carr{'ies' if len(summary['unrecorded']) == 1 else 'y'} "
+            "no recorded origin: regression attribution did not run for "
+            f"{'it' if len(summary['unrecorded']) == 1 else 'them'}."
+        )
+    reverts = attribution.plan_reverts(previous, summary) if previous is not None else []
+    if not gating:
         confirm = [{"id": p["id"], "how": p["kind"], "source": "pending"} for p in summary["pending"]]
         confirm += [dict(c, source="removal") for c in state["to_confirm"]]
-        verdict = RoundVerdict("confirm" if confirm else "clean", debt=debt, confirm=confirm, notes=notes)
+        verdict = RoundVerdict(
+            "confirm" if confirm else "clean",
+            debt=debt,
+            confirm=confirm,
+            notes=notes,
+            latent=summary["latent"],
+        )
     elif (stop := _stop_condition(state, now)) is not None:
         condition, detail = stop
-        verdict = RoundVerdict("stop", condition, detail, gating=gating, debt=debt, notes=notes)
+        verdict = RoundVerdict(
+            "stop", condition, detail, gating=gating, debt=debt, notes=notes, latent=summary["latent"]
+        )
     else:
-        verdict = RoundVerdict("continue", gating=gating, debt=debt, notes=notes)
+        verdict = RoundVerdict(
+            "continue",
+            gating=gating,
+            debt=debt,
+            notes=notes,
+            reverts=reverts,
+            latent=summary["latent"],
+        )
+    if reverts and verdict.verdict != "continue":
+        verdict.notes.append(
+            "Not reverted, because the loop does not continue: "
+            + ", ".join(f"{r['commit']} ({r['guard']}, {', '.join(r['regressions'])})" for r in reverts)
+            + "."
+        )
+    state["pending_reverts"] = list(verdict.reverts)
     summary["verdict"] = {k: v for k, v in asdict(verdict).items() if k != "repeat"}
     state["outstanding"] = [c["id"] for c in verdict.confirm]
     return state, verdict
@@ -978,7 +1119,7 @@ def record_confirmation(
     state["to_confirm"] = [c for c in state["to_confirm"] if c["id"] not in answered]
     state["outstanding"] = []
     state["history"].append(
-        {"at": _iso(_now(now)), "event": "confirm", "confirmed": confirmed, "declined": declined}
+        {"at": timestamp(now), "event": "confirm", "confirmed": confirmed, "declined": declined}
     )
     return state, "continue" if declined else "clean"
 
@@ -1036,9 +1177,85 @@ def check_clean_finish(state: dict) -> None:
     )
 
 
+def record_revert(
+    state: dict,
+    plan: dict,
+    *,
+    revert_commit: str,
+    reverted: str,
+    subject: str = "",
+    now: datetime | None = None,
+) -> dict:
+    """Return ``state`` with one planned revert carried out.
+
+    ``plan`` is the `pending_reverts` entry, ``reverted`` the full sha it
+    named, ``subject`` that commit's subject line, and ``revert_commit`` the
+    commit that reverted it, which is recorded as checked: it is the exact
+    inverse of a commit that passed.
+    A balloon revert charges its remediated finding an attempt, since the
+    finding closed and the round charged it nothing; a revert-on-regression's
+    finding was still open, so the round already charged its attempt. The
+    plan leaves ``pending_reverts``.
+    """
+    state = copy.deepcopy(state)
+    event = {
+        "commit": reverted,
+        "subject": subject,
+        "revert_commit": revert_commit,
+        "finding": plan["finding"],
+        "regressions": list(plan["regressions"]),
+        "guard": plan["guard"],
+        "round": len(state["rounds"]),
+        "at": timestamp(now),
+    }
+    state.setdefault("reverts", []).append(event)
+    state["pending_reverts"] = [
+        p for p in state.get("pending_reverts", []) if p["commit"] != plan["commit"]
+    ]
+    if plan["guard"] == attribution.BALLOON:
+        state["attempts"][plan["finding"]] = state["attempts"].get(plan["finding"], 0) + 1
+    state = record_check(state, revert_commit)
+    state["history"].append(
+        {"at": event["at"], "event": "revert", "commit": reverted, "guard": plan["guard"]}
+    )
+    return state
+
+
+def reverted_remediations(state: dict) -> list[dict]:
+    """Return the run's revert records (``state["reverts"]``), oldest first."""
+    return list(state.get("reverts", []))
+
+
+def reverted_since_last_round(state: dict) -> list[dict]:
+    """Return the revert records made since the last recorded round.
+
+    Those are the records whose ``round`` is the number of rounds recorded.
+    """
+    current = len(state["rounds"])
+    return [r for r in state.get("reverts", []) if r["round"] == current]
+
+
+def record_churn(
+    state: dict,
+    finding: str,
+    entries: list[dict],
+    *,
+    admitted: bool,
+    now: datetime | None = None,
+) -> dict:
+    """Return ``state`` with a churn flag on ``finding`` for each reversed commit."""
+    state = copy.deepcopy(state)
+    moment = timestamp(now)
+    for entry in entries:
+        state.setdefault("churn", []).append(
+            dict(entry, finding=finding, admitted=admitted, round=len(state["rounds"]), at=moment)
+        )
+    return state
+
+
 def resolve_commit(repo: Path, commit: str) -> str:
     """Return the full sha ``commit`` names; raise ``ValueError`` when it names none."""
-    return _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").strip()
+    return attribution.git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").strip()
 
 
 def record_check(state: dict, commit: str) -> dict:
@@ -1060,7 +1277,7 @@ def unchecked_commits(repo: Path, state: dict) -> list[str]:
     frozen = state.get("frozen")
     if frozen is None:
         return []
-    revs = _git(_toplevel(repo), "rev-list", "--reverse", f"{frozen['rev']}..HEAD").split()
+    revs = attribution.git(attribution.toplevel(repo), "rev-list", "--reverse", f"{frozen['rev']}..HEAD").split()
     checked = set(state.get("checked", []))
     return [rev for rev in revs if rev not in checked]
 
@@ -1082,12 +1299,16 @@ def check_unchecked(
     return state, None, []
 
 
+def timestamp(now: datetime | None = None) -> str:
+    """Return ``now`` (the current time when ``None``) in the run's UTC format.
+
+    The format is ``YYYY-MM-DDTHH:MM:SSZ``; `_parse_iso` reads it back.
+    """
+    return _now(now).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _now(now: datetime | None) -> datetime:
     return now or datetime.now(UTC)
-
-
-def _iso(moment: datetime) -> str:
-    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_iso(value: str) -> datetime:
@@ -1154,33 +1375,20 @@ def _pause(state: dict, now: datetime | None) -> None:
     state["clock"] = {"elapsed": elapsed_seconds(state, now), "since": None}
 
 
-def _git(repo: Path, *args: str) -> str:
-    """Run git in ``repo`` and return its output; raise ``ValueError`` on failure.
-
-    Paths are printed unquoted (``core.quotepath=false``), so a non-ASCII
-    name reads as itself rather than as an escaped, quoted string, and the
-    output is decoded leniently, since a file's bytes need not be UTF-8.
-    """
-    result = subprocess.run(
-        ["git", "-c", "core.quotepath=false", *args], cwd=repo, capture_output=True, check=False
-    )
-    if result.returncode != 0:
-        stderr = result.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"git {' '.join(args)} failed: {stderr}")
-    return result.stdout.decode("utf-8", errors="replace")
-
-
 def _show(repo: Path, rev: str, path: str) -> str | None:
     """Return ``path`` as it reads at ``rev``, or ``None`` when it is absent there."""
     try:
-        return _git(repo, "show", f"{rev}:{path}")
+        return attribution.git(repo, "show", f"{rev}:{path}")
     except ValueError:
         return None
 
 
-def _toplevel(repo: Path) -> Path:
-    """Return the top of the repository ``repo`` is in."""
-    return Path(_git(repo, "rev-parse", "--show-toplevel").strip()).resolve()
+def _patch_id(top: Path, old: str, new: str) -> str | None:
+    diff = attribution.git(top, "diff", "--no-color", "--no-renames", old, new)
+    if not diff.strip():
+        return None
+    out = attribution.git(top, "patch-id", "--stable", input=diff.encode())
+    return out.split(" ", 1)[0] or None
 
 
 def _sha256(text: str | bytes) -> str:
@@ -1194,35 +1402,6 @@ def _assigned_names(node: ast.Assign | ast.AnnAssign) -> str:
     if not all(isinstance(t, ast.Name) for t in targets):
         return ""
     return ",".join(t.id for t in targets)
-
-
-def _diff_lines(diff: str) -> dict[str, tuple[list[str], list[str]]]:
-    """Return ``{path: (added lines, removed lines)}`` from a ``-U0`` diff.
-
-    File headers are read only between a ``diff --git`` line and the first
-    hunk, so a removed line that itself begins ``--`` is not mistaken for one.
-    The diff MUST come from `_git`, which prints paths unquoted.
-    """
-    files: dict[str, tuple[list[str], list[str]]] = {}
-    current: str | None = None
-    in_header = False
-    for line in diff.splitlines():
-        if line.startswith("diff --git "):
-            in_header, current = True, None
-        elif in_header and line.startswith(("--- ", "+++ ")):
-            # Git ends a header path that contains a space with a tab.
-            path = line[4:].rstrip("\t")
-            if path != "/dev/null":
-                current = path[2:] if path.startswith(("a/", "b/")) else path
-        elif line.startswith("@@"):
-            in_header = False
-            if current is not None:
-                files.setdefault(current, ([], []))
-        elif current is not None and not in_header and line[:1] == "+":
-            files[current][0].append(line[1:])
-        elif current is not None and not in_header and line[:1] == "-":
-            files[current][1].append(line[1:])
-    return files
 
 
 def _approved(path: str, approved: list[str]) -> bool:
@@ -1241,6 +1420,11 @@ def _summarise(document: pr_state.ReviewFindings, advisory_gates: bool) -> dict:
                 "basis": f.basis,
                 "escalated": bool(f.escalated),
                 "title": f.title,
+                "reference": f.reference,
+                "origin": f.origin,
+                # The facets data model (#43) records a finding's nature;
+                # until it does, the displaced-problem check has none to read.
+                "nature": None,
             }
             for f in document.findings
         },
@@ -1272,10 +1456,21 @@ def _stop_condition(state: dict, now: datetime | None) -> tuple[str, str] | None
     rounds = state["rounds"]
     if len(rounds) >= caps["max-rounds"]:
         return "max-rounds", f"{len(rounds)} rounds reached max-rounds ({caps['max-rounds']})"
+    tripped = attribution.regression_tripped(
+        rounds,
+        floor=caps.get("regression-floor", DEFAULT_REGRESSION_FLOOR),
+        budget=caps.get("regression-budget", DEFAULT_REGRESSION_BUDGET),
+    )
+    if tripped is not None:
+        return "regression-trip", tripped
+    displaced = attribution.displaced_problem(rounds)
+    if displaced is not None:
+        return "displaced-problem", displaced
     current = rounds[-1]
     exhausted = sorted(
         i for i in current["gating"]
         if state["attempts"].get(i, 0) >= caps["max-attempts-per-finding"]
+        and attribution.parse_origin(current["open"][i].get("origin")).kind != "latent"
     )
     if exhausted:
         return (

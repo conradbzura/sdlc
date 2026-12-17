@@ -27,10 +27,9 @@ KINDS = ("test", "style", "role")
 ALLOWED_TOP_LEVEL_KEYS = {"guides-dir", "guide-map", "iterate"}
 CAMEL_CASE_HINTS = {"guidesDir": "guides-dir", "guideMap": "guide-map"}
 
-# The `iterate` section's positive-integer keys. `regression-floor` is
-# reserved for the loop's later attribution stage and validated here so a
-# config that sets it loads; `regression-budget` (a non-negative number) is
-# validated separately.
+# The `iterate` section's positive-integer keys. `regression-budget` (a
+# non-negative number) and `churn-share` (a share in (0, 1]) are validated
+# separately.
 ITERATE_INT_KEYS = (
     "max-rounds",
     "max-attempts-per-finding",
@@ -40,7 +39,7 @@ ITERATE_INT_KEYS = (
     "max-remediation-lines",
     "max-stage-attempts",
 )
-ITERATE_KEYS = set(ITERATE_INT_KEYS) | {"regression-budget", "budget", "push"}
+ITERATE_KEYS = set(ITERATE_INT_KEYS) | {"regression-budget", "churn-share", "budget", "push"}
 ITERATE_BUDGET_KEYS = {"wall-clock", "tokens"}
 PUSH_POLICIES = ("never", "each-round")
 
@@ -408,6 +407,12 @@ def _validate_iterate(section: object, path: Path) -> None:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
             raise ValueError(
                 f"{path}: 'iterate.regression-budget' must be a non-negative number"
+            )
+    if "churn-share" in section:
+        value = section["churn-share"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 1:
+            raise ValueError(
+                f"{path}: 'iterate.churn-share' must be a number greater than 0 and at most 1"
             )
     if "push" in section and section["push"] not in PUSH_POLICIES:
         raise ValueError(

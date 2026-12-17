@@ -1064,3 +1064,120 @@ def test_documented_regroup_reset_should_leave_the_branch_diff_unstaged(repo):
     # Assert
     assert _git(repo, "diff", "--cached", "--name-only") == ""
     assert _git(repo, "diff", "HEAD", "--name-only").splitlines() == ["src/app.py", "src/new.py"]
+
+
+def _revert(repo: Path, sha: str, *, extra: dict[str, str] | None = None) -> str:
+    """Revert ``sha`` as `sdlc_iterate_revert` does, optionally editing more files first."""
+    _git(repo, "revert", "--no-commit", sha)
+    for name, content in (extra or {}).items():
+        (repo / name).write_text(content)
+        _git(repo, "add", name)
+    _git(
+        repo,
+        "commit",
+        "-m",
+        'Revert "Remediate"',
+        "-m",
+        f"This reverts commit {sha}.",
+        "-m",
+        "Reverts: B1 — regression B2 (revert-on-regression)",
+    )
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _assertion_remediation(repo: Path) -> tuple[dict, str]:
+    """A frozen run with a checked remediation that adds an assertion to a post-freeze test file."""
+    state = _frozen_state(repo)
+    _commit(repo, {"tests/test_new.py": "def test_n():\n    assert 1 == 1\n"})
+    remediation = _commit(
+        repo,
+        {"tests/test_new.py": "def test_n():\n    assert 1 == 1\n    assert 2 == 2\n"},
+        "Remediate\n\nRemediates: B1",
+    )
+    return state, remediation
+
+
+def test_check_remediation_should_pass_the_loops_exact_revert_of_a_checked_commit(repo):
+    """Test the loop can undo its own remediation even when that removes an assertion.
+
+    Given:
+        A checked remediation that added an assertion, and its exact revert
+        carrying the Reverts: trailer.
+    When:
+        is_exact_revert and check_remediation are called on the revert.
+    Then:
+        It should be an exact revert and pass with no violations.
+    """
+    # Arrange
+    state, remediation = _assertion_remediation(repo)
+    state = iterate.record_check(state, remediation)
+    revert = _revert(repo, remediation)
+
+    # Act
+    exact = iterate.is_exact_revert(repo, state, revert)
+    violations = iterate.check_remediation(repo, state, commit=revert)
+
+    # Assert
+    assert exact is True
+    assert violations == []
+
+
+def test_check_remediation_should_check_a_revert_of_an_unchecked_commit(repo):
+    """Test a revert of a commit the judge never accepted is checked like any other.
+
+    Given:
+        The same revert, but the remediation was never recorded as checked.
+    When:
+        check_remediation is called on the revert.
+    Then:
+        It should report the weakened assertion.
+    """
+    # Arrange
+    state, remediation = _assertion_remediation(repo)
+    revert = _revert(repo, remediation)
+
+    # Act
+    violations = iterate.check_remediation(repo, state, commit=revert)
+
+    # Assert
+    assert iterate.is_exact_revert(repo, state, revert) is False
+    assert _kinds(violations) == [iterate.ASSERTION_WEAKENED]
+
+
+def test_is_exact_revert_should_refuse_a_revert_that_changes_more(repo):
+    """Test a hand-edited "revert" is not exempt from the judge.
+
+    Given:
+        A checked remediation and a revert carrying the trailer that also
+        edits another file.
+    When:
+        is_exact_revert is called.
+    Then:
+        It should return False.
+    """
+    # Arrange
+    state, remediation = _assertion_remediation(repo)
+    state = iterate.record_check(state, remediation)
+    revert = _revert(repo, remediation, extra={"src/app.py": _APP + "\nX = 1\n"})
+
+    # Act & assert
+    assert iterate.is_exact_revert(repo, state, revert) is False
+
+
+def test_is_exact_revert_should_refuse_a_commit_without_the_trailer(repo):
+    """Test a plain commit is never treated as the loop's revert.
+
+    Given:
+        A checked remediation and a later ordinary commit.
+    When:
+        is_exact_revert is called on the ordinary commit.
+    Then:
+        It should return False.
+    """
+    # Arrange
+    state, remediation = _assertion_remediation(repo)
+    state = iterate.record_check(state, remediation)
+    plain = _commit(repo, {"src/app.py": _APP + "\nY = 2\n"})
+
+    # Act & assert
+    assert iterate.is_exact_revert(repo, state, plain) is False

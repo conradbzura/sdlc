@@ -1287,6 +1287,28 @@ class TestReviewFindings:
         # Assert
         assert block.startswith(f"Seeded from: {path}")
 
+    def test_format_should_render_the_origin(self, tmp_path):
+        """Test the rendered feedback block carries each finding's origin.
+
+        Given:
+            A parsed document whose finding has an origin.
+        When:
+            format is called.
+        Then:
+            It should include an Origin line.
+        """
+        # Arrange
+        result = _parse_one(
+            tmp_path,
+            _review_document(blocking=_based_finding("**Basis:** defect — `x`", "**Origin:** baseline")),
+        )
+
+        # Act
+        rendered = result.format()
+
+        # Assert
+        assert "Origin: baseline" in rendered
+
 
 def test_parse_review_document_should_extract_a_blocking_finding(tmp_path):
     """Test parse_review_document extracts a blocking finding's fields.
@@ -2571,6 +2593,42 @@ def test_round_path_should_name_the_file_for_a_round(tmp_path, round, expected):
 
     # Assert
     assert result == tmp_path / expected
+
+
+@pytest.mark.parametrize(
+    ("document", "expected"),
+    [
+        (".sdlc/reviews/issue-#40/review-1.md", ".sdlc/reviews/issue-#40/review-1.meta.json"),
+        (".sdlc/reviews/issue-#40/review-1.3.md", ".sdlc/reviews/issue-#40/review-1.3.meta.json"),
+    ],
+)
+def test_metadata_path_should_sit_beside_the_round_document(document, expected):
+    """Test the one rule for naming a round's metadata file.
+
+    Given:
+        A round-1 and a later-round document path.
+    When:
+        metadata_path is called, with a string and with a Path.
+    Then:
+        It should replace the .md suffix with .meta.json either way.
+    """
+    # Act & assert
+    assert pr_state.metadata_path(document) == expected
+    assert pr_state.metadata_path(Path(document)) == expected
+
+
+def test_severities_should_list_the_tiers_in_gate_order():
+    """Test the public severity vocabulary is the parser's own.
+
+    Given:
+        The parser's severity alias.
+    When:
+        SEVERITIES is read.
+    Then:
+        It should list blocking, advisory and incidental, in that order.
+    """
+    # Assert
+    assert pr_state.SEVERITIES == ("blocking", "advisory", "incidental")
 
 
 def test_round_path_should_raise_when_the_round_is_not_positive(tmp_path):
@@ -4904,3 +4962,272 @@ def test_fetch_issue_body_should_address_the_upstream_of_a_fork(monkeypatch):
 
     # Assert
     assert body == ""
+
+
+# ---------------------------------------------------------------------------
+# Origin and the dispositions section (iterate rounds)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_review_document_should_read_a_findings_origin(tmp_path):
+    """Test an iterate round's Origin line is read onto the finding.
+
+    Given:
+        A blocking finding with a Basis line and an Origin naming a regression.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read the whole origin value and keep the basis.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path,
+        _review_document(
+            blocking=_based_finding(
+                "**Basis:** defect — `pytest tests/test_x.py`",
+                "**Origin:** regression of B3@2 (abc1234)",
+            )
+        ),
+    )
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.origin == "regression of B3@2 (abc1234)"
+    assert finding.basis == "defect"
+
+
+def test_parse_review_document_should_read_no_origin_outside_iterate(tmp_path):
+    """Test a finding with no Origin line has none.
+
+    Given:
+        A blocking finding without an Origin line.
+    When:
+        parse_review_document is called.
+    Then:
+        Its origin should be None.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_based_finding("**Basis:** judgement — taste")))
+
+    # Assert
+    assert result.findings[0].origin is None
+
+
+def test_parse_review_document_should_read_an_advisory_issue_after_an_origin_line(tmp_path):
+    """Test an Origin line between the Reference and an advisory's bare paragraph is skipped.
+
+    Given:
+        An advisory finding whose bare issue follows a Basis and an Origin line.
+    When:
+        parse_review_document is called.
+    Then:
+        It should capture the paragraph as the issue, without the Origin line.
+    """
+    # Arrange
+    finding = _ADVISORY_FINDING.replace(
+        "**Reference:** `src/sdlc/server.py`\n",
+        "**Reference:** `src/sdlc/server.py`\n"
+        "**Basis:** criterion — \"Grouped.\" — not grouped\n"
+        "**Origin:** latent\n",
+    )
+
+    # Act
+    result = _parse_one(tmp_path, _review_document(advisory=finding))
+
+    # Assert
+    parsed = result.findings[0]
+    assert "readability nit" in parsed.issue
+    assert "**Origin:**" not in parsed.issue
+    assert parsed.origin == "latent"
+
+
+def test_parse_review_document_should_read_the_dispositions_section(tmp_path):
+    """Test the per-round dispositions parse with agreement and applied answers.
+
+    Given:
+        A document whose Dispositions this round section has a carry, a
+        capitalised close, an unexamined entry and one with no applied field.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read each into disposition, agreement and applied, lower-cased,
+        an absent applied as —, and list no disposition as a closed id.
+    """
+    # Arrange
+    document = _review_document(blocking=_BLOCKING_FINDING).replace(
+        "## Cross-cutting decisions",
+        "## Dispositions this round\n\n"
+        "- `B1` — carry — majority — applied yes\n"
+        "- `B2` — Close — Unanimous — applied Yes\n"
+        "- `A3` — unexamined — missing — applied —\n"
+        "- `A4` — reject — split\n\n"
+        "## Cross-cutting decisions",
+    )
+
+    # Act
+    result = _parse_one(tmp_path, document)
+
+    # Assert
+    assert result.dispositions == {
+        "B1": {"disposition": "carry", "agreement": "majority", "applied": "yes"},
+        "B2": {"disposition": "close", "agreement": "unanimous", "applied": "yes"},
+        "A3": {"disposition": "unexamined", "agreement": "missing", "applied": "—"},
+        "A4": {"disposition": "reject", "agreement": "split", "applied": "—"},
+    }
+    assert result.closed == []
+
+
+def test_parse_review_document_should_not_read_applied_as_the_agreement(tmp_path):
+    """Test an entry that omits its agreement keeps its applied answer.
+
+    Given:
+        A dispositions section whose entries omit the agreement field.
+    When:
+        parse_review_document is called.
+    Then:
+        Each should read an empty agreement and the applied answer as written.
+    """
+    # Arrange
+    document = _review_document(blocking=_BLOCKING_FINDING).replace(
+        "## Cross-cutting decisions",
+        "## Dispositions this round\n\n"
+        "- `B1` — carry — applied yes\n"
+        "- `B2` — close — applied —\n\n"
+        "## Cross-cutting decisions",
+    )
+
+    # Act
+    result = _parse_one(tmp_path, document)
+
+    # Assert
+    assert result.dispositions == {
+        "B1": {"disposition": "carry", "agreement": "", "applied": "yes"},
+        "B2": {"disposition": "close", "agreement": "", "applied": "—"},
+    }
+
+
+def test_parse_review_document_should_read_no_dispositions_without_the_section(tmp_path):
+    """Test a document without the iterate section has no dispositions.
+
+    Given:
+        An ordinary review document.
+    When:
+        parse_review_document is called.
+    Then:
+        Its dispositions should be empty.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_BLOCKING_FINDING))
+
+    # Assert
+    assert result.dispositions == {}
+
+
+def test_parse_reviewers_per_role_should_read_the_composition_line(tmp_path):
+    """Test the baseline's reviewers per role come from its Composition line.
+
+    Given:
+        A document whose fenced sample says 5 reviewers and whose header says 2.
+    When:
+        parse_reviewers_per_role is called.
+    Then:
+        It should return 2, ignoring the fenced sample.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    path.write_text(
+        "# Review\n\n```markdown\nComposition: `5` reviewer(s) per role\n```\n\n"
+        "Header. Composition: `2` reviewer(s) per role across role(s) `aie`.\n"
+    )
+
+    # Act & assert
+    assert pr_state.parse_reviewers_per_role(path) == 2
+
+
+def test_parse_reviewers_per_role_should_not_let_a_finding_body_stand_in_for_the_header(tmp_path):
+    """Test a Composition line quoted in a finding body never overrides the header.
+
+    Given:
+        A header stating 3 reviewers per role, and a finding body below it
+        quoting "Composition: 1 reviewer(s) per role across role(s)".
+    When:
+        parse_reviewers_per_role is called.
+    Then:
+        It should return 3.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    path.write_text(
+        "# Review\n\nComposition: `3` reviewer(s) per role across role(s) `python`.\n\n"
+        "## Tier 1 — Blocking\n\nThe body quotes Composition: 1 reviewer(s) per role across role(s) `aie`.\n"
+    )
+
+    # Act & assert
+    assert pr_state.parse_reviewers_per_role(path) == 3
+
+
+def test_parse_reviewers_per_role_should_return_none_for_a_malformed_header(tmp_path):
+    """Test the first anchored Composition line decides, even when it states no number.
+
+    Given:
+        A header Composition line naming its roles but no reviewer count, and
+        a finding body quoting a well-formed Composition line.
+    When:
+        parse_reviewers_per_role is called.
+    Then:
+        It should return None rather than the body's number.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    path.write_text(
+        "# Review\n\nComposition: several reviewers across role(s) `python`.\n\n"
+        "The body quotes Composition: `1` reviewer(s) per role across role(s) `aie`.\n"
+    )
+
+    # Act & assert
+    assert pr_state.parse_reviewers_per_role(path) is None
+
+
+def test_parse_reviewers_per_role_should_return_none_without_a_number(tmp_path):
+    """Test a document with no readable Composition line yields None.
+
+    Given:
+        A document with no Composition line.
+    When:
+        parse_reviewers_per_role is called.
+    Then:
+        It should return None.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    path.write_text("# Review\n\nNo composition here.\n")
+
+    # Act & assert
+    assert pr_state.parse_reviewers_per_role(path) is None
+
+
+def test_render_outline_should_keep_the_origin_line(tmp_path):
+    """Test the outline the implement loop and phase 2 read keeps each origin.
+
+    Given:
+        A finding carrying an Origin line.
+    When:
+        render_outline is called.
+    Then:
+        The Origin line should survive while the Issue body is elided.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    path.write_text(
+        _review_document(
+            blocking=_based_finding("**Basis:** defect — `x`", "**Origin:** latent")
+        )
+    )
+
+    # Act
+    outline = render_outline(path)
+
+    # Assert
+    assert "**Origin:** latent" in outline
+    assert "**Issue:**" not in outline
+
