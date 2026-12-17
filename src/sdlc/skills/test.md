@@ -48,6 +48,16 @@ This skill is part of the development workflow pipeline: `issue` → `implement`
 - MUST NOT write test specifications to disk -- the test plan is an internal planning artifact only.
 - MUST use the `sdlc_understand_chat` MCP tool for context gathering when `.understand-anything/knowledge-graph.json` exists.
 
+<!-- iterate:begin -->
+## Iterate mode
+
+When an `Iterate mode:` directive is present this skill runs inside `sdlc_iterate`, and exactly these rules are waived:
+
+- **"MUST enter planning phase and receive user approval before writing any test files"**: build the test plan as usual but do not present it for approval — the testing strategy was approved at the loop's up-front gate. Then write the tests.
+- **The final "DO NOT proceed on your own"** and its prompt: return to the `iterate` skill instead.
+- **The test-guide stop** ("no test guide applies — inform the user and stop"), only when the approved testing strategy says the change needs no tests: write none and return to the `iterate` skill, which records the stage as passed. Otherwise it escalates.
+<!-- iterate:end -->
+
 ## Arguments
 
 An issue number MUST be provided as the sole argument (e.g., `test` with issue #103).

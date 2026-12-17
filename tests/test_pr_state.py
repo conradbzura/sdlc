@@ -1,6 +1,7 @@
 """Tests for sdlc.pr_state — gh wrappers and PR-state dispatch."""
 
 import json
+import subprocess
 import tempfile
 import textwrap
 from pathlib import Path
@@ -20,6 +21,8 @@ from sdlc.pr_state import (
     ReviewFinding,
     ReviewFindings,
     basis_may_gate,
+    finding_gates,
+    gates,
     may_report_clean,
     parse_review_document,
     render_findings,
@@ -147,6 +150,18 @@ def _make_fake_run_gh(responses):
                 return None
             raise GhUnavailable(f"gh {' '.join(args)} failed (canned)")
         return response
+
+    return fake
+
+
+def _make_fake_subprocess_run(responses):
+    """Build a fake subprocess.run that answers gh argument tuples with canned stdout."""
+
+    def fake(cmd, *args, **kwargs):
+        key = tuple(cmd[1:])
+        if cmd[0] != "gh" or key not in responses:
+            raise AssertionError(f"unexpected command: {cmd}")
+        return subprocess.CompletedProcess(cmd, 0, stdout=responses[key], stderr="")
 
     return fake
 
@@ -2351,6 +2366,34 @@ def test_render_outline_should_keep_an_unnumbered_cross_cutting_section(tmp_path
     assert "A theme with no pass number." in outline
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("review-3.md", 3),
+        (".sdlc/reviews/issue-#40/review-3.2.md", 3),
+        ("review-3.meta.json", None),
+        ("notes.md", None),
+        ("review-x.md", None),
+    ],
+)
+def test_iteration_of_should_name_the_review_a_round_document_belongs_to(name, expected):
+    """Test the round-file naming is read in one place.
+
+    Given:
+        A round-1 name, a later-round path, a metadata file and two other names.
+    When:
+        iteration_of is called.
+    Then:
+        It should return the review number for round documents and None
+        otherwise.
+    """
+    # Act
+    result = pr_state.iteration_of(name)
+
+    # Assert
+    assert result == expected
+
+
 def test_iterations_should_be_empty_when_no_review_dir(tmp_path, monkeypatch):
     """Test the iteration helper returns nothing when no review dir exists.
 
@@ -4167,6 +4210,64 @@ def test_parse_review_document_should_report_no_pending_confirmation_when_absent
     assert result.pending_confirmation == []
 
 
+def test_parse_review_document_should_collect_every_ledger_and_each_pending_kind(
+    tmp_path,
+):
+    """Test the closed, rejected and pending ledgers are read with each pending kind.
+
+    Given:
+        A document with a Closed this round, a Pending confirmation and a
+        Rejected in earlier passes ledger.
+    When:
+        parse_review_document is called.
+    Then:
+        It should collect each ledger's ids into its own field, and map each
+        pending id to the kind its entry records.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path, _review_document(blocking=_BLOCKING_FINDING) + _PENDING_SECTIONS
+    )
+
+    # Assert
+    assert result.closed == ["B7"]
+    assert result.rejected == ["B9"]
+    assert result.pending_kinds == {"B1": "close", "A2": "escalated"}
+
+
+def test_parse_review_document_should_not_read_a_fenced_ledger_sample(tmp_path):
+    """Test a ledger quoted inside a fenced block in a finding is not a ledger.
+
+    Given:
+        A blocking finding whose body quotes, in a fenced block, a Closed this
+        round and a Pending confirmation section each listing an entry.
+    When:
+        parse_review_document is called.
+    Then:
+        It should collect no closed id and no pending id, and keep the finding.
+    """
+    # Arrange
+    finding = _BLOCKING_FINDING.replace(
+        "**Remediation:**",
+        "```markdown\n"
+        "## Closed this round\n\n"
+        "- `B9` — sample\n\n"
+        "## Pending confirmation\n\n"
+        "- `B8` — close — sample\n"
+        "```\n\n"
+        "**Remediation:**",
+    )
+
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=finding))
+
+    # Assert
+    assert result.closed == []
+    assert result.pending_confirmation == []
+    assert result.pending_kinds == {}
+    assert [f.id for f in result.findings] == ["B1"]
+
+
 def test_render_outline_should_keep_the_basis_and_escalation_lines(tmp_path):
     """Test the outline keeps what a consumer gates on without a fetch.
 
@@ -4628,3 +4729,178 @@ def test_may_report_clean_should_match_the_gating_predicate(findings, iterate):
 
     # Assert
     assert clean is (not gating)
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    findings=_FINDING_SETS,
+    iterate=st.booleans(),
+    advisory_gates=st.booleans(),
+)
+def test_finding_gates_should_agree_with_may_report_clean(findings, iterate, advisory_gates):
+    """Test the per-finding predicate is exactly the round predicate's half.
+
+    Given:
+        Any set of open findings, an empty ledger, either mode, and advisories
+        gating or not.
+    When:
+        finding_gates is called on each finding and may_report_clean on the
+        document.
+    Then:
+        The round should be clean exactly when no finding gates.
+    """
+    # Act
+    gating = [
+        finding_gates(f, iterate=iterate, advisory_gates=advisory_gates) for f in findings
+    ]
+    clean = may_report_clean(
+        _document(findings), iterate=iterate, advisory_gates=advisory_gates
+    )
+
+    # Assert
+    assert clean is (not any(gating))
+
+
+@pytest.mark.parametrize("basis", ["defect", "criterion"])
+def test_finding_gates_should_release_a_gating_advisory_once_advisories_stop_gating(basis):
+    """Test advisory-gates-for-rounds turns advisory gating off.
+
+    Given:
+        An advisory finding on a gating basis, in iterate mode.
+    When:
+        finding_gates is called with advisory_gates True, then False.
+    Then:
+        It should gate, then not gate.
+    """
+    # Arrange
+    finding = _finding("advisory", basis, "A1")
+
+    # Act & assert
+    assert finding_gates(finding, iterate=True, advisory_gates=True) is True
+    assert finding_gates(finding, iterate=True, advisory_gates=False) is False
+
+
+@pytest.mark.parametrize("iterate", [False, True])
+def test_finding_gates_should_keep_blocking_findings_gating_when_advisories_stop(iterate):
+    """Test the advisory cap never releases a blocking finding.
+
+    Given:
+        An open blocking defect finding.
+    When:
+        finding_gates is called with advisory_gates False in either mode.
+    Then:
+        It should still gate.
+    """
+    # Act & assert
+    assert finding_gates(
+        _finding("blocking", "defect"), iterate=iterate, advisory_gates=False
+    ) is True
+
+
+def test_may_report_clean_should_report_an_advisory_only_round_clean_past_the_cap():
+    """Test a round holding only gating advisories is clean once they stop gating.
+
+    Given:
+        An iterate round whose only open finding is an advisory criterion one.
+    When:
+        may_report_clean is called with advisory_gates True, then False.
+    Then:
+        It should refuse, then report clean.
+    """
+    # Arrange
+    document = _document([_finding("advisory", "criterion", "A1")])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is False
+    assert may_report_clean(document, iterate=True, advisory_gates=False) is True
+
+
+def test_may_report_clean_should_still_refuse_a_pending_ledger_past_the_advisory_cap():
+    """Test the advisory cap does not bypass the batched confirmation.
+
+    Given:
+        An iterate round with no open finding and one pending entry.
+    When:
+        may_report_clean is called with advisory_gates False.
+    Then:
+        It should return False.
+    """
+    # Act & assert
+    assert may_report_clean(_document([], ["B1"]), iterate=True, advisory_gates=False) is False
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    finding=_FINDING_SETS.filter(len).map(lambda findings: findings[0]),
+    iterate=st.booleans(),
+    advisory_gates=st.booleans(),
+)
+def test_gates_should_agree_with_finding_gates(finding, iterate, advisory_gates):
+    """Test the three-field core decides exactly as the per-finding predicate.
+
+    Given:
+        Any open finding, either mode, and advisories gating or not.
+    When:
+        gates is called with the finding's severity, basis and escalation.
+    Then:
+        It should return what finding_gates returns for that finding.
+    """
+    # Act
+    core = gates(
+        finding.severity,
+        finding.basis,
+        escalated=bool(finding.escalated),
+        iterate=iterate,
+        advisory_gates=advisory_gates,
+    )
+
+    # Assert
+    assert core is finding_gates(finding, iterate=iterate, advisory_gates=advisory_gates)
+
+
+def test_fetch_issue_body_should_return_the_issue_body(monkeypatch):
+    """Test the issue body is fetched through gh against the resolved repo.
+
+    Given:
+        A repository that is not a fork and an issue whose body gh returns.
+    When:
+        fetch_issue_body is called.
+    Then:
+        It should return that body.
+    """
+    # Arrange
+    responses = {
+        ("repo", "view", "--json", _REPO_VIEW_FIELDS): _REPO_NOT_FORK,
+        ("issue", "view", "40", "--json", "body", "--jq", ".body"): "## Expected Outcome\n- x\n",
+    }
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(responses))
+
+    # Act
+    body = pr_state.fetch_issue_body(40)
+
+    # Assert
+    assert body == "## Expected Outcome\n- x\n"
+
+
+def test_fetch_issue_body_should_address_the_upstream_of_a_fork(monkeypatch):
+    """Test a fork's issue is read from the upstream repository.
+
+    Given:
+        A Repo whose repo_flag names the upstream, and an empty body.
+    When:
+        fetch_issue_body is called with that Repo.
+    Then:
+        It should pass --repo with the upstream and return an empty string.
+    """
+    # Arrange
+    repo = pr_state.Repo(owner="up", name="sdlc", repo_flag="up/sdlc")
+    responses = {
+        ("issue", "view", "40", "--json", "body", "--jq", ".body", "--repo", "up/sdlc"): "",
+    }
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(responses))
+
+    # Act
+    body = pr_state.fetch_issue_body(40, repo)
+
+    # Assert
+    assert body == ""

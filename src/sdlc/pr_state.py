@@ -236,6 +236,11 @@ class ReviewFindings:
     ``pending_confirmation`` lists the ids in the document's
     ``## Pending confirmation`` ledger, in order; empty when the ledger is
     absent. While it is non-empty, `may_report_clean` returns False.
+    ``pending_kinds`` maps each of those ids to its entry's kind (``close``,
+    ``reject``, ``re-tier`` or ``escalated``), and ``closed`` and
+    ``rejected`` list the ids in the ``## Closed this round`` and
+    ``## Rejected in earlier passes`` ledgers. All three are read under the
+    same fence mask as the findings, so a quoted ledger sample is not one.
     """
 
     issue_number: int
@@ -259,6 +264,14 @@ class ReviewFindings:
     # waiting for the batched user confirmation at the end of an iterate run.
     # A run cannot report clean while any remain — see `may_report_clean`.
     pending_confirmation: list[str] = field(default_factory=list)
+    # The kind each pending entry records — the word after its id — keyed by
+    # id; a `close` is a removal.
+    pending_kinds: dict[str, str] = field(default_factory=dict)
+    # Ids in the round's `## Closed this round` ledger. Per round, not
+    # cumulative, so this is exactly what the round closed.
+    closed: list[str] = field(default_factory=list)
+    # Ids in the cumulative `## Rejected in earlier passes` ledger.
+    rejected: list[str] = field(default_factory=list)
 
     def format(self, label: str = "Review document") -> str:
         """Render the review document as a human-readable feedback block.
@@ -465,10 +478,15 @@ _TIER_BLOCKING = re.compile(r"^##\s+Tier\s+1\b.*Blocking", re.IGNORECASE)
 _TIER_ADVISORY = re.compile(r"^##\s+Tier\s+2\b.*Advisory", re.IGNORECASE)
 _TIER_INCIDENTAL = re.compile(r"^##\s+Tier\s+3\b.*Incidental", re.IGNORECASE)
 
-# The iterate-mode ledger of removals and escalations awaiting the batched user
-# confirmation, and one entry in it: a list item opening with a backticked id.
+# The ledger sections the parser collects ids from: the iterate-mode ledger of
+# removals and escalations awaiting the batched user confirmation, the round's
+# closures, and the cumulative rejections. One entry in any of them is a list
+# item opening with a backticked id; what follows the next em dash is the
+# entry's kind in the pending ledger.
 _PENDING_SECTION = re.compile(r"^##\s+Pending confirmation\b", re.IGNORECASE)
-_PENDING_ENTRY = re.compile(r"^\s*[-*]\s+`(?P<id>[^`\s]+)`")
+_CLOSED_SECTION = re.compile(r"^##\s+Closed this round\b", re.IGNORECASE)
+_REJECTED_SECTION = re.compile(r"^##\s+Rejected in earlier passes\b", re.IGNORECASE)
+_LEDGER_ENTRY = re.compile(r"^\s*[-*]\s+`(?P<id>[^`\s]+)`(?:\s*—\s*(?P<rest>.*))?")
 
 # Fenced code blocks inside a finding's prose hold Markdown samples, and this
 # project's own documents quote review structure: `style-guides/markdown.md`
@@ -576,12 +594,18 @@ def _iterations(
         return []
     # A later round, `review-<N>.<k>.md`, belongs to review `<N>` and is not a
     # review of its own, so it contributes `<N>` and nothing else.
-    iterations: set[int] = set()
-    for path in directory.glob("review-*.md"):
-        match = re.fullmatch(r"review-(\d+)(?:\.\d+)?", path.stem)
-        if match:
-            iterations.add(int(match.group(1)))
-    return sorted(iterations)
+    iterations = {iteration_of(path) for path in directory.glob("review-*.md")}
+    return sorted(i for i in iterations if i is not None)
+
+
+def iteration_of(path: str | Path) -> int | None:
+    """Return the review a round document's filename belongs to, or ``None``.
+
+    ``review-<N>.md`` and ``review-<N>.<k>.md`` both belong to review
+    ``<N>``; any other name is not a review round document.
+    """
+    match = re.fullmatch(r"review-(\d+)(?:\.\d+)?\.md", Path(path).name)
+    return int(match.group(1)) if match else None
 
 
 def _latest_iteration(
@@ -924,7 +948,9 @@ def parse_review_document(
     written before the field, or of a PR-URL conversion — parses as
     ``basis: unrecorded`` with its severity unchanged. The ids listed under a
     ``## Pending confirmation`` section are collected into
-    ``pending_confirmation``.
+    ``pending_confirmation`` (with each entry's kind in ``pending_kinds``),
+    and those under ``## Closed this round`` and ``## Rejected in earlier
+    passes`` into ``closed`` and ``rejected``.
     """
     text = Path(path).read_text()
     lines = text.splitlines()
@@ -962,7 +988,11 @@ def parse_review_document(
     seen_ids: dict[str, int] = {}
     orphaned_ids: list[str] = []
     pending_confirmation: list[str] = []
-    in_pending = False
+    pending_kinds: dict[str, str] = {}
+    closed: list[str] = []
+    rejected: list[str] = []
+    # The ledger the current `## ` section is, if any.
+    ledger: list[str] | None = None
 
     def enter_tier(severity: _Severity, line: str) -> None:
         nonlocal current_severity
@@ -1060,10 +1090,18 @@ def parse_review_document(
                 # ends the findings region.
                 flush()
                 current_severity = None
-                in_pending = _PENDING_SECTION.match(line) is not None
+                ledger = (
+                    pending_confirmation if _PENDING_SECTION.match(line)
+                    else closed if _CLOSED_SECTION.match(line)
+                    else rejected if _REJECTED_SECTION.match(line)
+                    else None
+                )
                 continue
-            if in_pending and (entry := _PENDING_ENTRY.match(line)) is not None:
-                pending_confirmation.append(entry.group("id"))
+            if ledger is not None and (entry := _LEDGER_ENTRY.match(line)) is not None:
+                ledger.append(entry.group("id"))
+                if ledger is pending_confirmation:
+                    rest = entry.group("rest") or ""
+                    pending_kinds[entry.group("id")] = rest.split("—", 1)[0].strip()
                 continue
         if pending is not None:
             body_lines.append(line)
@@ -1077,10 +1115,15 @@ def parse_review_document(
         orphaned_ids=orphaned_ids,
         round=_round_of(path),
         pending_confirmation=pending_confirmation,
+        pending_kinds=pending_kinds,
+        closed=closed,
+        rejected=rejected,
     )
 
 
-def may_report_clean(document: ReviewFindings, *, iterate: bool) -> bool:
+def may_report_clean(
+    document: ReviewFindings, *, iterate: bool, advisory_gates: bool = True
+) -> bool:
     """Return whether a review round may be reported clean.
 
     Clean means no gating finding is open AND nothing is waiting for the user.
@@ -1107,26 +1150,62 @@ def may_report_clean(document: ReviewFindings, *, iterate: bool) -> bool:
     batched confirmation at loop end has emptied it. Precondition: the ledger
     lists every escalation. The skill's step-8 iterate rule guarantees it, and
     the release of an escalated blocking finding relies on it.
+
+    ``advisory_gates`` is False once an iterate run has passed its
+    ``advisory-gates-for-rounds`` cap: from then on no advisory gates, and the
+    ones still open are reported as remaining debt rather than holding the
+    run. It has no effect outside iterate mode, where no advisory gates.
     """
     if document.pending_confirmation:
         return False
-    for finding in document.findings:
-        if finding.severity == "blocking":
-            # Outside iterate mode every blocking finding gates. In it, a
-            # blocking finding whose basis does not gate is released only by
-            # an escalation, which the pending ledger checked above holds
-            # until the batched confirmation.
-            if basis_may_gate(finding.basis, iterate=iterate):
-                return False
-            if not finding.escalated:
-                return False
-        elif (
-            iterate
-            and finding.severity == "advisory"
-            and finding.basis in _ADVISORY_GATING_BASES
-        ):
-            return False
-    return True
+    return not any(
+        finding_gates(finding, iterate=iterate, advisory_gates=advisory_gates)
+        for finding in document.findings
+    )
+
+
+def finding_gates(
+    finding: ReviewFinding, *, iterate: bool, advisory_gates: bool = True
+) -> bool:
+    """Return whether one open finding holds a review round open.
+
+    The per-finding half of `may_report_clean`, which documents the rules.
+    """
+    return gates(
+        finding.severity,
+        finding.basis,
+        escalated=bool(finding.escalated),
+        iterate=iterate,
+        advisory_gates=advisory_gates,
+    )
+
+
+def gates(
+    severity: str,
+    basis: str,
+    *,
+    escalated: bool,
+    iterate: bool,
+    advisory_gates: bool = True,
+) -> bool:
+    """Return whether a finding with these three facts holds a round open.
+
+    The core of `finding_gates`, over the only fields the rule reads, so it
+    can be asked of a finding recorded in an earlier round without
+    rebuilding a `ReviewFinding`.
+    """
+    if severity == "blocking":
+        # Outside iterate mode every blocking finding gates. In it, a
+        # blocking finding whose basis does not gate is released only by an
+        # escalation, which the pending ledger holds until the batched
+        # confirmation.
+        return basis_may_gate(basis, iterate=iterate) or not escalated
+    return (
+        iterate
+        and advisory_gates
+        and severity == "advisory"
+        and basis in _ADVISORY_GATING_BASES
+    )
 
 
 # Single-line labelled fields kept in an outline. Each is one line — this
@@ -1861,3 +1940,20 @@ def closing_issue(pr_number: int) -> int | None:
     """
     repo = resolve_repo()
     return _find_closing_issue(repo, pr_number)
+
+
+def fetch_issue_body(issue_number: int, repo: Repo | None = None) -> str:
+    """Return the body of issue ``issue_number`` (empty when it has none).
+
+    Resolves the target repository when ``repo`` is not given, routing to the
+    upstream when the current repo is a fork. Raises ``GhUnavailable`` when
+    ``gh`` is missing, unauthenticated, or errors.
+    """
+    repo = repo or resolve_repo()
+    body = _run_gh(
+        _with_repo(
+            ["issue", "view", str(issue_number), "--json", "body", "--jq", ".body"],
+            repo.repo_flag,
+        )
+    )
+    return body or ""

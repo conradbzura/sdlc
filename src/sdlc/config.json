@@ -9,5 +9,17 @@
     "role": {
       "**/*": ["general-purpose"]
     }
+  },
+  "iterate": {
+    "max-rounds": 5,
+    "max-attempts-per-finding": 2,
+    "advisory-gates-for-rounds": 3,
+    "stall-rounds": 2,
+    "regression-floor": 2,
+    "regression-budget": 1.0,
+    "max-remediation-lines": 200,
+    "max-stage-attempts": 3,
+    "budget": { "wall-clock": "2h", "tokens": null },
+    "push": "never"
   }
 }

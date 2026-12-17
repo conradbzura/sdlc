@@ -36,6 +36,21 @@ This skill is part of the development workflow pipeline: `issue` → `implement`
 - MUST NOT include untracked files without asking the user first.
 - MUST resolve the target repo before any git operations by consuming the injected `Target repo: <id>` directive from the tool output (when the directive is absent, `gh` is unavailable — note that and proceed with the local commit operations, which need no `--repo`, rather than deriving fork status another way).
 
+<!-- iterate:begin -->
+## Iterate mode
+
+When an `Iterate mode:` directive is present this skill runs inside `sdlc_iterate`, and exactly these rules are waived:
+
+- **"MUST create a staging branch before making any commits"** and **"MUST NOT merge the staging branch back without explicit user approval"**: commit on the working branch itself. Regrouping on a staging branch happens once, in the loop's finalize pass.
+- **Step 7's "MUST be shown to the user for approval"** and the large-diff confirmation: show the commit list, do not wait.
+- **"MUST NOT include untracked files without asking the user first"**, for untracked files inside the approved file set only. The loop's own artifacts under `.sdlc/reviews/**` and `.sdlc/iterate/**` are neither committed nor reported: the loop's clean-tree test excludes `.sdlc/reviews/**`, and the state tools' `.gitignore` keeps `.sdlc/iterate/**` out. Any other untracked file stays uncommitted and is reported to the loop, which escalates.
+- **Step 8's prompt**: return to the `iterate` skill instead.
+
+Every remediation is its own commit — a `fixup!` of the commit that owns the surface, or a new commit for an omission — carrying the `Remediates:` trailer below. MUST NOT amend, squash, rebase or autosquash: the loop's attribution reads these shas until its finalize pass.
+
+**The finalize regroup is the exception.** When the `iterate` skill's finalize pass invokes this skill to regroup the history, the amend and rebase ban does not apply: the regroup is the run's one history rewrite. The tree is clean and everything is committed, so it runs as follows. Note the autosquashed head (`orig=$(git rev-parse HEAD)`), then `git checkout -b {branch}-staging` and `git reset -N "$(git merge-base HEAD <default branch>)"`, which unstages the branch's whole diff and keeps its new files visible to `git diff HEAD`. Step 1's clean-tree stop does not apply; follow steps 3–6 as written. Then `git status --porcelain` and `git diff "$orig" HEAD` MUST both print nothing — if either prints anything, escalate and leave the working branch as it was. Replace the branch with `git checkout {branch}` and `git reset --hard {branch}-staging` (not `merge --ff-only`, which fails for a history rebuilt from the merge-base), then `git branch -D {branch}-staging`. Only the approval prompts — step 7's commit list and the merge-back approval — are waived.
+<!-- iterate:end -->
+
 ## Subagent Execution (Optional)
 
 This skill MAY be executed in an isolated subagent to preserve parent context. When invoked with a `--subagent` flag, execute according to your tool:
@@ -250,6 +265,7 @@ The subject is REQUIRED. Body and footer are OPTIONAL but RECOMMENDED for anythi
 - Co-author lines MUST NOT be added
 - Issue references — e.g. "Fixes #42", "Closes #38", "References #100", etc. — MUST NOT be added
 - Breaking changes: BREAKING CHANGE: description of the break
+- A commit that remediates review findings MUST carry a `Remediates: <id>[, <id>…]` trailer in its final trailer block, naming the finding ids it addresses (`Remediates: B3, A7`), beside any `Pin:` trailer from `implement-feedback`. Finding ids are not issue references, so the rule above does not forbid them. Pass both with `--trailer` so git keeps them in one block
 
 ### What to avoid
 

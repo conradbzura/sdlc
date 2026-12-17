@@ -8,7 +8,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from sdlc import pr_state, server
+from sdlc import guides, pr_state, server
 from sdlc.pr_state import (
     GhUnavailable,
     PrContext,
@@ -30,6 +30,12 @@ from sdlc.server import (
     sdlc_guides_for,
     sdlc_implement,
     sdlc_issue,
+    sdlc_iterate,
+    sdlc_iterate_check,
+    sdlc_iterate_freeze,
+    sdlc_iterate_gate,
+    sdlc_iterate_record,
+    sdlc_iterate_round,
     sdlc_pr,
     sdlc_review,
     sdlc_review_findings,
@@ -38,6 +44,15 @@ from sdlc.server import (
     sdlc_roles,
     sdlc_test,
     sdlc_understand_chat,
+)
+from server_helpers import (
+    STATE,
+    current_repo,
+    edit_state,
+    load_state,
+    patch_resolve_repo,
+    write_review_doc,
+    write_round,
 )
 
 
@@ -73,16 +88,6 @@ def _stub_gh_unavailable(monkeypatch):
 def _fork_repo():
     """A resolved repo standing in for a fork whose upstream is upstream/sdlc."""
     return pr_state.Repo(owner="upstream", name="sdlc", repo_flag="upstream/sdlc")
-
-
-def _current_repo():
-    """A resolved repo standing in for a non-fork (current repo applies)."""
-    return pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
-
-
-def _patch_resolve_repo(monkeypatch, repo):
-    """Patch pr_state.resolve_repo to return ``repo`` for the duration of a test."""
-    monkeypatch.setattr(pr_state, "resolve_repo", lambda: repo)
 
 
 def _patch_resolve_repo_unavailable(monkeypatch):
@@ -264,7 +269,7 @@ async def test_sdlc_implement_with_review_findings(tmp_path, monkeypatch):
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    path = _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 2)
+    path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 2)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=2)
     monkeypatch.setattr(
         pr_state, "dispatch", lambda number, repo=None, review=None: review_findings
@@ -384,7 +389,7 @@ async def test_sdlc_implement_should_resolve_repo_exactly_once(tmp_path, monkeyp
     def counting_resolve_repo():
         nonlocal call_count
         call_count += 1
-        return _current_repo()
+        return current_repo()
 
     pr_view = json.dumps(
         {"number": 42, "headRefName": "feature-x", "url": "https://example/pr/42"}
@@ -870,7 +875,7 @@ async def test_sdlc_review_paths_mode_should_omit_target_repo_even_for_fork(
         paths mode runs no gh.
     """
     # Arrange
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"])
@@ -1131,38 +1136,6 @@ async def test_sdlc_review_paths_mode_should_inject_next_iteration_without_overw
     assert seeded.read_text() == "existing round one"
 
 
-def _write_review_doc(tmp_path, directory, iteration, finding_id="B1", round=1):
-    """Write a minimal one-finding review document under ``directory``.
-
-    Returns the path written. ``directory`` is relative to ``tmp_path`` (the
-    cwd the test chdirs into); the document carries a single blocking finding
-    whose id is ``finding_id`` so the rendered output is identifiable.
-    ``round`` selects the file: round 1 is ``review-<N>.md`` and every later
-    round is ``review-<N>.<round>.md``.
-    """
-    target = tmp_path / directory
-    target.mkdir(parents=True, exist_ok=True)
-    document = (
-        "# PR #10 — Round 1 Review\n\n"
-        "Header prose.\n\n"
-        "---\n\n"
-        "## Tier 1 — Blocking\n\n"
-        f"### {finding_id} — Rename foo to bar **(BLOCKING)** — aie (1/1 aie)\n"
-        "**Reference:** `src/sdlc/server.py:64`\n\n"
-        "**Issue:** The symbol `foo` should be `bar`.\n\n"
-        "**Remediation:**\n"
-        "- [x] Rename `foo` to `bar`. *(Recommended.)*\n"
-        "- [ ] Other: ________________________________________________\n\n"
-        "**Touched commit:** `abc1234`\n\n"
-        "## Tier 2 — Advisory\n\n"
-        "## Cross-cutting decisions\n\nNone.\n"
-    )
-    name = f"review-{iteration}.md" if round == 1 else f"review-{iteration}.{round}.md"
-    path = target / name
-    path.write_text(document)
-    return path
-
-
 @pytest.mark.asyncio
 async def test_sdlc_review_should_raise_when_rereviewing_with_no_target():
     """Test sdlc_review with verify but no target raises ValueError.
@@ -1270,7 +1243,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_missing_iteration(
     # Arrange
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
-    _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act / Assert
     with pytest.raises(ValueError, match="iteration 5 not found"):
@@ -1314,7 +1287,7 @@ async def test_sdlc_review_should_inline_the_template_when_rereviewing(
     # Arrange
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
-    _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
     result = await sdlc_review(pr_number=10, verify=1)
@@ -1445,7 +1418,7 @@ async def test_sdlc_issue_should_inject_upstream_target_repo_when_fork(monkeypat
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_issue()
@@ -1467,7 +1440,7 @@ async def test_sdlc_issue_should_inject_current_repo_directive_when_not_fork(mon
         It should append a current-repo directive instructing to omit --repo.
     """
     # Arrange
-    _patch_resolve_repo(monkeypatch, _current_repo())
+    patch_resolve_repo(monkeypatch, current_repo())
 
     # Act
     result = await sdlc_issue()
@@ -1512,7 +1485,7 @@ async def test_sdlc_implement_should_inject_upstream_target_repo_when_fork(monke
     """
     # Arrange
     monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: None)
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1535,7 +1508,7 @@ async def test_sdlc_implement_should_inject_target_repo_on_continue_path(monkeyp
     # Arrange
     context = PrContext(pr_number=42, head_ref="feature-x", url="https://example/pr/42")
     monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: context)
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1560,12 +1533,12 @@ async def test_sdlc_implement_should_inject_target_repo_on_feedback_path(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    path = _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=1)
     monkeypatch.setattr(
         pr_state, "dispatch", lambda number, repo=None, review=None: review_findings
     )
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1592,7 +1565,7 @@ async def test_sdlc_implement_should_inject_target_repo_when_gh_state_unavailabl
         raise GhUnavailable("gh state probe failed")
 
     monkeypatch.setattr(pr_state, "dispatch", raise_unavailable)
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1639,7 +1612,7 @@ async def test_sdlc_test_should_inject_target_repo_directive(monkeypatch):
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_test(issue_number=42)
@@ -1684,7 +1657,7 @@ async def test_sdlc_commit_should_inject_target_repo_directive(monkeypatch):
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_commit()
@@ -1729,7 +1702,7 @@ async def test_sdlc_pr_should_inject_target_repo_directive(monkeypatch):
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_pr(issue_number=42)
@@ -1752,7 +1725,7 @@ async def test_sdlc_pr_should_inject_target_repo_alongside_target_branch(monkeyp
         directive.
     """
     # Arrange
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_pr(issue_number=42, target="master")
@@ -1797,7 +1770,7 @@ async def test_sdlc_review_should_inject_target_repo_directive(monkeypatch):
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(monkeypatch, _fork_repo())
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -2376,7 +2349,7 @@ async def test_sdlc_review_should_emit_the_resolved_issue_when_rereviewing_a_pr(
     # Arrange
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
-    _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
     result = await sdlc_review(pr_number=10, verify=1)
@@ -2401,7 +2374,7 @@ async def test_sdlc_review_should_raise_when_the_requested_iteration_is_zero(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act & assert
     with pytest.raises(ValueError):
@@ -2424,7 +2397,7 @@ async def test_sdlc_review_should_never_reference_a_verify_document(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
@@ -2451,7 +2424,7 @@ async def test_sdlc_review_should_omit_the_issue_line_when_rereviewing_paths(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
@@ -2480,7 +2453,7 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
     # Arrange
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
-    _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
     directive = _review_directive(await sdlc_review(pr_number=10, verify=1))
@@ -2507,7 +2480,7 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
     # Arrange
     monkeypatch.chdir(tmp_path)
     slug = "server"
-    _write_review_doc(tmp_path, f".sdlc/reviews/{slug}", 1)
+    write_review_doc(tmp_path, f".sdlc/reviews/{slug}", 1)
 
     # Act
     directive = _review_directive(
@@ -2537,7 +2510,7 @@ async def test_sdlc_review_should_inherit_the_seeded_roles_when_rereviewing(
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
-    path = _write_review_doc(tmp_path, directory, 1)
+    path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
         path.read_text().replace(
             "Header prose.",
@@ -2573,7 +2546,7 @@ async def test_sdlc_review_should_inherit_roles_from_the_elided_composition(
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
-    path = _write_review_doc(tmp_path, directory, 1)
+    path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
         path.read_text().replace(
             "Header prose.",
@@ -2611,7 +2584,7 @@ async def test_sdlc_review_should_warn_when_the_seeded_roles_cannot_be_read(
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
-    path = _write_review_doc(tmp_path, directory, 1)
+    path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
         path.read_text().replace(
             "Header prose.",
@@ -2649,7 +2622,7 @@ async def test_sdlc_review_should_treat_an_empty_role_list_as_omitted(
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
-    path = _write_review_doc(tmp_path, directory, 1)
+    path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
         path.read_text().replace(
             "Header prose.",
@@ -2691,7 +2664,7 @@ async def test_sdlc_review_should_warn_when_roles_miss_the_seeded_set(
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
-    path = _write_review_doc(tmp_path, directory, 1)
+    path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
         path.read_text().replace(
             "Header prose.",
@@ -2732,8 +2705,8 @@ async def test_sdlc_review_rereview_should_emit_the_target_repo_directive(
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/issue-#7"
-    _write_review_doc(tmp_path, directory, 1)
-    _patch_resolve_repo(monkeypatch, _fork_repo())
+    write_review_doc(tmp_path, directory, 1)
+    patch_resolve_repo(monkeypatch, _fork_repo())
     monkeypatch.setattr(
         pr_state, "_find_closing_issue", lambda repo, number: 7
     )
@@ -2769,7 +2742,7 @@ async def test_sdlc_review_should_warn_when_the_composition_line_is_unreadable_a
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
-    path = _write_review_doc(tmp_path, directory, 1)
+    path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
         path.read_text().replace(
             "Header prose.",
@@ -2807,7 +2780,7 @@ async def test_sdlc_review_findings_should_return_the_requested_body(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    path = _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
     result = await sdlc_review_findings(str(path), ["B1"])
@@ -2861,7 +2834,7 @@ async def test_sdlc_review_findings_should_name_an_id_the_document_lacks(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    path = _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
     result = await sdlc_review_findings(str(path), ["B4"])
@@ -2890,7 +2863,7 @@ async def test_sdlc_implement_should_say_so_when_the_document_cannot_be_reread(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    path = _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=1)
     path.unlink()
     monkeypatch.setattr(
@@ -2950,7 +2923,7 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_paths(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
@@ -2986,7 +2959,7 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(
     # Arrange
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
-    _write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
     result = await sdlc_review(pr_number=10, verify=1)
@@ -3014,9 +2987,9 @@ async def test_sdlc_review_should_seed_from_the_latest_round(tmp_path, monkeypat
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B1")
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B2", round=2)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B3", round=3)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B1")
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B2", round=2)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B3", round=3)
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
@@ -3047,8 +3020,8 @@ async def test_sdlc_review_should_keep_to_the_requested_review_when_rereviewing(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 2, finding_id="B9")
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 2, finding_id="B9")
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
@@ -3075,8 +3048,8 @@ async def test_sdlc_review_should_not_count_a_later_round_as_a_new_review(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1, round=2)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, round=2)
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"])
@@ -3105,7 +3078,7 @@ async def test_sdlc_review_should_rereview_a_hashed_slug_directory(
     monkeypatch.chdir(tmp_path)
     paths = ["src/**/*.py", "tests/*.py"]
     slug = "src-py-tests-py-b174fbb7"
-    _write_review_doc(tmp_path, f".sdlc/reviews/{slug}", 1)
+    write_review_doc(tmp_path, f".sdlc/reviews/{slug}", 1)
 
     # Act
     result = await sdlc_review(paths=paths, verify=1)
@@ -3132,7 +3105,7 @@ async def test_sdlc_review_should_place_the_seeded_block_after_the_template(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    _write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
@@ -3399,3 +3372,1281 @@ def test_review_skill_should_keep_a_line_only_when_every_enclosing_span_is_kept(
 
     # Assert
     assert result == expected
+
+
+# ---------------------------------------------------------------------------
+# Iterate mode on the stage tools
+# ---------------------------------------------------------------------------
+
+
+_ITERATE_DIRECTIVE_LINE = re.compile(r"^Iterate mode: on$", re.MULTILINE)
+
+
+async def _stage(name, monkeypatch, tmp_path, iterate):
+    """Call one stage tool, routing sdlc_implement to the skill ``name`` names."""
+    if name == "implement":
+        monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: None)
+        return await sdlc_implement(number=40, iterate=iterate)
+    if name == "implement-feedback":
+        path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#40", 1)
+        findings = pr_state.parse_review_document(path, issue_number=40, iteration=1)
+        monkeypatch.setattr(
+            pr_state, "dispatch", lambda number, repo=None, review=None: findings
+        )
+        return await sdlc_implement(number=40, iterate=iterate)
+    if name == "test":
+        return await sdlc_test(40, iterate=iterate)
+    if name == "commit":
+        return await sdlc_commit(iterate=iterate)
+    return await sdlc_pr(40, iterate=iterate)
+
+
+_STAGES = ["implement", "implement-feedback", "test", "commit", "pr"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _STAGES)
+async def test_stage_tools_should_omit_the_iterate_waivers_without_iterate(
+    name, monkeypatch, tmp_path
+):
+    """Test an ordinary stage call carries no waiver and no directive.
+
+    Given:
+        A stage tool whose skill fences an Iterate mode section.
+    When:
+        It is called without iterate.
+    Then:
+        Neither the Iterate mode section, any fence comment, nor the
+        `Iterate mode:` directive should appear.
+    """
+    # Act
+    result = await _stage(name, monkeypatch, tmp_path, iterate=False)
+
+    # Assert
+    assert "## Iterate mode" not in result
+    assert "<!-- iterate:" not in result
+    assert not _ITERATE_DIRECTIVE_LINE.search(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _STAGES)
+async def test_stage_tools_should_keep_the_iterate_waivers_with_iterate(
+    name, monkeypatch, tmp_path
+):
+    """Test a loop's stage call carries its waivers and the directive.
+
+    Given:
+        A stage tool whose skill fences an Iterate mode section.
+    When:
+        It is called with iterate=True.
+    Then:
+        The Iterate mode section should be present without its fence lines,
+        and the `Iterate mode: on` directive appended once.
+    """
+    # Act
+    result = await _stage(name, monkeypatch, tmp_path, iterate=True)
+
+    # Assert
+    assert result.count("## Iterate mode\n") == 1
+    assert "<!-- iterate:" not in result
+    assert len(_ITERATE_DIRECTIVE_LINE.findall(result)) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_except_its_kept_approval_from_the_directive(
+    monkeypatch, tmp_path
+):
+    """Test implement's iterate directive does not override its kept planning gate.
+
+    Given:
+        The implement stage, whose Iterate mode section keeps the planning
+        approval as the loop's up-front gate.
+    When:
+        It is called with iterate=True.
+    Then:
+        The appended directive should except an approval the Iterate mode
+        section keeps from its escalate-instead rule.
+    """
+    # Act
+    result = await _stage("implement", monkeypatch, tmp_path, iterate=True)
+
+    # Assert
+    directive = result[_ITERATE_DIRECTIVE_LINE.search(result).start() :]
+    assert "The planning-phase approval is **not** waived" in result
+    assert "except for an approval this skill's **Iterate mode** section says is kept" in directive
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_omit_the_directive_on_the_continue_path(monkeypatch):
+    """Test a skill with no Iterate mode section is not handed a waiver claim.
+
+    Given:
+        A dispatch that resolves to a PR with no review document, routing to
+        implement-continue, which has no iterate section.
+    When:
+        sdlc_implement is called with iterate=True.
+    Then:
+        It should return the continue skill without the directive.
+    """
+    # Arrange
+    context = PrContext(pr_number=45, head_ref="40-x", url="https://example/pr/45")
+    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: context)
+
+    # Act
+    result = await sdlc_implement(number=45, iterate=True)
+
+    # Assert
+    assert "# Implement Continue Skill" in result
+    assert not _ITERATE_DIRECTIVE_LINE.search(result)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_keep_the_waivers_when_gh_state_is_unavailable(monkeypatch):
+    """Test the degraded implement path still honours iterate mode.
+
+    Given:
+        A dispatch that raises GhUnavailable.
+    When:
+        sdlc_implement is called with iterate=True.
+    Then:
+        It should return the implement skill with its Iterate mode section.
+    """
+    # Arrange
+    def unavailable(number, repo=None, review=None):
+        raise GhUnavailable("offline")
+
+    monkeypatch.setattr(pr_state, "dispatch", unavailable)
+
+    # Act
+    result = await sdlc_implement(number=40, iterate=True)
+
+    # Assert
+    assert "## Iterate mode" in result
+    assert _ITERATE_DIRECTIVE_LINE.search(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("iterate", "subagents", "expected"), [(False, None, 1), (True, None, 2), (True, 3, 3)])
+async def test_sdlc_review_should_default_reviewers_per_role_by_mode(
+    monkeypatch, iterate, subagents, expected
+):
+    """Test iterate mode defaults the review to two reviewers per role.
+
+    Given:
+        A PR review, with and without iterate, and with an explicit count.
+    When:
+        sdlc_review is called.
+    Then:
+        It should report one reviewer by default, two in iterate mode, and an
+        explicit count unchanged.
+    """
+    # Arrange
+    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+
+    # Act
+    result = await sdlc_review(pr_number=45, subagents=subagents, iterate=iterate)
+
+    # Assert
+    assert f"Reviewers per role: {expected}" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_keep_the_iterate_spans_only_in_iterate_mode(monkeypatch):
+    """Test the review skill's iterate rules reach only a loop's round.
+
+    Given:
+        A PR review.
+    When:
+        sdlc_review is called with and without iterate.
+    Then:
+        The clean-tree rule's `head_mismatch_expected` line and the push
+        policy directive should appear only with iterate.
+    """
+    # Arrange
+    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+
+    # Act
+    plain = await sdlc_review(pr_number=45)
+    looped = await sdlc_review(pr_number=45, iterate=True)
+
+    # Assert
+    assert "head_mismatch_expected" not in plain
+    assert not re.search(r"^Iterate push policy:", plain, re.MULTILINE)
+    assert "head_mismatch_expected" in looped
+    assert re.search(r"^Iterate push policy: \S+$", looped, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_give_an_iterate_round_its_own_directive(monkeypatch):
+    """Test the review's iterate directive points at its spans, not a missing section.
+
+    Given:
+        A PR review in iterate mode.
+    When:
+        sdlc_review is called.
+    Then:
+        Its directive should say the review's (iterate) spans apply and that
+        a stop hands back to the iterate skill, and should not name an
+        Iterate mode section, which the review skill does not have.
+    """
+    # Arrange
+    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+
+    # Act
+    result = await sdlc_review(pr_number=45, iterate=True)
+
+    # Assert
+    directive = result[result.rindex("Iterate mode: on") :]
+    assert "Its **(iterate)** spans apply" in directive
+    assert "hand back to the `iterate` skill" in directive
+    assert "**Iterate mode** section" not in directive
+
+
+def _with_iterate_config(**section):
+    """Write ``section`` as the user config's iterate section, after the server loaded."""
+    Path(".sdlc").mkdir(exist_ok=True)
+    Path(".sdlc/config.json").write_text(json.dumps({"iterate": section}) + "\n")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_read_the_push_policy_from_the_config(monkeypatch):
+    """Test a round with no run state takes the config's push policy as it is now.
+
+    Given:
+        A `.sdlc/config.json` whose iterate.push is each-round, written
+        after the server state was loaded, and no state file.
+    When:
+        sdlc_review is called with iterate=True.
+    Then:
+        Its directive should name each-round.
+    """
+    # Arrange
+    _with_iterate_config(push="each-round")
+    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+
+    # Act
+    result = await sdlc_review(pr_number=45, iterate=True)
+
+    # Assert
+    assert re.search(r"^Iterate push policy: each-round$", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_prefer_the_run_state_push_policy(monkeypatch):
+    """Test the push policy the user approved beats the config default.
+
+    Given:
+        A config whose iterate.push is never, and a run state for the PR's
+        issue that approved each-round.
+    When:
+        sdlc_review is called with iterate=True.
+    Then:
+        Its directive should name each-round.
+    """
+    # Arrange
+    _with_iterate_config(push="never")
+    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    await sdlc_iterate_gate(40, approved_files=["src/**"], push="each-round")
+
+    # Act
+    result = await sdlc_review(pr_number=45, iterate=True)
+
+    # Assert
+    assert re.search(r"^Iterate push policy: each-round$", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_append_the_iterate_directive_in_paths_mode():
+    """Test a paths-mode review in iterate mode carries the directive.
+
+    Given:
+        A paths-mode review.
+    When:
+        sdlc_review is called with iterate=True.
+    Then:
+        Its output should carry the `Iterate mode: on` directive and a push
+        policy line.
+    """
+    # Act
+    result = await sdlc_review(paths=["src/a.py"], iterate=True)
+
+    # Assert
+    assert _ITERATE_DIRECTIVE_LINE.search(result)
+    assert re.search(r"^Iterate push policy: \S+$", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_append_the_iterate_directive_when_rereviewing(tmp_path):
+    """Test a loop's re-review round carries the directive and iterate spans.
+
+    Given:
+        A paths-mode review 1 on disk.
+    When:
+        sdlc_review is called with verify=1 and iterate=True.
+    Then:
+        It should carry the directive, a push policy line and two reviewers
+        per role.
+    """
+    # Arrange
+    write_review_doc(tmp_path, ".sdlc/reviews/a", 1)
+
+    # Act
+    result = await sdlc_review(paths=["src/a.py"], verify=1, iterate=True)
+
+    # Assert
+    assert _ITERATE_DIRECTIVE_LINE.search(result)
+    assert re.search(r"^Iterate push policy: \S+$", result, re.MULTILINE)
+    assert "Reviewers per role: 2" in result
+
+
+# ---------------------------------------------------------------------------
+# The sdlc_iterate tools
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_return_the_skill_and_its_directives():
+    """Test a fresh start hands the agent the loop and the run's parameters.
+
+    Given:
+        No iterate state for the issue.
+    When:
+        sdlc_iterate is called.
+    Then:
+        It should return the iterate skill with the target issue, the state
+        path, the merged caps as JSON and two reviewers per role, and no
+        resume lines.
+    """
+    # Act
+    result = await sdlc_iterate(40)
+
+    # Assert
+    assert "# Iterate Skill" in result
+    assert "Target issue: #40" in result
+    assert "Iterate state: .sdlc/iterate/issue-#40/state.json" in result
+    caps = re.search(r"^Iterate caps: (.*)$", result, re.MULTILINE).group(1)
+    assert json.loads(caps) == guides.load_package_default()["iterate"]
+    assert "Reviewers per role: 2" in result
+    assert not re.search(r"^Resume:", result, re.MULTILINE)
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_refuse_to_start_over_an_existing_run():
+    """Test a fresh start never overwrites a run that exists.
+
+    Given:
+        A recorded gate for the issue.
+    When:
+        sdlc_iterate is called without resume.
+    Then:
+        It should refuse, naming the status and the resume option.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate(40)
+
+    # Assert
+    assert "already exists" in result
+    assert "status: running" in result
+    assert "resume=True" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_report_a_malformed_state_on_start():
+    """Test a corrupt state file is reported rather than overwritten.
+
+    Given:
+        A state file that is not JSON.
+    When:
+        sdlc_iterate is called without resume.
+    Then:
+        It should say it cannot start and why.
+    """
+    # Arrange
+    STATE.parent.mkdir(parents=True)
+    STATE.write_text("{")
+
+    # Act
+    result = await sdlc_iterate(40)
+
+    # Assert
+    assert result.startswith("Cannot start an iterate run for #40")
+    assert "Malformed" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_resume_an_escalated_run():
+    """Test --resume continues from the recorded step and runs the state again.
+
+    Given:
+        A run escalated by a stop condition with a detail.
+    When:
+        sdlc_iterate is called with resume=True.
+    Then:
+        It should name the resume step and the escalation, render the state,
+        and save the run as running.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_record(
+        40, event="escalate", reason="max-rounds", resume_step="remediate", detail="5 rounds"
+    )
+
+    # Act
+    result = await sdlc_iterate(40, resume=True)
+
+    # Assert
+    assert "Resume: from remediate" in result
+    assert "Escalation: max-rounds — 5 rounds" in result
+    assert "Status: running" in result
+    assert not re.search(r"^Frozen-input drift:", result, re.MULTILINE)
+    assert load_state()["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_refresh_the_caps_on_resume(tmp_path):
+    """Test a resume reads the config on disk now, not the one loaded at startup.
+
+    Given:
+        A run escalated by max-rounds, after which — with the server's
+        config already loaded — a `.sdlc/config.json` raising max-rounds
+        from its default to 9 is written.
+    When:
+        sdlc_iterate is called with resume=True.
+    Then:
+        It should name the changed cap, inject and render the state's caps,
+        and save them in the state.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_record(40, event="escalate", reason="max-rounds", resume_step="remediate")
+    old = guides.load_package_default()["iterate"]["max-rounds"]
+    (tmp_path / ".sdlc").mkdir(exist_ok=True)
+    (tmp_path / ".sdlc/config.json").write_text('{"iterate": {"max-rounds": 9}}\n')
+
+    # Act
+    result = await sdlc_iterate(40, resume=True)
+
+    # Assert
+    assert f"Caps changed at this resume: max-rounds {old} → 9" in result
+    caps = re.search(r"^Iterate caps: (.*)$", result, re.MULTILINE).group(1)
+    assert json.loads(caps)["max-rounds"] == 9
+    assert re.search(r'^Caps: .*"max-rounds": 9', result, re.MULTILINE)
+    assert load_state()["caps"]["max-rounds"] == 9
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_report_the_original_step_on_a_second_resume():
+    """Test resuming twice in a row does not lose the escalation's step.
+
+    Given:
+        A run escalated at remediation-check abc123 and resumed once, with
+        nothing recorded since.
+    When:
+        sdlc_iterate is called with resume=True again.
+    Then:
+        It should still name the original resume step and escalation.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_record(
+        40, event="escalate", reason="scope", resume_step="remediation-check abc123"
+    )
+    await sdlc_iterate(40, resume=True)
+
+    # Act
+    result = await sdlc_iterate(40, resume=True)
+
+    # Assert
+    assert "Resume: from remediation-check abc123" in result
+    assert "Escalation: scope" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_report_that_there_is_nothing_to_resume():
+    """Test --resume without a run says so.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate is called with resume=True.
+    Then:
+        It should say it cannot resume.
+    """
+    # Act
+    result = await sdlc_iterate(40, resume=True)
+
+    # Assert
+    assert result.startswith("Cannot resume the iterate run for #40")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_refuse_to_resume_a_finished_run():
+    """Test a finished run cannot be resumed through the tool.
+
+    Given:
+        A run that finished.
+    When:
+        sdlc_iterate is called with resume=True.
+    Then:
+        It should say there is nothing to resume.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_record(40, event="finish", condition="max-rounds")
+
+    # Act
+    result = await sdlc_iterate(40, resume=True)
+
+    # Assert
+    assert "nothing to resume" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_start_the_run_with_the_config_defaults():
+    """Test the gate fills the budget and push policy from the config.
+
+    Given:
+        No state, and a gate call naming only the approved file set.
+    When:
+        sdlc_iterate_gate is called.
+    Then:
+        It should save a running state whose push policy, budget and caps
+        come from the merged iterate config.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**", "tests/**"])
+
+    # Assert
+    section = guides.load_package_default()["iterate"]
+    state = load_state()
+    assert result.startswith("Gate recorded")
+    assert state["approved_files"] == ["src/**", "tests/**"]
+    assert state["push"] == section["push"]
+    assert state["budget"]["wall-clock"] == section["budget"]["wall-clock"]
+    assert state["caps"] == section
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_refuse_an_uncapped_budget_without_a_yes():
+    """Test the gate never starts an uncapped run on its own.
+
+    Given:
+        A gate call with wall_clock "none" and tokens 0.
+    When:
+        sdlc_iterate_gate is called without uncapped.
+    Then:
+        It should not record the gate and should leave no state.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"], wall_clock="none", tokens=0)
+
+    # Assert
+    assert result.startswith("Gate not recorded")
+    assert "explicit yes" in result
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_start_an_uncapped_run_on_a_yes():
+    """Test an explicit yes starts the uncapped run.
+
+    Given:
+        A gate call with neither cap and uncapped=True.
+    When:
+        sdlc_iterate_gate is called.
+    Then:
+        It should record the budget as uncapped.
+    """
+    # Act
+    await sdlc_iterate_gate(
+        40, approved_files=["src/**"], wall_clock="none", tokens=0, uncapped=True
+    )
+
+    # Assert
+    assert load_state()["budget"] == {
+        "wall-clock": None,
+        "tokens": None,
+        "uncapped": True,
+        "token_counts": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_amend_an_existing_run():
+    """Test a resume's re-approval amends the run instead of restarting it.
+
+    Given:
+        A recorded gate.
+    When:
+        sdlc_iterate_gate is called again with a new push policy.
+    Then:
+        It should keep the run's start and record an amend event.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], push="never")
+    started = load_state()["started_at"]
+
+    # Act
+    await sdlc_iterate_gate(40, approved_files=["src/**"], push="each-round")
+
+    # Assert
+    state = load_state()
+    assert state["push"] == "each-round"
+    assert state["started_at"] == started
+    assert state["history"][-1]["event"] == "amend"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_need_the_file_set_for_a_new_run():
+    """Test a new run cannot start without an approved file set.
+
+    Given:
+        No state, and a gate call without approved_files.
+    When:
+        sdlc_iterate_gate is called.
+    Then:
+        It should not record the gate and should leave no state.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40)
+
+    # Assert
+    assert result.startswith("Gate not recorded")
+    assert "approved_files" in result
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_amend_the_push_policy_alone():
+    """Test a resume amends one field without restating the file set.
+
+    Given:
+        A recorded gate over src/** and tests/**.
+    When:
+        sdlc_iterate_gate is called with only a new push policy.
+    Then:
+        It should change the push policy and keep the file set.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**", "tests/**"])
+
+    # Act
+    result = await sdlc_iterate_gate(40, push="each-round")
+
+    # Assert
+    state = load_state()
+    assert result.startswith("Gate recorded")
+    assert state["push"] == "each-round"
+    assert state["approved_files"] == ["src/**", "tests/**"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_remove_a_cap_at_a_resume_only_on_a_yes():
+    """Test removing the last cap at a resume needs the explicit yes again.
+
+    Given:
+        A recorded gate whose only cap is the default wall clock.
+    When:
+        sdlc_iterate_gate is called with wall_clock "none", first without
+        uncapped and then with it.
+    Then:
+        The first call should be refused and leave the cap; the second should
+        remove it and record the run as uncapped.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], tokens=0)
+
+    # Act
+    refused = await sdlc_iterate_gate(40, wall_clock="none")
+    kept = load_state()["budget"]["wall-clock"]
+    accepted = await sdlc_iterate_gate(40, wall_clock="none", uncapped=True)
+
+    # Assert
+    assert refused.startswith("Gate not recorded")
+    assert kept is not None
+    assert accepted.startswith("Gate recorded")
+    assert load_state()["budget"]["wall-clock"] is None
+    assert load_state()["budget"]["uncapped"] is True
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_treat_a_tokens_only_budget_without_counts_as_uncapped():
+    """Test a token cap the agent cannot report against needs the explicit yes.
+
+    Given:
+        A gate call with no wall clock and a token cap.
+    When:
+        sdlc_iterate_gate is called without token counts, then with them.
+    Then:
+        The first should be refused; the second should record the cap and the
+        counts.
+    """
+    # Act
+    refused = await sdlc_iterate_gate(40, approved_files=["src/**"], wall_clock="none", tokens=500)
+    accepted = await sdlc_iterate_gate(
+        40, approved_files=["src/**"], wall_clock="none", tokens=500, token_counts=True
+    )
+
+    # Assert
+    assert refused.startswith("Gate not recorded")
+    assert "cannot be enforced" in refused
+    assert accepted.startswith("Gate recorded")
+    assert load_state()["budget"]["token_counts"] is True
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_echo_a_directory_entry_as_a_glob(tmp_path):
+    """Test the gate shows the approved set as it will be enforced.
+
+    Given:
+        A working directory with a src/ directory.
+    When:
+        sdlc_iterate_gate is called approving "src".
+    Then:
+        It should record and echo src/**, with the run's caps.
+    """
+    # Arrange
+    (tmp_path / "src").mkdir()
+
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src"])
+
+    # Assert
+    assert "Approved file set: src/**" in result
+    assert re.search(r"^Caps: \{", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_freeze_should_need_a_gated_run():
+    """Test the judge cannot freeze before the gate.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate_freeze is called.
+    Then:
+        It should say it did not freeze.
+    """
+    # Act
+    result = await sdlc_iterate_freeze(40)
+
+    # Assert
+    assert result.startswith("Not frozen")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_check_should_say_it_could_not_run_without_a_run():
+    """Test a check that cannot run is reported as an escalation to make.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate_check is called.
+    Then:
+        It should say the check could not run and to treat it as an escalation.
+    """
+    # Act
+    result = await sdlc_iterate_check(40)
+
+    # Assert
+    assert result.startswith("Check could not run")
+    assert "escalation" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_reject_a_path_that_is_not_a_round():
+    """Test only a review round document can be recorded.
+
+    Given:
+        A gated run.
+    When:
+        sdlc_iterate_round is called with a path not named review-<N>[.<k>].md.
+    Then:
+        It should say it is not a review round document.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_round(40, ".sdlc/reviews/issue-#40/notes.md")
+
+    # Assert
+    assert result.startswith("Not a review round document")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_continue_while_a_finding_gates(tmp_path):
+    """Test a round with an open blocking finding continues the loop.
+
+    Given:
+        A gated run and a round-1 document with one blocking finding.
+    When:
+        sdlc_iterate_round is called with it and a token count.
+    Then:
+        It should answer continue with the next step (step 7), name the
+        gating finding, and record the round and the tokens.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    path = write_round(tmp_path, round=1)
+
+    # Act
+    result = await sdlc_iterate_round(40, path, tokens_used=1_234)
+
+    # Assert
+    state = load_state()
+    first, *rest = result.splitlines()
+    assert first.startswith("continue — next: step 7: sdlc_implement(<PR>, iterate=True)")
+    assert "sdlc_commit(iterate=True)" in first
+    assert "sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True)" in first
+    assert rest == ["Gating: B1"]
+    assert len(state["rounds"]) == 1
+    assert state["tokens_used"] == 1_234
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_report_clean_when_nothing_gates(tmp_path):
+    """Test a round with nothing open answers clean.
+
+    Given:
+        A gated run and a round document with no findings.
+    When:
+        sdlc_iterate_round is called.
+    Then:
+        It should answer clean, naming step 9 as the next step.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1, blocking=False))
+
+    # Assert
+    assert result.startswith("clean — next: step 9: finalize")
+    assert len(result.splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_escalate_when_a_stop_condition_fires(tmp_path):
+    """Test a stop condition ends the run resumably at the remediation step.
+
+    Given:
+        A gated run whose max-rounds is 1, and a round-1 document with a
+        blocking finding.
+    When:
+        sdlc_iterate_round is called.
+    Then:
+        It should answer stop: max-rounds, naming step 10 as the next step,
+        and save the run escalated with resume step remediate.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    state = load_state()
+    edit_state(caps=dict(state["caps"], **{"max-rounds": 1}))
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    state = load_state()
+    assert result.startswith("stop: max-rounds")
+    assert "— next: step 10:" in result.splitlines()[0]
+    assert state["status"] == "escalated"
+    assert state["escalation"]["reason"] == "max-rounds"
+    assert state["escalation"]["resume_step"] == "remediate"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_not_record_the_same_round_twice(tmp_path):
+    """Test a retried round call changes nothing and repeats the verdict.
+
+    Given:
+        A gated run with round 1 recorded.
+    When:
+        sdlc_iterate_round is called again with the same document.
+    Then:
+        It should repeat continue on its first line, say the round was
+        already recorded, and keep one round in the state.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    path = write_round(tmp_path, round=1)
+    await sdlc_iterate_round(40, path)
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    assert result.splitlines()[0].startswith("continue — next: step 7")
+    assert "already the last recorded round" in result
+    assert len(load_state()["rounds"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_note_an_unenforced_token_cap(tmp_path):
+    """Test a round says when the token cap has nothing to check against.
+
+    Given:
+        A run gated with the default wall clock and a token cap, without
+        token counts.
+    When:
+        sdlc_iterate_round is called without tokens_used.
+    Then:
+        It should add a note that the token cap is not being enforced.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], tokens=5_000)
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    assert "Note: The 5000-token cap is not being enforced" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_report_a_missing_run(tmp_path):
+    """Test a round cannot be recorded without a run.
+
+    Given:
+        No iterate state and a round document.
+    When:
+        sdlc_iterate_round is called.
+    Then:
+        It should say the round was not recorded.
+    """
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    assert result.startswith("Round not recorded")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_count_stage_attempts():
+    """Test the per-stage attempt cap is enforced through the record tool.
+
+    Given:
+        A gated run with the default max-stage-attempts.
+    When:
+        The test stage is recorded failing max-stage-attempts times.
+    Then:
+        It should answer retry until the last, which escalates.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    cap = load_state()["caps"]["max-stage-attempts"]
+
+    # Act
+    outcomes = [
+        await sdlc_iterate_record(40, event="stage", stage="test", passed=False)
+        for _ in range(cap)
+    ]
+
+    # Assert
+    assert outcomes == ["retry"] * (cap - 1) + ["escalate"]
+    assert load_state()["escalation"]["reason"] == "stage-attempts"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"event": "stage", "stage": "test"}, "A stage event needs stage and passed."),
+        ({"event": "escalate", "reason": "x"}, "An escalate event needs reason and resume_step."),
+        ({"event": "finish"}, "A finish event needs condition."),
+    ],
+)
+async def test_sdlc_iterate_record_should_name_a_missing_argument(kwargs, message):
+    """Test an event missing its arguments is refused without changing state.
+
+    Given:
+        A gated run.
+    When:
+        sdlc_iterate_record is called with an event lacking a required argument.
+    Then:
+        It should name what is missing and leave the run running.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(40, **kwargs)
+
+    # Assert
+    assert result == message
+    assert load_state()["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_record_an_escalation():
+    """Test the skill can escalate a condition it detected itself.
+
+    Given:
+        A gated run.
+    When:
+        An escalate event is recorded with a reason and resume step.
+    Then:
+        It should answer escalated and save the escalation.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="escalate", reason="no remediation", resume_step="remediate", detail="B3"
+    )
+
+    # Assert
+    assert result == "escalated"
+    assert load_state()["escalation"]["detail"] == "B3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setup", ["no-round", "continue", "escalated"])
+async def test_sdlc_iterate_record_should_refuse_a_confirmation_no_round_asked_for(
+    tmp_path, setup
+):
+    """Test a mistimed confirm event cannot end the run clean.
+
+    Given:
+        A gated run with no round, one whose last round's verdict is
+        continue, or one escalated after such a round.
+    When:
+        A confirm event is recorded with no answers.
+    Then:
+        It should answer `Event not recorded:` and write nothing.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    if setup != "no-round":
+        await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+    if setup == "escalated":
+        await sdlc_iterate_record(40, event="escalate", reason="scope", resume_step="remediate")
+    before = STATE.read_text()
+
+    # Act
+    result = await sdlc_iterate_record(40, event="confirm")
+
+    # Assert
+    assert result.startswith("Event not recorded:")
+    assert STATE.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_finish_on_the_condition_given():
+    """Test a finish event records the condition the summary names.
+
+    Given:
+        A gated run.
+    When:
+        A finish event is recorded with condition max-rounds, as when the
+        user ends a stopped run where it stands.
+    Then:
+        It should answer finished and save the run finished on max-rounds.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="max-rounds")
+
+    # Assert
+    assert result == "finished"
+    assert load_state()["ended"]["condition"] == "max-rounds"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_finish_clean_after_a_clean_round(tmp_path):
+    """Test a clean finish is accepted once the last round was clean.
+
+    Given:
+        A run whose only round had nothing gating.
+    When:
+        A finish event is recorded with condition clean.
+    Then:
+        It should answer finished.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1, blocking=False))
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result == "finished"
+    assert load_state()["ended"]["condition"] == "clean"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_clean_finish_before_any_round():
+    """Test a run cannot finish clean without a recorded round.
+
+    Given:
+        A gated run with no round recorded.
+    When:
+        A finish event is recorded with condition clean.
+    Then:
+        It should refuse and leave the run running.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result.startswith("Event not recorded")
+    assert load_state()["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_report_a_missing_run():
+    """Test an event cannot be recorded without a run.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate_record is called.
+    Then:
+        It should say the event was not recorded.
+    """
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result.startswith("Event not recorded")
+
+
+# ---------------------------------------------------------------------------
+# The sdlc_iterate tools read the config as it is now and hold the judge
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_record_a_cap_written_after_the_server_loaded():
+    """Test a new run takes the caps of the config on disk, not the startup snapshot.
+
+    Given:
+        A `.sdlc/config.json` setting max-rounds to 9, written after the
+        server state was loaded.
+    When:
+        sdlc_iterate_gate starts a new run.
+    Then:
+        The run's caps should carry max-rounds 9.
+    """
+    # Arrange
+    _with_iterate_config(**{"max-rounds": 9})
+
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    assert result.startswith("Gate recorded")
+    assert load_state()["caps"]["max-rounds"] == 9
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_advertise_a_cap_written_after_the_server_loaded():
+    """Test a fresh start shows the caps of the config on disk.
+
+    Given:
+        A `.sdlc/config.json` setting max-rounds to 9, written after the
+        server state was loaded.
+    When:
+        sdlc_iterate is called.
+    Then:
+        Its `Iterate caps:` line should carry max-rounds 9.
+    """
+    # Arrange
+    _with_iterate_config(**{"max-rounds": 9})
+
+    # Act
+    result = await sdlc_iterate(40)
+
+    # Assert
+    caps = re.search(r"^Iterate caps: (.*)$", result, re.MULTILINE).group(1)
+    assert json.loads(caps)["max-rounds"] == 9
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["start", "gate"])
+async def test_sdlc_iterate_should_refuse_to_start_on_a_malformed_config(entry):
+    """Test a malformed config makes the fresh start and the gate refuse.
+
+    Given:
+        A `.sdlc/config.json` that is not JSON.
+    When:
+        sdlc_iterate or sdlc_iterate_gate starts a new run.
+    Then:
+        It should refuse, saying the run cannot start or the gate was not
+        recorded, and write no state.
+    """
+    # Arrange
+    Path(".sdlc").mkdir(exist_ok=True)
+    Path(".sdlc/config.json").write_text("{not json\n")
+
+    # Act
+    if entry == "start":
+        result = await sdlc_iterate(40)
+    else:
+        result = await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    prefix = "Cannot start an iterate run for #40:" if entry == "start" else "Gate not recorded:"
+    assert result.startswith(prefix)
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_refuse_a_second_round_before_the_freeze(tmp_path):
+    """Test no round after the first is recorded while the judge is not frozen.
+
+    Given:
+        A gated run with round 1 recorded and no manifest.
+    When:
+        sdlc_iterate_round is called for round 2.
+    Then:
+        It should answer `Round not recorded:` naming sdlc_iterate_freeze,
+        and record nothing.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+    before = STATE.read_text()
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=2))
+
+    # Assert
+    assert result.startswith("Round not recorded:")
+    assert "sdlc_iterate_freeze" in result
+    assert STATE.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_carry_no_confirmation_answers_without_a_confirmation(tmp_path, monkeypatch):
+    """Test an iterate round with no answered confirmation carries no answers line.
+
+    Given:
+        A gated run with round 1 recorded and no confirmation.
+    When:
+        sdlc_review is called with verify=1 and iterate=True for the PR.
+    Then:
+        It should carry no `Confirmation answers:` line.
+    """
+    # Arrange
+    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Act
+    result = await sdlc_review(pr_number=45, verify=1, iterate=True)
+
+    # Assert
+    assert not re.search(r"^Confirmation answers:", result, re.MULTILINE)

@@ -1,6 +1,7 @@
 """SDLC MCP server — exposes pipeline skills as MCP tools and guides as resources."""
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Literal
@@ -8,6 +9,7 @@ from typing import Literal
 from mcp.server.fastmcp import FastMCP
 
 from sdlc import guides, pr_state
+from sdlc import iterate as iterate_state
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 SKILLS_DIR = PACKAGE_DIR / "skills"
@@ -23,6 +25,8 @@ mcp = FastMCP(
     instructions=(
         "SDLC pipeline for LLM agents. "
         "Tools follow the pipeline: issue → implement → test → commit → pr → review. "
+        "sdlc_iterate drives an issue through that pipeline and then repeated "
+        "review and remediation rounds until it terminates clean or escalates. "
         "Each tool returns the full workflow instructions for that stage. "
         "The LLM reads these instructions and executes them step-by-step, "
         "respecting human-in-the-loop approval gates."
@@ -61,9 +65,33 @@ _FENCES = {
     "iterate": (_ITERATE_BEGIN, _ITERATE_END),
 }
 
+# Appended to a skill assembled in iterate mode, the same way `Target repo:` is.
+_ITERATE_DIRECTIVE = (
+    "Iterate mode: on\n"
+    "This stage runs inside the `sdlc_iterate` loop. The approval rules this "
+    "skill's **Iterate mode** section names are waived, and only those; every "
+    "other rule stands. Where a rule that is not waived says to stop or to "
+    "ask the user, escalate instead: record it with `sdlc_iterate_record` "
+    "and end the run, except for an approval this skill's **Iterate mode** "
+    "section says is kept, which you ask for as usual."
+)
+
+# The review has no **Iterate mode** section — its iterate rules are spans
+# through the skill, and its stop rules hand back to the loop — so it gets
+# its own directive rather than one pointing at a section it lacks.
+_REVIEW_ITERATE_DIRECTIVE = (
+    "Iterate mode: on\n"
+    "This review is a round of the `sdlc_iterate` loop. Its **(iterate)** "
+    "spans apply; where the skill says to stop, stop and hand back to the "
+    "`iterate` skill, which records the escalation."
+)
+
 
 def _strip_fences(
-    text: str, keep_rereview: bool = False, keep_iterate: bool = False
+    text: str,
+    keep_rereview: bool = False,
+    keep_iterate: bool = False,
+    source: str = "review.md",
 ) -> str:
     """Return ``text`` with the fence lines and every fenced span not kept removed.
 
@@ -73,7 +101,7 @@ def _strip_fences(
     keeps the re-review spans and ``keep_iterate`` the iterate spans; the
     fence lines themselves are always dropped. Phase-1 reviewer briefs are
     built from the assembled text, so an iterate rule that is not fenced
-    reaches them.
+    reaches them. ``source`` is the file the text came from, for the errors.
     """
     keep = {"re-review": keep_rereview, "iterate": keep_iterate}
     depth = {name: 0 for name in _FENCES}
@@ -92,13 +120,13 @@ def _strip_fences(
             name, opening = fence
             depth[name] += 1 if opening else -1
             if depth[name] < 0:
-                raise ValueError(f"review.md: unbalanced {name} fence")
+                raise ValueError(f"{source}: unbalanced {name} fence")
             continue
         if all(keep[name] or depth[name] == 0 for name in _FENCES):
             out.append(line)
     for name, open_spans in depth.items():
         if open_spans:
-            raise ValueError(f"review.md: {name} fence opened and never closed")
+            raise ValueError(f"{source}: {name} fence opened and never closed")
     return "".join(out)
 
 
@@ -121,10 +149,33 @@ def review_skill(rereview: bool, iterate: bool = False) -> str:
     emitted literally on the other, and only the fresh path ran the balance
     check that catches an unclosed opener — whose failure mode is silently
     deleting the rest of the prompt.
+
+    The review endpoint renders its own `Iterate mode:` directive, with the
+    run's push policy, so none is appended here.
     """
-    return _strip_fences(
-        _read_skill("review"), keep_rereview=rereview, keep_iterate=iterate
+    return _skill("review", rereview=rereview, iterate=iterate, directive=False)
+
+
+def _skill(
+    name: str, *, rereview: bool = False, iterate: bool = False, directive: bool = True
+) -> str:
+    """Return a skill assembled for the active mode — the one assembly step.
+
+    The implement, implement-feedback, test, commit and pr skills each fence
+    an **Iterate mode** section naming exactly which of their approval rules
+    the `sdlc_iterate` loop waives. Outside iterate mode the section is
+    stripped, so the waivers cannot be read, let alone applied, by an
+    ordinary run; inside it the `Iterate mode:` directive is appended, the
+    same way `Target repo:` is, unless ``directive`` is False or the skill
+    has no iterate section — a waiver claim with nothing behind it.
+    """
+    source = _read_skill(name)
+    text = _strip_fences(
+        source, keep_rereview=rereview, keep_iterate=iterate, source=f"{name}.md"
     )
+    if iterate and directive and _ITERATE_BEGIN in source:
+        return f"{text}\n---\n\n{_ITERATE_DIRECTIVE}\n"
+    return text
 
 
 def _read_file(path: Path) -> str:
@@ -269,7 +320,10 @@ async def sdlc_issue(
 
 @mcp.tool()
 async def sdlc_implement(
-    number: int, target: str | None = None, review: int | str | None = None
+    number: int,
+    target: str | None = None,
+    review: int | str | None = None,
+    iterate: bool = False,
 ) -> str:
     """Implement a GitHub issue or address local review feedback on a PR.
 
@@ -299,6 +353,12 @@ async def sdlc_implement(
             * ``str`` — a GitHub PR URL whose review feedback is converted into
               a new local review document (next iteration) and consumed. A
               non-PR-URL string returns a clear diagnostic string.
+        iterate: Set by the `sdlc_iterate` loop only. Keeps the skill's
+            **Iterate mode** section, which waives its named approval rules,
+            and appends the `Iterate mode:` directive. Only the fresh and
+            feedback prompts have that section: the `implement-continue`
+            prompt has none, so the flag changes nothing there, and the loop
+            escalates on receiving it.
     """
     try:
         repo = pr_state.resolve_repo()
@@ -310,7 +370,7 @@ async def sdlc_implement(
     try:
         state = pr_state.dispatch(number, repo=repo, review=review)
     except pr_state.GhUnavailable as exc:
-        skill = _read_skill("implement")
+        skill = _skill("implement", iterate=iterate)
         parts = [
             f"{skill}\n---\n\nTarget: #{number}\n\n"
             f"<!-- diagnostic: PR state could not be determined ({exc}); "
@@ -326,19 +386,19 @@ async def sdlc_implement(
             f"{exc}"
         )
     if state is None:
-        skill = _read_skill("implement")
+        skill = _skill("implement", iterate=iterate)
         parts = [f"{skill}\n---\n\nTarget issue: #{number}"]
         if target:
             parts.append(f"\n{_target_branch_directive(target)}")
         parts.append(repo_suffix)
         return "".join(parts)
     if isinstance(state, pr_state.ReviewFindings):
-        skill = _read_skill("implement-feedback")
+        skill = _skill("implement-feedback", iterate=iterate)
         return (
             f"{skill}\n---\n\nTarget: #{number}\n"
             f"{state.disclose()}{repo_suffix}"
         )
-    skill = _read_skill("implement-continue")
+    skill = _skill("implement-continue", iterate=iterate)
     return (
         f"{skill}\n---\n\n"
         f"Target PR: #{state.pr_number} ({state.url})\n"
@@ -347,7 +407,7 @@ async def sdlc_implement(
 
 
 @mcp.tool()
-async def sdlc_test(issue_number: int) -> str:
+async def sdlc_test(issue_number: int, iterate: bool = False) -> str:
     """Analyze code changes and write comprehensive tests.
 
     Use when the user says "test", "test #N", "write tests for #N",
@@ -356,8 +416,9 @@ async def sdlc_test(issue_number: int) -> str:
 
     Args:
         issue_number: The GitHub issue number to write tests for.
+        iterate: Set by the `sdlc_iterate` loop only; see `sdlc_implement`.
     """
-    skill = _read_skill("test")
+    skill = _skill("test", iterate=iterate)
     parts = [f"{skill}\n---\n\nTarget issue: #{issue_number}"]
     repo_directive = _resolve_target_repo_directive()
     if repo_directive is not None:
@@ -366,14 +427,17 @@ async def sdlc_test(issue_number: int) -> str:
 
 
 @mcp.tool()
-async def sdlc_commit() -> str:
+async def sdlc_commit(iterate: bool = False) -> str:
     """Stage and commit changes with atomic, well-described commits.
 
     Use when the user says "commit", "commit my changes", "stage and commit",
     or similar. Analyzes the working tree diff, groups changes by logical kind,
     and creates disciplined atomic commits with conventional-commit messages.
+
+    Args:
+        iterate: Set by the `sdlc_iterate` loop only; see `sdlc_implement`.
     """
-    skill = _read_skill("commit")
+    skill = _skill("commit", iterate=iterate)
     repo_directive = _resolve_target_repo_directive()
     if repo_directive is None:
         return skill
@@ -381,7 +445,9 @@ async def sdlc_commit() -> str:
 
 
 @mcp.tool()
-async def sdlc_pr(issue_number: int, target: str | None = None) -> str:
+async def sdlc_pr(
+    issue_number: int, target: str | None = None, iterate: bool = False
+) -> str:
     """Review changes and create a draft pull request.
 
     Use when the user says "pr", "create a PR for #N", "open a PR",
@@ -392,8 +458,9 @@ async def sdlc_pr(issue_number: int, target: str | None = None) -> str:
         issue_number: The GitHub issue number to create a PR for.
         target: Optional branch to override the resolved default. When set,
             the PR is based against this branch instead of the repo default.
+        iterate: Set by the `sdlc_iterate` loop only; see `sdlc_implement`.
     """
-    skill = _read_skill("pr")
+    skill = _skill("pr", iterate=iterate)
     parts = [f"{skill}\n---\n\nTarget issue: #{issue_number}"]
     if target:
         parts.append(f"\n{_target_branch_directive(target)}")
@@ -409,6 +476,7 @@ def _render_rereview(
     roles: list[str] | None,
     subagents: int,
     verify: int,
+    iterate: bool = False,
 ) -> str:
     """Render the `sdlc_review` re-review directive block.
 
@@ -424,8 +492,9 @@ def _render_rereview(
     Raises ``ValueError`` when a PR target closes no issue, or when the target
     has no round of review `<verify>` (surfaced by `load_review_findings`).
     """
-    skill = review_skill(rereview=True)
+    skill = review_skill(rereview=True, iterate=iterate)
     template = _read_file(REVIEW_TEMPLATE_PATH)
+    issue_number = None
     if paths is not None:
         slug = _paths_slug(paths)
         directory = Path(".sdlc/reviews") / slug
@@ -556,6 +625,8 @@ def _render_rereview(
         parts.append(f"\n\n{coverage_note}")
     if repo_directive is not None:
         parts.append(f"\n\n{repo_directive}")
+    if iterate:
+        parts.append(f"\n\n{_review_iterate_directive(issue_number, rereview=True)}")
     parts.extend(_review_round_directives(document, round))
     parts.append(f"\n\nReview document template:\n\n{template}")
     # The seeded block goes LAST. It is a rendered dump of an entire prior
@@ -586,8 +657,9 @@ async def sdlc_review(
     pr_number: int | None = None,
     paths: list[str] | None = None,
     roles: list[str] | None = None,
-    subagents: int = 1,
+    subagents: int | None = None,
     verify: int | None = None,
+    iterate: bool = False,
 ) -> str:
     """Review an open PR, or a set of local paths, into a consolidated document.
 
@@ -637,7 +709,7 @@ async def sdlc_review(
             passing an explicit list that does not cover the seeded roles
             narrows coverage rather than widening it.
         subagents: Number of independent reviewers to run per role. Defaults
-            to 1.
+            to 1, or to 2 in iterate mode.
         verify: When set, re-review review `<verify>` for the active target
             instead of starting a fresh chain, seeding from its latest round
             and writing the next. Raises `ValueError` when no target is supplied (the
@@ -646,7 +718,14 @@ async def sdlc_review(
             review `<verify>`. An explicit `roles` list that fails to cover
             the seeded document's roles emits a coverage warning naming the
             uncovered ones, as does a Composition line that cannot be read.
+        iterate: Set by the `sdlc_iterate` loop only. Keeps the review
+            skill's iterate spans — executing `defect` artifacts, gating
+            advisories, the Pending confirmation ledger, the clean-tree rule —
+            and appends the `Iterate mode:` directive with the run's push
+            policy. Outside it the termination predicate is unchanged.
     """
+    if subagents is None:
+        subagents = iterate_state.REVIEWERS_PER_ROLE if iterate else 1
     if (pr_number is None) == (paths is None):
         raise ValueError(
             "sdlc_review requires exactly one target: pass either pr_number "
@@ -656,10 +735,10 @@ async def sdlc_review(
         # `roles` stays None here on purpose: a re-review inherits the roles the
         # seeded document was produced under, and only an explicit list overrides
         # that. Defaulting to `general-purpose` first would erase the distinction.
-        return _render_rereview(pr_number, paths, roles, subagents, verify)
+        return _render_rereview(pr_number, paths, roles, subagents, verify, iterate)
     if not roles:
         roles = ["general-purpose"]
-    skill = review_skill(rereview=False)
+    skill = review_skill(rereview=False, iterate=iterate)
     template = _read_file(REVIEW_TEMPLATE_PATH)
     roles_line = ", ".join(roles)
     if paths is not None:
@@ -679,6 +758,8 @@ async def sdlc_review(
             "literal paths and globs above against the working tree and review "
             "each matched file's whole contents. Run no gh and post nothing.",
         ]
+        if iterate:
+            parts.append(f"\n\n{_review_iterate_directive(None)}")
         parts.extend(_review_round_directives(document, 1))
         parts.append(f"\n\nReview document template:\n\n{template}")
         return "".join(parts)
@@ -715,10 +796,44 @@ async def sdlc_review(
     repo_directive = _resolve_target_repo_directive()
     if repo_directive is not None:
         parts.append(f"\n\n{repo_directive}")
+    if iterate:
+        parts.append(f"\n\n{_review_iterate_directive(issue_number)}")
     if document is not None:
         parts.extend(_review_round_directives(document, 1))
     parts.append(f"\n\nReview document template:\n\n{template}")
     return "".join(parts)
+
+
+def _review_iterate_directive(issue_number: int | None, *, rereview: bool = False) -> str:
+    """Render the review's `Iterate mode:` directive, naming the push policy.
+
+    The push policy decides whether `head_matches_target: false` is expected,
+    so the review reads it here rather than guessing: from the run's state
+    file when the issue resolves and one exists, otherwise from the config as
+    it reads on disk now (a malformed config raises ``ValueError``). On a
+    re-review it also carries the batched confirmation's answers, read from
+    the state, for the consolidator to apply to the Pending confirmation
+    ledger.
+    """
+    state = None
+    if issue_number is not None:
+        try:
+            state = iterate_state.load(iterate_state.state_path(issue_number))
+        except ValueError:
+            pass
+    push = state.get("push") if state is not None else None
+    if push is None:
+        push = _iterate_caps()["push"]
+    lines = [_REVIEW_ITERATE_DIRECTIVE, f"Iterate push policy: {push}"]
+    answers = iterate_state.confirmation_answers(state) if rereview and state else None
+    if answers is not None:
+        lines.append(
+            "Confirmation answers: confirmed "
+            + (", ".join(f"`{i}`" for i in answers["confirmed"]) or "none")
+            + "; declined "
+            + (", ".join(f"`{i}`" for i in answers["declined"]) or "none")
+        )
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -853,6 +968,545 @@ async def sdlc_role(name: str) -> str:
         f"Target role: {name}\n\n"
         f"Role document template:\n\n{template}"
     )
+
+
+def _iterate_caps() -> dict:
+    """Return the `iterate` config section as the config reads on disk now.
+
+    `_state` is loaded once, when the server starts, and the server lives for
+    the whole session; every iterate entry point reads the config afresh so
+    that an edit takes effect without a restart — a cap raised to resolve a
+    cap stop, or a cap set before a new run. A malformed config raises
+    ``ValueError``.
+    """
+    return guides.load_config(Path.cwd(), PACKAGE_DIR)[0].get("iterate", {})
+
+
+def _frozen_files() -> list[Path]:
+    """Return the guide, role and config files the frozen judge hashes.
+
+    Every discovered guide and role is frozen, not only those a round reads:
+    which guides a round resolves depends on the files it touches, and a
+    remediation could otherwise reach a guide by touching a new file type.
+    """
+    files = list(_state.discovered.values())
+    files.append(guides.user_config_path(Path.cwd()))
+    files.append(guides.DEFAULT_CONFIG_PATH)
+    return files
+
+
+def _issue_criteria(issue_number: int) -> str | None:
+    """Fetch the issue's acceptance criteria, or ``None`` when `gh` cannot."""
+    try:
+        body = pr_state.fetch_issue_body(issue_number)
+    except pr_state.GhUnavailable:
+        return None
+    return iterate_state.extract_criteria(body)
+
+
+def _render_state(state: dict) -> str:
+    """Render the parts of a run's state the loop reads at a resume.
+
+    The caps shown are the run's own, from its state — the values the round,
+    stage and check tools enforce — not the config's.
+    """
+    rounds = state["rounds"]
+    last = rounds[-1] if rounds else None
+    budget = state["budget"]
+    tokens = budget["tokens"] or "none"
+    if budget["tokens"] and not budget.get("token_counts"):
+        tokens = f"{tokens} (not enforced: no token counts)"
+    lines = [
+        f"Status: {state['status']}",
+        f"Approved file set: {', '.join(state['approved_files'])}",
+        f"Push policy: {state['push']}",
+        f"Budget: wall-clock {budget['wall-clock'] or 'none'}, tokens {tokens}"
+        f"{', uncapped by explicit yes' if budget.get('uncapped') else ''}; "
+        f"elapsed {iterate_state.elapsed_seconds(state)}s",
+        f"Caps: {json.dumps(state['caps'], sort_keys=True)}",
+        f"Frozen: {'yes, at ' + state['frozen']['rev'] if state['frozen'] else 'not yet (round 1 freezes)'}",
+        f"Rounds: {len(rounds)}",
+    ]
+    if last is not None:
+        lines.append(
+            f"Last round: {last['document']} — gating {', '.join(last['gating']) or 'none'}"
+        )
+    if state["to_confirm"]:
+        ids = ", ".join(c["id"] for c in state["to_confirm"])
+        lines.append(f"Awaiting the batched confirmation: {ids}")
+    return "\n".join(lines)
+
+
+def _escalate_check(state: dict, commit: str, violations: list[iterate_state.Violation]) -> dict:
+    """Return ``state`` escalated by a remediation commit that failed its check."""
+    return iterate_state.escalate(
+        state,
+        reason=iterate_state.escalation_reason(violations),
+        resume_step=f"remediation-check {commit}",
+        detail="\n".join(v.render() for v in violations),
+    )
+
+
+def _check_report(commit: str, violations: list[iterate_state.Violation]) -> str:
+    """Render the `ESCALATE` report for a remediation commit that failed its check."""
+    report = "\n".join(v.render() for v in violations)
+    return (
+        f"ESCALATE ({iterate_state.escalation_reason(violations)}): {commit} trips "
+        f"the check. The run is escalated and its state saved; write the summary "
+        f"and stop.\n{report}"
+    )
+
+
+@mcp.tool()
+async def sdlc_iterate(issue_number: int, resume: bool = False) -> str:
+    """Drive an issue through the pipeline and repeated review rounds until done.
+
+    Use when the user says "iterate", "iterate on #N", "loop #N until clean",
+    or similar. Returns the `iterate` skill, which the agent runs in its MAIN
+    thread, calling each stage's skill inline with `iterate=True`: implement,
+    test, commit and pr, then `sdlc_implement --review` → commit →
+    `sdlc_review --verify` rounds until the run terminates clean or
+    escalates. One up-front gate — the plan with its approved file set, the
+    budget and the push policy — is the only approval asked for.
+
+    The run's state lives at `.sdlc/iterate/issue-#<N>/state.json`. An
+    escalation ends the run and leaves that state; `resume` continues it.
+    A refusal is returned as a string beginning `Cannot start an iterate
+    run for #<N>:` or `Cannot resume the iterate run for #<N>:`; a fresh
+    start over an existing state file returns `An iterate run for #<N>
+    already exists at <path> (status: …). Pass resume=True …`.
+
+    Args:
+        issue_number: The GitHub issue to iterate on.
+        resume: Continue the escalated (or interrupted) run for this issue
+            from its recorded step instead of starting a new one. The run
+            takes the caps of the config as it reads on disk now, so raising
+            a cap is how a cap stop is resolved, with no server restart; its
+            recorded rounds and attempts are kept.
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        caps = _iterate_caps()
+    except ValueError as exc:
+        if resume:
+            return f"Cannot resume the iterate run for #{issue_number}: {exc}"
+        return f"Cannot start an iterate run for #{issue_number}: {exc}"
+    parts = [_read_skill("iterate"), "\n---\n\n", f"Target issue: #{issue_number}\n"]
+    if resume:
+        try:
+            state = iterate_state.resume(iterate_state.load(path), caps=caps)
+        except ValueError as exc:
+            return f"Cannot resume the iterate run for #{issue_number}: {exc}"
+        drift = iterate_state.frozen_drift(
+            Path.cwd(), state, criteria=_issue_criteria(issue_number)
+        )
+        iterate_state.save(path, state)
+        escalation = iterate_state.last_escalation(state) or {}
+        parts.append(
+            f"Resume: from {escalation.get('resume_step', 'the last recorded step')}\n"
+            f"Escalation: {escalation.get('reason', 'none recorded')}"
+            f"{' — ' + escalation['detail'] if escalation.get('detail') else ''}\n"
+        )
+        changed = state["history"][-1].get("caps")
+        if changed:
+            parts.append(
+                "Caps changed at this resume: "
+                + ", ".join(f"{k} {v['from']} → {v['to']}" for k, v in changed.items())
+                + "\n"
+            )
+        caps = state["caps"]
+        if drift:
+            parts.append(
+                "Frozen-input drift: " + ", ".join(drift) + " changed while the "
+                "run was stopped. Say so in the summary, then re-freeze with "
+                "`sdlc_iterate_freeze(refreeze=True)` before the next round.\n"
+            )
+        parts.append(f"\n{_render_state(state)}\n")
+    elif path.is_file():
+        try:
+            status = iterate_state.load(path)["status"]
+        except ValueError as exc:
+            return f"Cannot start an iterate run for #{issue_number}: {exc}"
+        return (
+            f"An iterate run for #{issue_number} already exists at {path} "
+            f"(status: {status}). Pass resume=True to continue it, or remove the "
+            "file to start a new run."
+        )
+    parts.append(f"Iterate state: {path.as_posix()}\n")
+    parts.append(f"Iterate caps: {json.dumps(caps, sort_keys=True)}\n")
+    parts.append(f"Reviewers per role: {iterate_state.REVIEWERS_PER_ROLE}\n")
+    repo_directive = _resolve_target_repo_directive()
+    if repo_directive is not None:
+        parts.append(f"\n{repo_directive}\n")
+    return "".join(parts)
+
+
+@mcp.tool()
+async def sdlc_iterate_gate(
+    issue_number: int,
+    approved_files: list[str] | None = None,
+    push: str | None = None,
+    wall_clock: str | None = None,
+    tokens: int | None = None,
+    uncapped: bool = False,
+    token_counts: bool | None = None,
+) -> str:
+    """Record the up-front gate the user approved, starting the iterate run's clock.
+
+    Call once, right after the user approves the plan, its approved file set,
+    the budget and the push policy together. At a resume, call it again only
+    to record a change the user approved: pass only what changed, and every
+    other argument is kept. Returns `Gate recorded at <path>.` and the
+    rendered state, or a refusal beginning `Gate not recorded:`.
+
+    Args:
+        issue_number: The issue being iterated on.
+        approved_files: The approved file set — paths or globs (matched with
+            `PurePath.full_match`); a directory entry (`src/sdlc/`) is
+            recorded as `src/sdlc/**`. A remediation commit touching anything
+            else escalates. Required for a new run.
+        push: `never` or `each-round`. Defaults to the config's `iterate.push`.
+        wall_clock: Wall-clock budget such as `2h`, or `none` for no cap.
+            Defaults to the config's `iterate.budget.wall-clock`.
+        tokens: Token budget, or 0 for no cap. Defaults to the config's.
+        uncapped: Pass True only when the user explicitly said yes to a run
+            with no enforceable cap. Re-checked at a resume whenever the
+            budget changes.
+        token_counts: True when you can report the run's token use at each
+            round (`sdlc_iterate_round(tokens_used=…)`). Without it a token cap
+            is not enforced, so a budget whose only cap is tokens counts as
+            uncapped. Defaults to False for a new run.
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        caps = _iterate_caps()
+        if path.is_file():
+            state = iterate_state.amend_gate(
+                iterate_state.load(path),
+                approved_files=approved_files,
+                push=push,
+                wall_clock=wall_clock,
+                tokens=tokens,
+                uncapped=uncapped,
+                token_counts=token_counts,
+                root=Path.cwd(),
+            )
+        elif approved_files is None:
+            return "Gate not recorded: a new run needs approved_files."
+        else:
+            budget = caps["budget"]
+            state = iterate_state.new_state(
+                issue_number,
+                caps=caps,
+                approved_files=approved_files,
+                push=push or caps["push"],
+                wall_clock=iterate_state.resolve_budget_value(
+                    wall_clock, default=budget["wall-clock"], clear="none"
+                ),
+                tokens=iterate_state.resolve_budget_value(
+                    tokens, default=budget["tokens"], clear=0
+                ),
+                uncapped=uncapped,
+                token_counts=bool(token_counts),
+                root=Path.cwd(),
+            )
+    except ValueError as exc:
+        return f"Gate not recorded: {exc}"
+    iterate_state.save(path, state)
+    return f"Gate recorded at {path}.\n{_render_state(state)}"
+
+
+@mcp.tool()
+async def sdlc_iterate_freeze(issue_number: int, refreeze: bool = False) -> str:
+    """Freeze the judge at round 1: hash the guides, roles, config, criteria and tests.
+
+    Call once, after the round-1 review document is written and before any
+    remediation. From then on a remediation commit that changes a frozen
+    input escalates (`sdlc_iterate_check`). Tests are read from HEAD's
+    committed tree, so commit before freezing. Returns `Frozen at <rev>: …`,
+    `Already frozen at <rev>; pass refreeze=True to replace it.` when a
+    manifest exists and `refreeze` is not set, or a refusal beginning
+    `Not frozen:`.
+
+    Args:
+        issue_number: The issue being iterated on.
+        refreeze: Replace an existing manifest. Only at a resume where the
+            user changed a frozen input while the run was stopped.
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        state = iterate_state.load(path)
+    except ValueError as exc:
+        return f"Not frozen: {exc}"
+    if state["frozen"] is not None and not refreeze:
+        return f"Already frozen at {state['frozen']['rev']}; pass refreeze=True to replace it."
+    criteria = _issue_criteria(issue_number)
+    try:
+        config, user_config_dir = guides.load_config(Path.cwd(), PACKAGE_DIR)
+        manifest = iterate_state.freeze(
+            Path.cwd(),
+            files=_frozen_files(),
+            criteria=criteria,
+            watched_dirs=[guides.user_guides_dir(config, Path.cwd(), user_config_dir)],
+        )
+    except ValueError as exc:
+        return f"Not frozen: {exc}"
+    state["frozen"] = manifest
+    state["history"].append(
+        {"at": manifest["captured_at"], "event": "refreeze" if refreeze else "freeze"}
+    )
+    iterate_state.save(path, state)
+    criteria_note = (
+        "acceptance criteria hashed" if criteria is not None
+        else "acceptance criteria NOT frozen (gh unavailable) — say so in the summary"
+    )
+    return (
+        f"Frozen at {manifest['rev']}: {len(manifest['files'])} guide/role/config "
+        f"file(s), {len(manifest['tests'])} test, fixture and helper entr(ies), "
+        f"{criteria_note}."
+    )
+
+
+@mcp.tool()
+async def sdlc_iterate_check(issue_number: int, commit: str = "HEAD") -> str:
+    """Run the frozen-judge and scope checks on one remediation commit.
+
+    Call after every remediation commit. The commit is compared with its
+    parent. It escalates — and this call records the escalation — when the
+    commit changes a frozen guide, role, config, the acceptance criteria or a
+    pre-existing test; deletes or skips a test; weakens an assertion; adds a
+    `noqa` / `type: ignore` / `pragma` suppression; touches a file outside the
+    approved set; changes a public Python signature; or exceeds
+    `max-remediation-lines`. Returns `PASS` otherwise. Each commit checked
+    is recorded, and `sdlc_iterate_round` checks any commit since the freeze
+    that was not. A check that cannot run — including one before the judge
+    is frozen — is recorded as an escalation too, never a `PASS`. Returns
+    `PASS: …`, `ESCALATE (<reason>): …` when it recorded an escalation, or
+    `Check could not run: <why>. Treat it as an escalation.` when no run
+    state can be read, so nothing was recorded.
+
+    Args:
+        issue_number: The issue being iterated on.
+        commit: The remediation commit. Defaults to HEAD.
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        state = iterate_state.load(path)
+    except ValueError as exc:
+        return f"Check could not run: {exc}. Treat it as an escalation."
+    try:
+        if state["frozen"] is None:
+            raise ValueError(
+                "the judge is not frozen, so the frozen-judge checks cannot run; "
+                "call sdlc_iterate_freeze after the first round"
+            )
+        sha = iterate_state.resolve_commit(Path.cwd(), commit)
+        violations = iterate_state.check_remediation(
+            Path.cwd(), state, commit=sha, criteria=_issue_criteria(issue_number)
+        )
+    except ValueError as exc:
+        state = iterate_state.escalate(
+            state,
+            reason="check-failed",
+            resume_step=f"remediation-check {commit}",
+            detail=str(exc),
+        )
+        iterate_state.save(path, state)
+        return (
+            f"ESCALATE (check-failed): the check could not run on {commit}: {exc}. "
+            "The run is escalated and its state saved; write the summary and stop."
+        )
+    state = iterate_state.record_check(state, sha)
+    if not violations:
+        iterate_state.save(path, state)
+        return f"PASS: {commit} stays inside the frozen judge and the approved scope."
+    iterate_state.save(path, _escalate_check(state, commit, violations))
+    return _check_report(commit, violations)
+
+
+# Each verdict carries the step it leads to, so the loop's next move is in
+# front of the agent at the point of decision even after the `iterate`
+# skill, returned once at the top of a long run, has scrolled far back.
+_NEXT_STEP = {
+    "continue": (
+        "step 7: sdlc_implement(<PR>, iterate=True), sdlc_commit(iterate=True) for "
+        "anything left, sdlc_iterate_check each commit, push only under each-round, "
+        "then sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True) and this "
+        "tool again"
+    ),
+    "confirm": (
+        "step 8: present every Confirm: line in one message, then "
+        'sdlc_iterate_record(event="confirm") naming every id'
+    ),
+    "clean": (
+        "step 9: finalize (strip residue, autosquash, full suite, push only "
+        'under each-round), then sdlc_iterate_record(event="finish", condition="clean")'
+    ),
+    "stop": "step 10: the run is escalated; write the summary and stop",
+}
+
+
+@mcp.tool()
+async def sdlc_iterate_round(
+    issue_number: int, review_document: str, tokens_used: int | None = None
+) -> str:
+    """Fold a written review round into the run and say what the loop does next.
+
+    Call after every review round, with the document that round wrote. Returns
+    one verdict: `continue` (remediate the gating findings), `confirm`
+    (nothing gates; run the batched confirmation now), `clean` (finalize), or
+    `stop: <condition>` — `budget`, `max-rounds`, `max-attempts-per-finding`
+    or `stall-rounds` — which this call records as an escalation. The
+    verdict's line ends with ` — next: <step>`, the loop step it leads to. Before
+    folding the round in it checks every commit since the freeze that
+    `sdlc_iterate_check` has not, and returns `ESCALATE` — recorded, the
+    round not folded in — when one trips the check. A round after the
+    first is refused until `sdlc_iterate_freeze` has run. Calling it
+    again with the round recorded last changes nothing and repeats that
+    round's verdict, so a retried call is safe. A refusal, recording
+    nothing, returns `Not a review round document: <path>` or `Round not
+    recorded: <why>`.
+
+    Args:
+        issue_number: The issue being iterated on.
+        review_document: The path of the round the review just wrote.
+        tokens_used: The run's token use so far, when known; checked against
+            a token budget.
+    """
+    path = iterate_state.state_path(issue_number)
+    iteration = pr_state.iteration_of(review_document)
+    if iteration is None:
+        return f"Not a review round document: {review_document}"
+    try:
+        state = iterate_state.load(path)
+        document = pr_state.parse_review_document(review_document, issue_number, iteration)
+        repeat = bool(state["rounds"]) and state["rounds"][-1]["document"] == document.path
+        if state["rounds"] and state["frozen"] is None and not repeat:
+            return (
+                "Round not recorded: the judge is not frozen. Call "
+                "sdlc_iterate_freeze after the first round, before any other is recorded."
+            )
+        if iterate_state.unchecked_commits(Path.cwd(), state):
+            state, sha, violations = iterate_state.check_unchecked(
+                Path.cwd(), state, criteria=_issue_criteria(issue_number)
+            )
+            if sha is not None:
+                iterate_state.save(path, _escalate_check(state, sha, violations))
+                return _check_report(sha, violations)
+        state, verdict = iterate_state.record_round(state, document, tokens_used=tokens_used)
+    except (ValueError, OSError) as exc:
+        return f"Round not recorded: {exc}"
+    lines = []
+    if verdict.verdict == "stop":
+        if not verdict.repeat:
+            state = iterate_state.escalate(
+                state, reason=verdict.condition, resume_step="remediate", detail=verdict.detail
+            )
+        lines.append(
+            f"stop: {verdict.condition} — {verdict.detail} — next: {_NEXT_STEP['stop']}"
+        )
+    else:
+        lines.append(f"{verdict.verdict} — next: {_NEXT_STEP[verdict.verdict]}")
+    if not verdict.repeat:
+        iterate_state.save(path, state)
+    if verdict.gating:
+        lines.append(f"Gating: {', '.join(verdict.gating)}")
+    if verdict.debt:
+        lines.append(f"Remaining debt (advisories no longer gate): {', '.join(verdict.debt)}")
+    for item in verdict.confirm:
+        lines.append(f"Confirm: `{item['id']}` — {item['how']} ({item['source']})")
+    if verdict.repeat:
+        lines.append(
+            f"Note: {review_document} is already the last recorded round; the "
+            "state is unchanged and this is the verdict recorded for it."
+        )
+    lines.extend(f"Note: {note}" for note in verdict.notes)
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def sdlc_iterate_record(
+    issue_number: int,
+    event: Literal["stage", "escalate", "confirm", "finish"],
+    stage: str | None = None,
+    passed: bool | None = None,
+    reason: str | None = None,
+    resume_step: str | None = None,
+    detail: str | None = None,
+    confirmed: list[str] | None = None,
+    declined: list[str] | None = None,
+    condition: str | None = None,
+) -> str:
+    """Record a loop event in the iterate run's state.
+
+    * `stage` — a stage attempt: pass `stage` and `passed`. Returns `ok`,
+      `retry`, or `escalate` once `implement` or `test` has failed
+      `max-stage-attempts` times in a row (any other stage on its first).
+    * `escalate` — an escalation the skill detected: pass `reason`,
+      `resume_step` and optionally `detail`. Ends the run, resumably.
+    * `confirm` — the batched confirmation's answers: `confirmed` and
+      `declined` ids, which together MUST name every id it asked about; an
+      incomplete answer is refused, as is an answer when the last round's
+      verdict was not `confirm` or was already answered. Returns `clean`
+      when nothing was declined; the run stays running, and `finish` ends it
+      after the finalize pass.
+    * `finish` — the run ended: pass `condition` (normally `clean`). `clean`
+      is refused while a removal awaits confirmation or the last round did
+      not end clean; it is the only event that ends a run clean.
+
+    Returns, per event: `stage` → `ok`, `retry` or `escalate`; `escalate` →
+    `escalated`; `confirm` → `clean`, or `continue` when an answer declined
+    a removal; `finish` → `finished`. A refused event returns `Event not
+    recorded: <why>`; one missing its arguments returns `A stage event needs
+    stage and passed.`, `An escalate event needs reason and resume_step.` or
+    `A finish event needs condition.`
+
+    Args:
+        issue_number: The issue being iterated on.
+        event: `stage`, `escalate`, `confirm` or `finish`.
+        stage: The stage attempted (`implement`, `test`, `commit`, `pr`);
+            `stage` events only.
+        passed: Whether the stage attempt completed; `stage` events only.
+        reason: The escalation's reason, named first in the summary;
+            `escalate` events only.
+        resume_step: The step `--resume` continues from; `escalate` events
+            only.
+        detail: What the user must resolve, recorded with the reason;
+            `escalate` events only, optional.
+        confirmed: The ids the user confirmed; `confirm` events only.
+        declined: The ids the user declined; `confirm` events only.
+        condition: The ending: `clean`, or the condition the user ended the
+            run on; `finish` events only.
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        state = iterate_state.load(path)
+        if event == "stage":
+            if stage is None or passed is None:
+                return "A stage event needs stage and passed."
+            state, outcome = iterate_state.record_stage(state, stage=stage, passed=passed)
+        elif event == "escalate":
+            if not reason or not resume_step:
+                return "An escalate event needs reason and resume_step."
+            state = iterate_state.escalate(
+                state, reason=reason, resume_step=resume_step, detail=detail or ""
+            )
+            outcome = "escalated"
+        elif event == "confirm":
+            state, outcome = iterate_state.record_confirmation(
+                state, confirmed=confirmed or [], declined=declined or []
+            )
+        else:
+            if not condition:
+                return "A finish event needs condition."
+            if condition == "clean":
+                iterate_state.check_clean_finish(state)
+            state = iterate_state.finish(state, condition=condition)
+            outcome = "finished"
+    except ValueError as exc:
+        return f"Event not recorded: {exc}"
+    iterate_state.save(path, state)
+    return outcome
 
 
 @mcp.resource("sdlc://guides/test/{stem}")
