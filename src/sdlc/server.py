@@ -47,39 +47,71 @@ def _read_skill(name: str) -> str:
 _REREVIEW_BEGIN = "<!-- rereview:begin -->"
 _REREVIEW_END = "<!-- rereview:end -->"
 
+# Spans only an iterate-mode run needs: executing `defect` artifacts, gating
+# advisories, the batched confirmation ledger, the frozen gating scope. Same
+# fence discipline as the re-review spans, stripped by the same pass. An
+# iterate span MAY sit inside a re-review span — the two are orthogonal axes —
+# so each marker type keeps its own depth and a line survives only when every
+# span enclosing it is kept.
+_ITERATE_BEGIN = "<!-- iterate:begin -->"
+_ITERATE_END = "<!-- iterate:end -->"
 
-def _strip_rereview(text: str, keep_body: bool = False) -> str:
-    """Return ``text`` with every fenced re-review span removed.
+_FENCES = {
+    "re-review": (_REREVIEW_BEGIN, _REREVIEW_END),
+    "iterate": (_ITERATE_BEGIN, _ITERATE_END),
+}
+
+
+def _strip_fences(
+    text: str, keep_rereview: bool = False, keep_iterate: bool = False
+) -> str:
+    """Return ``text`` with the fence lines and every fenced span not kept removed.
 
     A fresh round is handed a prompt that never mentions dispositions, seeded
     findings or the pass ledger — material it cannot act on and which competes
-    for attention with the steps it must actually run.
+    for attention with the steps it must actually run. ``keep_rereview``
+    keeps the re-review spans and ``keep_iterate`` the iterate spans; the
+    fence lines themselves are always dropped. Phase-1 reviewer briefs are
+    built from the assembled text, so an iterate rule that is not fenced
+    reaches them.
     """
-    out, depth = [], 0
+    keep = {"re-review": keep_rereview, "iterate": keep_iterate}
+    depth = {name: 0 for name in _FENCES}
+    out = []
     for line in text.splitlines(keepends=True):
         marker = line.strip()
-        if marker == _REREVIEW_BEGIN:
-            depth += 1
+        fence = next(
+            (
+                (name, marker == begin)
+                for name, (begin, end) in _FENCES.items()
+                if marker in (begin, end)
+            ),
+            None,
+        )
+        if fence is not None:
+            name, opening = fence
+            depth[name] += 1 if opening else -1
+            if depth[name] < 0:
+                raise ValueError(f"review.md: unbalanced {name} fence")
             continue
-        if marker == _REREVIEW_END:
-            depth -= 1
-            if depth < 0:
-                raise ValueError("review.md: unbalanced re-review fence")
-            continue
-        if keep_body or depth == 0:
+        if all(keep[name] or depth[name] == 0 for name in _FENCES):
             out.append(line)
-    if depth:
-        raise ValueError("review.md: re-review fence opened and never closed")
+    for name, open_spans in depth.items():
+        if open_spans:
+            raise ValueError(f"review.md: {name} fence opened and never closed")
     return "".join(out)
 
 
-def review_skill(rereview: bool) -> str:
+def review_skill(rereview: bool, iterate: bool = False) -> str:
     """Return the review skill assembled for the active mode.
 
     The `Re-review:` directive is known here, before the skill body is ever
-    concatenated, so a fresh round need not carry the re-review protocol. On a
-    re-review the fences themselves are dropped and everything else is byte
-    identical to the file on disk.
+    concatenated, so a fresh round need not carry the re-review protocol.
+    Every fence line is dropped; the re-review spans are kept only on a
+    re-review and the iterate spans only when ``iterate`` is set; all other
+    text is byte identical to the file on disk. ``iterate`` is False for
+    every ordinary `sdlc_review`, so an ordinary round pays nothing for the
+    loop's rules.
 
     Both modes go through one pass so they cannot disagree about what a
     marker IS: an earlier form assembled the re-review by exact `str.replace`
@@ -90,7 +122,9 @@ def review_skill(rereview: bool) -> str:
     check that catches an unclosed opener — whose failure mode is silently
     deleting the rest of the prompt.
     """
-    return _strip_rereview(_read_skill("review"), keep_body=rereview)
+    return _strip_fences(
+        _read_skill("review"), keep_rereview=rereview, keep_iterate=iterate
+    )
 
 
 def _read_file(path: Path) -> str:
