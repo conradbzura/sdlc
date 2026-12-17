@@ -1,7 +1,9 @@
 """Tests for sdlc.server — MCP tools and resources."""
 
+import inspect
 import json
 import re
+import typing
 from pathlib import Path
 
 import pytest
@@ -1994,6 +1996,53 @@ async def test_review_template_should_return_template_content():
     assert "## Tier 1 — Blocking" in result
     assert "## Tier 2 — Advisory" in result
     assert "## Tier 3 — Incidental" in result
+
+
+@pytest.mark.asyncio
+async def test_review_template_should_serve_the_iterate_fields_without_their_fences():
+    """Test the resource carries every field, iterate ones included, and no fence markers.
+
+    Given:
+        The template fences its iterate-only origin line and dispositions section.
+    When:
+        review_template() is called.
+    Then:
+        It should include both and no fence comment.
+    """
+    # Act
+    result = await review_template()
+
+    # Assert
+    assert "**Origin:**" in result
+    assert "## Dispositions this round" in result
+    assert "<!-- iterate:" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_append_the_iterate_template_fields_only_in_iterate_mode(monkeypatch):
+    """Test a fresh round's prompt does not pay for the iterate template fields.
+
+    Given:
+        A PR review.
+    When:
+        sdlc_review is called with and without iterate.
+    Then:
+        The template's Origin line and dispositions section should appear
+        only with iterate, and no fence marker in either.
+    """
+    # Arrange
+    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+
+    # Act
+    plain = await sdlc_review(pr_number=45)
+    looped = await sdlc_review(pr_number=45, iterate=True)
+
+    # Assert
+    assert "**Origin:** <(iterate)" not in plain
+    assert "## Dispositions this round\n\n<Iterate re-review only." not in plain
+    assert "**Origin:** <(iterate)" in looped
+    assert "## Dispositions this round\n\n<Iterate re-review only." in looped
+    assert "<!-- iterate:" not in plain and "<!-- iterate:" not in looped
 
 
 @pytest.mark.asyncio
@@ -4380,6 +4429,31 @@ async def test_sdlc_iterate_record_should_name_a_missing_argument(kwargs, messag
     # Assert
     assert result == message
     assert load_state()["status"] == "running"
+
+
+def test_sdlc_iterate_record_should_document_every_event_in_its_args():
+    """Test the published event argument names every event the tool accepts.
+
+    Given:
+        The event Literal of sdlc_iterate_record's signature.
+    When:
+        The docstring's Args entry for event is read.
+    Then:
+        It should name every value of the Literal, and the finalize bullet
+        should place the event after any regroup.
+    """
+    # Arrange
+    events = typing.get_args(inspect.signature(sdlc_iterate_record).parameters["event"].annotation)
+    doc = inspect.getdoc(sdlc_iterate_record)
+    entry = re.search(r"^    event: (.*?)^    \w", doc, flags=re.MULTILINE | re.DOTALL).group(1)
+
+    # Act
+    missing = [event for event in events if f"`{event}`" not in entry]
+
+    # Assert
+    assert len(events) == 6
+    assert missing == []
+    assert "after the finalize autosquash and any regroup" in doc
 
 
 @pytest.mark.asyncio

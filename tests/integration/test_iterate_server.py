@@ -5,19 +5,27 @@ confirmation they feed all read commits, so these tests drive the MCP tool
 functions over a throwaway repository in the test's working directory.
 """
 
+import json
+import os
 import re
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from sdlc import pr_state
 from sdlc.pr_state import GhUnavailable
 from sdlc.server import (
+    sdlc_implement,
     sdlc_iterate,
     sdlc_iterate_check,
+    sdlc_iterate_churn,
     sdlc_iterate_freeze,
     sdlc_iterate_gate,
+    sdlc_iterate_origin,
     sdlc_iterate_record,
+    sdlc_iterate_revert,
     sdlc_iterate_round,
     sdlc_review,
 )
@@ -504,6 +512,32 @@ async def test_sdlc_iterate_check_should_not_pass_before_the_freeze(git_repo):
     assert load_state()["status"] == "escalated"
 
 
+def _fake_gh(monkeypatch, pr_number=45, issue_number=40):
+    """Answer the gh queries that resolve PR ``pr_number`` and the issue it closes.
+
+    The repository resolves as the current one (the file's convention, as
+    the freeze tests do); the PR-classification and closing-issue queries are
+    answered at ``subprocess.run``; any other gh command fails as gh would
+    without a remote, and every other command runs for real.
+    """
+    patch_resolve_repo(monkeypatch, current_repo())
+    real_run = subprocess.run
+    answers = {
+        ("pr", "view"): {"number": pr_number, "headRefName": "branch", "url": f"https://github.com/conradbzura/sdlc/pull/{pr_number}"},
+        ("api", "graphql"): {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": [{"number": issue_number}]}}}}},
+    }
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd[:1] == ["gh"]:
+            answer = answers.get(tuple(cmd[1:3]))
+            if answer is None or (cmd[1:3] == ["pr", "view"] and str(pr_number) not in cmd):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no remote")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(answer), stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+
 @pytest.mark.asyncio
 async def test_sdlc_review_should_carry_the_confirmation_answers_into_the_next_iterate_round(
     git_repo, monkeypatch
@@ -519,7 +553,7 @@ async def test_sdlc_review_should_carry_the_confirmation_answers_into_the_next_i
         and nothing confirmed.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    _fake_gh(monkeypatch)
     await sdlc_iterate_gate(40, approved_files=["src/**"])
     await sdlc_iterate_round(40, write_round(git_repo, round=1))
     await sdlc_iterate_freeze(40)
@@ -534,3 +568,795 @@ async def test_sdlc_review_should_carry_the_confirmation_answers_into_the_next_i
         r"^Confirmation answers: confirmed none; declined `B1`$", result, re.MULTILINE
     )
 
+
+
+# ---------------------------------------------------------------------------
+# Attribution, reverts, churn and the ledger
+# ---------------------------------------------------------------------------
+
+LEDGER = Path(".sdlc/reviews/issue-#40/iterate-1.json")
+
+# Exit 1 when the defect holds: src/app.py returns 99.
+_ARTIFACT = "if grep -q 'return 99' src/app.py; then exit 1; fi"
+
+
+def _finding_md(finding_id, *, reference="`src/app.py:2`", basis="defect — `pytest` — 1 failed", origin=None):
+    tier = "BLOCKING" if finding_id.startswith("B") else None
+    heading = f"### {finding_id} — Finding {finding_id}" + (f" **({tier})**" if tier else "") + " — general-purpose\n"
+    origin_line = f"**Origin:** {origin}\n" if origin else ""
+    issue = "**Issue:** Wrong.\n\n" if tier else "Wrong.\n\n"
+    return (
+        f"{heading}**Reference:** {reference}\n**Basis:** {basis}\n{origin_line}\n{issue}"
+        "**Remediation:**\n- [x] Fix it.\n\n"
+    )
+
+
+def _write_attributed_round(root, round, *findings, head=None):
+    """Write round ``round`` of review 1 for issue #40 and its metadata; return its relative path."""
+    blocking = "".join(_finding_md(f[0], **f[1]) for f in findings if f[0].startswith("B"))
+    advisory = "".join(_finding_md(f[0], **f[1]) for f in findings if f[0].startswith("A"))
+    directory = root / ".sdlc/reviews/issue-#40"
+    directory.mkdir(parents=True, exist_ok=True)
+    name = "review-1.md" if round == 1 else f"review-1.{round}.md"
+    (directory / name).write_text(
+        "# Review\n\nComposition: `2` reviewer(s) per role across role(s) `general-purpose`.\n\n"
+        f"## Tier 1 — Blocking\n\n{blocking}## Tier 2 — Advisory\n\n{advisory}"
+        "## Cross-cutting decisions\n\nNone.\n"
+    )
+    head = head or _git(root, "rev-parse", "HEAD")
+    (directory / name.replace(".md", ".meta.json")).write_text(json.dumps({"head": head}))
+    return str((directory / name).relative_to(root))
+
+
+@pytest.fixture
+def scratch(tmp_path_factory, monkeypatch):
+    """Throwaway trees go outside the repository, so they never dirty it."""
+    directory = tmp_path_factory.mktemp("trees")
+    monkeypatch.setattr(tempfile, "tempdir", str(directory))
+    return directory
+
+
+async def _frozen_after_round_1(root, *findings):
+    """Gate, record round 1 with ``findings`` and freeze; return the round's path."""
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    path = _write_attributed_round(root, 1, *findings)
+    await sdlc_iterate_round(40, path)
+    await sdlc_iterate_freeze(40)
+    return path
+
+
+def _block_ledger():
+    """Put a directory where the ledger file goes, so every real write of it raises OSError."""
+    LEDGER.unlink(missing_ok=True)
+    LEDGER.mkdir(parents=True)
+
+
+def _remediate(root, content, finding="B1", subject="fixup! Initial"):
+    (root / "src/app.py").write_text(content)
+    _git(root, "commit", "-am", f"{subject}\n\nRemediates: {finding}")
+    return _git(root, "rev-parse", "HEAD")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
+    """Test every recorded round rebuilds the review's ledger.
+
+    Given:
+        A gated run.
+    When:
+        sdlc_iterate_round records round 1.
+    Then:
+        iterate-1.json should exist, stamped, with round 1 as its baseline.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    path = _write_attributed_round(git_repo, 1, ("B1", {"origin": "baseline"}))
+
+    # Act
+    await sdlc_iterate_round(40, path)
+
+    # Assert
+    data = json.loads(LEDGER.read_text())
+    assert data["schema"] == 1 and data["producer"].startswith("sdlc ")
+    assert data["baseline"]["findings"] == ["B1"]
+    assert data["baseline"]["reviewers_per_role"] == 2
+    assert data["baseline"]["under_powered"] is False
+    assert [r["head"] for r in data["rounds"]] == [_git(git_repo, "rev-parse", "HEAD")]
+    assert data["resume"]["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_check_should_record_the_finding_to_sha_map(git_repo):
+    """Test a passing remediation is mapped to its findings when it is checked.
+
+    Given:
+        A frozen run after round 1 and a remediation commit naming B1.
+    When:
+        sdlc_iterate_check passes it.
+    Then:
+        The ledger's recorded commits should map its sha to B1.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    sha = _remediate(git_repo, "def run():\n    return 2\n")
+
+    # Act
+    result = await sdlc_iterate_check(40, sha)
+
+    # Assert
+    commits = json.loads(LEDGER.read_text())["recorded"]["commits"]
+    assert result.startswith("PASS")
+    assert [(c["sha"], c["findings"], c["round"]) for c in commits] == [(sha, ["B1"], 1)]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_check_should_save_the_check_when_the_commit_map_cannot_be_written(git_repo):
+    """Test an unwritable commit map is reported without losing the check.
+
+    Given:
+        A frozen run after round 1, a remediation of B1, and a directory at
+        the ledger's path, so writing it raises OSError.
+    When:
+        sdlc_iterate_check passes it.
+    Then:
+        It should answer PASS with a Note:, and the state should record the
+        commit as checked.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    sha = _remediate(git_repo, "def run():\n    return 2\n")
+    _block_ledger()
+
+    # Act
+    result = await sdlc_iterate_check(40, sha)
+
+    # Assert
+    assert result.startswith("PASS")
+    assert "Note: the iterate ledger's commit map was not written: " in result
+    assert sha in load_state()["checked"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_report_a_hypothesis_it_cannot_write(git_repo):
+    """Test a hypothesis that cannot be written is the event failing.
+
+    Given:
+        Round 1 recorded and a directory at the ledger's path, so writing it
+        raises OSError.
+    When:
+        sdlc_iterate_record records a hypothesis.
+    Then:
+        It should answer Event not recorded: with the error.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    _block_ledger()
+
+    # Act
+    result = await sdlc_iterate_record(40, event="hypothesis", finding="B1", hypothesis="Return 2.")
+
+    # Assert
+    assert result.startswith("Event not recorded: ")
+    assert LEDGER.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_append_the_note_when_the_ledger_cannot_be_written(git_repo):
+    """Test a ledger failure at the gate is reported, not silent.
+
+    Given:
+        A gated run with round 1 recorded, and a directory at the ledger's
+        path, so writing it raises OSError.
+    When:
+        sdlc_iterate_gate amends the run.
+    Then:
+        It should answer Gate recorded with the ledger Note:.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    _block_ledger()
+
+    # Act
+    result = await sdlc_iterate_gate(40, push="never")
+
+    # Assert
+    assert result.startswith("Gate recorded")
+    assert "\nNote: the iterate ledger was not written: " in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_keep_the_state_and_return_a_note_when_the_ledger_cannot_be_serialised(
+    git_repo, monkeypatch
+):
+    """Test a ledger that cannot be serialised leaves the gate's state saved.
+
+    Given:
+        A gated run with round 1 recorded, and JSON serialisation raising
+        TypeError for the ledger alone.
+    When:
+        sdlc_iterate_gate amends the push policy.
+    Then:
+        It should answer Gate recorded with the ledger Note:, and the saved
+        state should carry the new push policy.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    real_dump = json.dump
+
+    def dump(data, handle, **kwargs):
+        if "baseline" in data:
+            raise TypeError("Object of type object is not JSON serializable")
+        real_dump(data, handle, **kwargs)
+
+    monkeypatch.setattr(json, "dump", dump)
+
+    # Act
+    result = await sdlc_iterate_gate(40, push="each-round")
+
+    # Assert
+    assert result.startswith("Gate recorded")
+    assert result.endswith(
+        "Note: the iterate ledger was not written: Object of type object is not JSON serializable"
+    )
+    assert load_state()["push"] == "each-round"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_keep_the_hypothesis_only_in_the_ledger(git_repo):
+    """Test the remediator's hypothesis is recorded in the ledger, not the state.
+
+    Given:
+        Round 1 recorded.
+    When:
+        sdlc_iterate_record records a hypothesis with ragged whitespace.
+    Then:
+        It should answer recorded, store one normalised line in the ledger's
+        recorded section, and leave the state without it.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="hypothesis", finding="B1", hypothesis="Return 2;\n  the   test passes."
+    )
+
+    # Assert
+    hypotheses = json.loads(LEDGER.read_text())["recorded"]["hypotheses"]
+    assert result == "recorded"
+    assert [(h["finding"], h["hypothesis"], h["round"]) for h in hypotheses] == [
+        ("B1", "Return 2; the test passes.", 1)
+    ]
+    assert "the test passes" not in json.dumps(load_state())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"event": "hypothesis", "finding": "B1"}, "A hypothesis event needs finding and hypothesis."),
+        ({"event": "hypothesis", "hypothesis": "x"}, "A hypothesis event needs finding and hypothesis."),
+        ({"event": "finalize"}, "A finalize event needs base."),
+    ],
+)
+async def test_sdlc_iterate_record_should_name_a_missing_ledger_argument(git_repo, kwargs, message):
+    """Test a ledger event missing its arguments says which.
+
+    Given:
+        Round 1 recorded.
+    When:
+        sdlc_iterate_record is called for hypothesis or finalize without its arguments.
+    Then:
+        It should name what the event needs.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+
+    # Act & assert
+    assert await sdlc_iterate_record(40, **kwargs) == message
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_hypothesis_before_any_round(git_repo):
+    """Test there is no ledger to record into before round 1.
+
+    Given:
+        A gated run with no round recorded.
+    When:
+        sdlc_iterate_record records a hypothesis.
+    Then:
+        It should refuse, saying no round has been recorded.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(40, event="hypothesis", finding="B1", hypothesis="x")
+
+    # Assert
+    assert result.startswith("Event not recorded: no review round has been recorded")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_map_the_shas_through_the_finalize_autosquash(git_repo):
+    """Test the finding → sha map survives the finalize pass's autosquash.
+
+    Given:
+        A feature commit, a checked fixup remediation of it naming B1, and
+        the branch autosquashed onto the initial commit.
+    When:
+        sdlc_iterate_record records the finalize event with that base.
+    Then:
+        It should answer recorded and map the pre-squash sha to the squashed commit.
+    """
+    # Arrange
+    base = _git(git_repo, "rev-parse", "HEAD")
+    (git_repo / "src/app.py").write_text("def run():\n    return 3\n")
+    _git(git_repo, "commit", "-am", "feat: Return three")
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    sha = _remediate(git_repo, "def run():\n    return 4\n", subject="fixup! feat: Return three")
+    await sdlc_iterate_check(40, sha)
+    subprocess.run(
+        ["git", "rebase", "-i", "--autosquash", base],
+        cwd=git_repo, env={**os.environ, "GIT_SEQUENCE_EDITOR": ":"},
+        check=True, capture_output=True,
+    )
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finalize", base=base)
+
+    # Assert
+    commits = json.loads(LEDGER.read_text())["recorded"]["commits"]
+    assert result == "recorded"
+    assert [(c["sha"], c["final"]) for c in commits] == [(sha, _git(git_repo, "rev-parse", "HEAD"))]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_origin_should_attribute_a_defect_and_ask_about_the_rest(git_repo, scratch):
+    """Test the origin tool settles a defect by its artifact and asks the consolidator otherwise.
+
+    Given:
+        Round 1 recorded at the initial head, then a remediation of B1
+        making run return 99.
+    When:
+        sdlc_iterate_origin is called for a defect whose artifact detects
+        that and a rule finding.
+    Then:
+        It should name the defect a regression of B1@1 at that commit, and
+        ask about the rule finding at round 1's head with a tree path.
+    """
+    # Arrange
+    previous = _git(git_repo, "rev-parse", "HEAD")
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    sha = _remediate(git_repo, "def run():\n    return 99\n")
+
+    # Act
+    result = await sdlc_iterate_origin(
+        40,
+        [
+            {"id": "B2", "reference": "`src/app.py:2`", "basis": "defect", "artifact": _ARTIFACT},
+            {"id": "A3", "reference": "`src/app.py:1`", "basis": "rule"},
+        ],
+    )
+
+    # Assert
+    first, second = result.splitlines()
+    assert first == f"B2: origin: regression of B1@1 ({sha[:7]})"
+    assert second.startswith(f"A3: check: {previous} at {scratch}")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_origin_should_refuse_a_malformed_finding(git_repo):
+    """Test an unknown field is refused rather than ignored.
+
+    Given:
+        A gated run.
+    When:
+        sdlc_iterate_origin is called with a finding carrying an unknown key.
+    Then:
+        It should say the origin was not attributed.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_origin(40, [{"id": "B2", "line": 3}])
+
+    # Assert
+    assert result.startswith("Origin not attributed:")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_plan_a_revert_and_report_recall(git_repo):
+    """Test the round verdict carries the revert and the recall metric.
+
+    Given:
+        A frozen run, a checked remediation of B1, and round 2 carrying B1
+        with a regression of that commit and a latent advisory.
+    When:
+        sdlc_iterate_round records round 2.
+    Then:
+        It should continue with the revert first, print a Revert: line and a
+        Recall: line, and plan the revert in the state.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}))
+    sha = _remediate(git_repo, "def run():\n    return 99\n")
+    await sdlc_iterate_check(40, sha)
+    path = _write_attributed_round(
+        git_repo,
+        2,
+        ("B1", {"origin": "baseline"}),
+        ("B2", {"origin": f"regression of B1@1 ({sha[:7]})"}),
+        ("A3", {"basis": "criterion — \"x\" — y", "origin": "latent"}),
+    )
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    lines = result.splitlines()
+    assert lines[0].startswith("continue — next: step 7: sdlc_iterate_revert for the Revert: lines, then ")
+    assert f"Revert: {sha[:7]} — revert-on-regression: it remediated B1 and caused B2" in lines
+    assert any(line.startswith("Recall: A3 latent") for line in lines)
+    assert [p["commit"] for p in load_state()["pending_reverts"]] == [sha[:7]]
+    assert json.loads(LEDGER.read_text())["rounds"][1]["regressions"][0]["id"] == "B2"
+
+
+async def _planned_revert(root):
+    """A frozen run whose round 2 planned the revert of a checked remediation; return its sha."""
+    await _frozen_after_round_1(root, ("B1", {"origin": "baseline"}))
+    sha = _remediate(root, "def run():\n    return 99\n")
+    await sdlc_iterate_check(40, sha)
+    await sdlc_iterate_round(
+        40,
+        _write_attributed_round(
+            root, 2, ("B1", {"origin": "baseline"}), ("B2", {"origin": f"regression of B1@1 ({sha[:7]})"})
+        ),
+    )
+    return sha
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_revert_should_revert_the_planned_commit(git_repo, monkeypatch):
+    """Test the planned revert is made, recorded, charged and passes the judge.
+
+    Given:
+        Round 2 planned the revert of B1's remediation.
+    When:
+        sdlc_iterate_revert is called, then sdlc_iterate_check on the result,
+        then the next iterate review is assembled.
+    Then:
+        The revert commit should undo it with the Reverts: trailer, the state
+        should record it without charging B1 again (the round charged the
+        attempt), the check should pass, and the review should carry a
+        Reverted remediations: line.
+    """
+    # Arrange
+    sha = await _planned_revert(git_repo)
+    attempts = load_state()["attempts"].get("B1", 0)
+    _fake_gh(monkeypatch)
+
+    # Act
+    result = await sdlc_iterate_revert(40)
+    check = await sdlc_iterate_check(40)
+    review = await sdlc_review(pr_number=45, verify=1, iterate=True)
+
+    # Assert
+    state = load_state()
+    message = _git(git_repo, "log", "-1", "--format=%B")
+    assert result.startswith(f"Reverted {sha[:7]} → ")
+    assert (git_repo / "src/app.py").read_text() == "def run():\n    return 1\n"
+    assert f"This reverts commit {sha}." in message
+    assert "Reverts: B1 — regression B2 (revert-on-regression)" in message
+    assert [r["commit"] for r in state["reverts"]] == [sha]
+    assert state["attempts"]["B1"] == attempts
+    assert state["pending_reverts"] == []
+    assert check.startswith("PASS")
+    assert re.search(
+        rf"^Reverted remediations: `B1` \({sha[:7]}, revert-on-regression, regression `B2`\)$",
+        review,
+        re.MULTILINE,
+    )
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_name_the_reverted_remediations_in_iterate_mode(git_repo, monkeypatch):
+    """Test the remediator is handed the reverted set as injected data.
+
+    Given:
+        Round 2 planned the revert of B1's remediation and sdlc_iterate_revert
+        carried it out.
+    When:
+        sdlc_implement is called for the PR with iterate=True.
+    Then:
+        It should return the feedback skill with a Reverted remediations:
+        line naming B1, the reverted commit, its subject and the guard.
+    """
+    # Arrange
+    sha = await _planned_revert(git_repo)
+    await sdlc_iterate_revert(40)
+    _fake_gh(monkeypatch)
+
+    # Act
+    result = await sdlc_implement(45, iterate=True)
+
+    # Assert
+    assert "# Implement Feedback Skill" in result
+    assert re.search(
+        rf'^Reverted remediations: `B1` — {sha[:7]} "fixup! Initial" \(revert-on-regression\)$',
+        result,
+        re.MULTILINE,
+    )
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_name_no_reverted_remediations_before_a_revert(git_repo, monkeypatch):
+    """Test the reverted-set directive appears only once a revert is recorded.
+
+    Given:
+        Round 2 planned the revert of B1's remediation, not yet carried out.
+    When:
+        sdlc_implement is called for the PR with iterate=True.
+    Then:
+        It should carry no Reverted remediations: line.
+    """
+    # Arrange
+    await _planned_revert(git_repo)
+    _fake_gh(monkeypatch)
+
+    # Act
+    result = await sdlc_implement(45, iterate=True)
+
+    # Assert
+    assert "# Implement Feedback Skill" in result
+    assert not re.search(r"^Reverted remediations:", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_revert_should_fold_away_with_a_fixup_remediation(git_repo):
+    """Test the revert of a fixup! remediation leaves nothing after the autosquash.
+
+    Given:
+        A feature commit, then round 2 planning the revert of a checked
+        fixup! remediation of it.
+    When:
+        sdlc_iterate_revert is called and the branch is autosquashed.
+    Then:
+        The revert should carry the remediation's fixup! subject, and after
+        the autosquash no Revert commit should remain and the tree should be
+        unchanged.
+    """
+    # Arrange
+    base = _git(git_repo, "rev-parse", "HEAD")
+    (git_repo / "src/app.py").write_text("def run():\n    return 3\n")
+    _git(git_repo, "commit", "-am", "feat: Return three")
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}))
+    sha = _remediate(git_repo, "def run():\n    return 99\n", subject="fixup! feat: Return three")
+    await sdlc_iterate_check(40, sha)
+    await sdlc_iterate_round(
+        40,
+        _write_attributed_round(
+            git_repo, 2, ("B1", {"origin": "baseline"}), ("B2", {"origin": f"regression of B1@1 ({sha[:7]})"})
+        ),
+    )
+
+    # Act
+    result = await sdlc_iterate_revert(40)
+    subject = _git(git_repo, "log", "-1", "--format=%s")
+    pre = _git(git_repo, "rev-parse", "HEAD")
+    subprocess.run(
+        ["git", "rebase", "-i", "--autosquash", base],
+        cwd=git_repo, env={**os.environ, "GIT_SEQUENCE_EDITOR": ":"},
+        check=True, capture_output=True,
+    )
+
+    # Assert
+    assert result.startswith(f"Reverted {sha[:7]} → ")
+    assert subject == "fixup! feat: Return three"
+    assert _git(git_repo, "log", "--format=%s", f"{base}..HEAD").splitlines() == ["feat: Return three"]
+    assert _git(git_repo, "diff", pre, "HEAD") == ""
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_revert_should_say_when_nothing_is_planned(git_repo):
+    """Test a call with no planned revert changes nothing.
+
+    Given:
+        A gated run with no pending revert.
+    When:
+        sdlc_iterate_revert is called.
+    Then:
+        It should answer Nothing to revert.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act & assert
+    assert await sdlc_iterate_revert(40) == "Nothing to revert."
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_revert_should_abort_and_escalate_on_a_conflict(git_repo):
+    """Test a conflicting revert is aborted and ends the run resumably.
+
+    Given:
+        A planned revert of B1's remediation, then a later commit rewriting
+        the same line.
+    When:
+        sdlc_iterate_revert is called.
+    Then:
+        It should escalate revert-failed, leave no revert in progress and the
+        tree clean, and keep HEAD where it was.
+    """
+    # Arrange
+    await _planned_revert(git_repo)
+    (git_repo / "src/app.py").write_text("def run():\n    return 100\n")
+    _git(git_repo, "commit", "-am", "feat: later")
+    head = _git(git_repo, "rev-parse", "HEAD")
+
+    # Act
+    result = await sdlc_iterate_revert(40)
+
+    # Assert
+    state = load_state()
+    assert result.startswith("ESCALATE (revert-failed)")
+    assert state["status"] == "escalated"
+    assert state["escalation"]["reason"] == "revert-failed"
+    assert _git(git_repo, "rev-parse", "HEAD") == head
+    assert _git(git_repo, "status", "--porcelain", "--", "src") == ""
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_churn_should_pass_a_patch_that_reverses_nothing(git_repo):
+    """Test a staged patch that leaves earlier remediations alone passes.
+
+    Given:
+        A frozen run, a remediation of B1, and a staged patch adding a new line.
+    When:
+        sdlc_iterate_churn is called.
+    Then:
+        It should answer PASS.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    _remediate(git_repo, "def run():\n    return 2\n")
+    (git_repo / "src/app.py").write_text("def run():\n    return 2\n\n\nX = 1\n")
+    _git(git_repo, "add", "src/app.py")
+
+    # Act
+    result = await sdlc_iterate_churn(40, "B1")
+
+    # Assert
+    assert result.startswith("PASS")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_churn_should_escalate_and_flag_a_reversing_patch(git_repo):
+    """Test churn on a non-defect finding is flagged and escalated, never dropped.
+
+    Given:
+        A frozen run after round 1 holding B1 and an advisory A1, a
+        remediation of B1, and a staged patch for A1 undoing it.
+    When:
+        sdlc_iterate_churn is called for A1.
+    Then:
+        It should escalate churn naming the commit, flag A1 unadmitted in the
+        state, and leave A1 in the round.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}), ("A1", {"basis": "rule — \"x\" (`g`)"}))
+    sha = _remediate(git_repo, "def run():\n    return 2\n")
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n")
+    _git(git_repo, "add", "src/app.py")
+
+    # Act
+    result = await sdlc_iterate_churn(40, "A1")
+
+    # Assert
+    state = load_state()
+    assert result.startswith(f"ESCALATE (churn): the staged patch for A1 reverses {sha[:7]}")
+    assert [(c["finding"], c["admitted"], c["commit"]) for c in state["churn"]] == [("A1", False, sha)]
+    assert state["escalation"]["reason"] == "churn"
+    assert "A1" in state["rounds"][-1]["open"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_churn_should_admit_a_defect_with_a_failing_artifact(git_repo):
+    """Test churn by a confirmed defect is admitted with the flag.
+
+    Given:
+        A frozen run whose round 1 holds an unescalated defect B2, a
+        remediation of B1, and a staged patch for B2 undoing it.
+    When:
+        sdlc_iterate_churn is called for B2.
+    Then:
+        It should admit it, record the flag admitted, and leave the run running.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}), ("B2", {}))
+    _remediate(git_repo, "def run():\n    return 2\n")
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n")
+    _git(git_repo, "add", "src/app.py")
+
+    # Act
+    result = await sdlc_iterate_churn(40, "B2")
+
+    # Assert
+    state = load_state()
+    assert result.startswith("ADMIT: B2 is a defect the last round confirmed with a failing artifact")
+    assert [c["admitted"] for c in state["churn"]] == [True]
+    assert state["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_churn_should_escalate_an_escalated_defect(git_repo):
+    """Test churn by a defect whose artifact did not fail is escalated, not admitted.
+
+    Given:
+        A frozen run whose round 1 holds B1 and a defect B2 written with an
+        **Escalated:** line, a remediation of B1, and a staged patch for B2
+        undoing it.
+    When:
+        sdlc_iterate_churn is called for B2.
+    Then:
+        It should escalate churn and record the flag unadmitted.
+    """
+    # Arrange
+    escalated = {"basis": "defect — `pytest` — 1 failed\n**Escalated:** the artifact passed at HEAD"}
+    await _frozen_after_round_1(git_repo, ("B1", {}), ("B2", escalated))
+    _remediate(git_repo, "def run():\n    return 2\n")
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n")
+    _git(git_repo, "add", "src/app.py")
+
+    # Act
+    result = await sdlc_iterate_churn(40, "B2")
+
+    # Assert
+    state = load_state()
+    assert result.startswith("ESCALATE (churn)")
+    assert [(c["finding"], c["admitted"]) for c in state["churn"]] == [("B2", False)]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_churn_should_refuse_before_the_freeze(git_repo):
+    """Test churn needs the freeze, which marks where remediations start.
+
+    Given:
+        A gated run that has not frozen.
+    When:
+        sdlc_iterate_churn is called.
+    Then:
+        It should say churn was not checked and to treat it as an escalation.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_churn(40, "B1")
+
+    # Assert
+    assert result.startswith("Churn not checked: the judge is not frozen")
+    assert result.endswith("Treat it as an escalation.")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_name_no_reverted_remediation_before_a_revert(git_repo, monkeypatch):
+    """Test the next round is told of a revert only once it has been made.
+
+    Given:
+        Round 2 planned a revert that has not been carried out.
+    When:
+        the next iterate review is assembled.
+    Then:
+        It should carry no Reverted remediations: line.
+    """
+    # Arrange
+    await _planned_revert(git_repo)
+    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+
+    # Act
+    review = await sdlc_review(pr_number=45, verify=1, iterate=True)
+
+    # Assert
+    assert not re.search(r"^Reverted remediations:", review, re.MULTILINE)

@@ -124,14 +124,37 @@ RATIONALE_BUDGET = 43_000
 # correctable-refusal and already-frozen cases, the remediation walk its
 # gating-only scope and omission commits, and the autosquash its conflict
 # escape: iterate-only text again, after tightening what it replaced.
-ITERATE_SKILL_BUDGET = 18_000
+#
+# Raised to 19,800 (measured 19,329) for counterfactual attribution: the
+# revert step, the hypothesis and churn calls, the origin-based stop
+# conditions, the finalize sha mapping, their escalation reasons and the
+# ledger in the summary. Iterate-only, so none of it can be fenced.
+#
+# Raised to 20,000 (measured 19,856) when the revert step said where each
+# reverted finding is retried (the same step from the injected
+# `Reverted remediations:` directive, or after the next review restores a
+# balloon revert) and the caps list marked `displaced-problem` inactive.
+ITERATE_SKILL_BUDGET = 20_000
 
 # The review skill as an iterate round assembles it: the re-review protocol
 # plus every iterate span. Measured at 109,554 bytes when the loop first
 # assembled it. It is budgeted separately from REREVIEW_PROMPT_BUDGET because
 # an ordinary re-review never pays for the iterate spans and must not be
 # allowed to grow into this headroom.
-ITERATE_REREVIEW_PROMPT_BUDGET = 111_000
+#
+# Raised to 112,500 (measured 111,838) for the origin line the consolidator
+# writes from `sdlc_iterate_origin`, the dispositions section and the
+# reverted-remediations directive; every line is inside an iterate fence, so
+# the fresh and re-review assemblies are unchanged.
+#
+# Raised to 113,000 (measured 112,673) for the concrete `sdlc_iterate_origin`
+# request object, the omission definition, the restored finding's body source
+# and the reverted finding's `[x]` re-selection, all inside iterate fences.
+#
+# Raised to 113,500 (measured 113,187) for the origin round trip's resend
+# rule, the quoted line a judged origin cites, the reverted option's lookup
+# and the `applied` tie rule, all inside iterate fences.
+ITERATE_REREVIEW_PROMPT_BUDGET = 113_500
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for
