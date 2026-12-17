@@ -115,6 +115,56 @@ def _overwrite_guard_script(directory: str, document: str) -> str:
     return script.replace("<Review document>", document) + "\necho PROCEED\n"
 
 
+ITERATE_BEGIN = "<!-- iterate:begin -->"
+
+
+ITERATE_END = "<!-- iterate:end -->"
+
+
+def _iterate_depths(text: str) -> list[tuple[str, int]]:
+    """Pair each line of `text` with the iterate-fence depth after it.
+
+    A marker line carries the depth it leaves behind, so a closer that runs
+    ahead of its opener shows as a negative depth rather than being skipped.
+    """
+    pairs, depth = [], 0
+    for line in text.splitlines():
+        if line.strip() == ITERATE_BEGIN:
+            depth += 1
+        elif line.strip() == ITERATE_END:
+            depth -= 1
+        pairs.append((line, depth))
+    return pairs
+
+
+def _pin_block() -> str:
+    """The single step-8 block that verifies a `defect` close by its pin."""
+    section = _section(_skill_text(), "### 8. Consolidate the findings")
+    blocks = [b for b in _bash_blocks(section) if "git archive" in b]
+    assert len(blocks) == 1, f"expected 1 pin block, found {len(blocks)}"
+    return blocks[0]
+
+
+def _pin_script(
+    raised_tree: str, pin_files: str = "pin.sh", pin_command: str = "bash pin.sh"
+) -> str:
+    """The step-8 block that verifies a `defect` close by its pin.
+
+    Extracted verbatim, with its placeholders filled: it materializes the
+    raised tree, overlays the pin files from HEAD, and runs the pin there and
+    at HEAD.
+    """
+    script = (
+        _pin_block()
+        .replace("<raised tree>", raised_tree)
+        .replace("<pin files>", pin_files)
+        .replace("<pin command>", pin_command)
+    )
+    assert not re.search(r"<(raised tree|pin files|pin command)>", script)
+    assert "git cat-file -e" in script
+    return script
+
+
 def _field(output: str, name: str) -> str:
     match = re.search(rf"^{name}=(.*)$", output, flags=re.MULTILINE)
     assert match is not None, f"{name} missing from:\n{output}"

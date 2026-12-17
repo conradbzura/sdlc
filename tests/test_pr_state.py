@@ -6,18 +6,21 @@ import textwrap
 from pathlib import Path
 
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 from sdlc import pr_state
 from sdlc.server import REVIEW_TEMPLATE_PATH
 from sdlc.pr_state import (
+    BASES,
     Finding,
     Findings,
     GhUnavailable,
     PrContext,
     ReviewFinding,
     ReviewFindings,
+    basis_may_gate,
+    may_report_clean,
     parse_review_document,
     render_findings,
     render_outline,
@@ -910,6 +913,82 @@ class TestReviewFindings:
         assert "src/sdlc/server.py:64" in rendered
         assert "Rename foo to bar" in rendered
         assert "- [x] Rename foo to bar" in rendered
+
+    def test_format_should_render_the_basis_and_escalation(self):
+        """Test the rendered block states what each finding rests on.
+
+        Given:
+            ReviewFindings carrying an escalated blocking finding with a
+            judgement basis.
+        When:
+            format() is called.
+        Then:
+            The output should carry the basis with its evidence and the
+            escalation reason.
+        """
+        # Arrange
+        review = ReviewFindings(
+            issue_number=42,
+            iteration=1,
+            path=".sdlc/reviews/issue-#42/review-1.md",
+            findings=[
+                ReviewFinding(
+                    id="B1",
+                    title="Tighten the wording",
+                    severity="blocking",
+                    reference="`README.md:3`",
+                    issue="",
+                    remediation="- [x] Reword.",
+                    touched_commit=None,
+                    basis="judgement",
+                    basis_evidence="reads awkwardly",
+                    escalated="judgement basis",
+                ),
+            ],
+        )
+
+        # Act
+        rendered = review.format()
+
+        # Assert
+        assert "Basis: judgement — reads awkwardly" in rendered
+        assert "Escalated: judgement basis" in rendered
+
+    def test_format_should_render_an_unrecorded_basis_for_a_legacy_finding(self):
+        """Test a legacy finding is rendered as unrecorded, not as no basis.
+
+        Given:
+            ReviewFindings carrying a finding constructed without a basis.
+        When:
+            format() is called.
+        Then:
+            The output should read `Basis: unrecorded` and carry no
+            escalation line.
+        """
+        # Arrange
+        review = ReviewFindings(
+            issue_number=42,
+            iteration=1,
+            path=".sdlc/reviews/issue-#42/review-1.md",
+            findings=[
+                ReviewFinding(
+                    id="B1",
+                    title="Rename foo to bar",
+                    severity="blocking",
+                    reference="`src/sdlc/server.py:64`",
+                    issue="The symbol foo should be bar.",
+                    remediation="- [x] Rename foo to bar.",
+                    touched_commit="`abc1234`",
+                ),
+            ],
+        )
+
+        # Act
+        rendered = review.format()
+
+        # Assert
+        assert "Basis: unrecorded" in rendered
+        assert "Escalated:" not in rendered
 
     def test_format_should_order_blocking_findings_before_advisory(self):
         """Test ReviewFindings.format emits blocking findings before advisory.
@@ -2756,7 +2835,8 @@ def test_convert_pr_review_to_document_should_write_and_round_trip(
         convert_pr_review_to_document is called.
     Then:
         It should write review-1.md under issue-#7 and return ReviewFindings
-        carrying both converted findings.
+        carrying both converted findings, each parsed as `basis: unrecorded`
+        with no escalation.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
@@ -2793,6 +2873,9 @@ def test_convert_pr_review_to_document_should_write_and_round_trip(
     bodies = " ".join(f.issue for f in result.findings)
     assert "rename foo to bar" in bodies
     assert "Fix the doc gap." in bodies
+    assert all(
+        f.basis == "unrecorded" and f.escalated is None for f in result.findings
+    )
 
 
 def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
@@ -3508,9 +3591,27 @@ def _review_documents(draw):
                     ]
                 )
             )
+            # What the finding rests on and, when escalated, why. Both are
+            # single-line fields beside the Reference; a legacy finding has
+            # neither and must parse exactly as it did before they existed.
+            basis = draw(
+                st.sampled_from(
+                    [
+                        "",
+                        "**Basis:** defect — `tests/test_mod.py::test_x`\n",
+                        "**Basis:** criterion — \"Docs parse.\" — they do not\n",
+                        "**Basis:** rule — \"MUST X\" (`sdlc://guides/style/python`)\n",
+                        "**Basis:** judgement — reads awkwardly\n",
+                    ]
+                )
+            )
+            escalated = draw(
+                st.sampled_from(["", "**Escalated:** judgement basis\n"])
+            )
             rendered.append(
                 f"### {finding_id} — Title {index}{marker} — aie (1/3)\n"
-                f"**Reference:** `src/mod.py:{index}`\n\n"
+                f"**Reference:** `src/mod.py:{index}`\n"
+                f"{basis}{escalated}\n"
                 f"{evidence}"
                 f"**Issue:** {issue}\n\n"
                 f"**Remediation:**\n- [x] Fix it.\n"
@@ -3542,9 +3643,10 @@ def test_render_outline_should_preserve_every_finding_identity(
     When:
         The document is rendered as an outline and both are parsed.
     Then:
-        Each finding's identity tuple should be unchanged. The outline is what
-        every endpoint injects, so a finding it drops or re-tiers is a finding
-        the consumer never learns exists.
+        Each finding's identity tuple — basis and escalation included — should
+        be unchanged. The outline is what every endpoint injects, so a finding
+        it drops or re-tiers is a finding the consumer never learns exists,
+        and a basis it drops is a gating decision the consumer cannot make.
     """
     # Arrange
     directory = tmp_path_factory.mktemp("outline")
@@ -3558,7 +3660,16 @@ def test_render_outline_should_preserve_every_finding_identity(
     # Assert
     def identity(path):
         return [
-            (f.id, f.severity, f.reference, f.title, f.touched_commit)
+            (
+                f.id,
+                f.severity,
+                f.reference,
+                f.title,
+                f.touched_commit,
+                f.basis,
+                f.basis_evidence,
+                f.escalated,
+            )
             for f in parse_review_document(path, issue_number=1, iteration=1).findings
         ]
 
@@ -3695,3 +3806,825 @@ def test_parse_review_document_should_refuse_any_repeated_id(
     # Act & assert
     with pytest.raises(ValueError, match="duplicate finding id"):
         parse_review_document(source, issue_number=1, iteration=1)
+
+
+# --- Basis, escalation and the pending-confirmation ledger ----------------
+#
+# Every finding records what it rests on, and gating follows that basis. A
+# document written before the field existed — and every PR-URL conversion —
+# must parse exactly as it did, with each finding `unrecorded`.
+
+
+def _based_finding(basis_line="", escalated_line="", finding_id="B1"):
+    """A blocking finding carrying the given Basis and Escalated lines."""
+    extra = "".join(line + "\n" for line in (basis_line, escalated_line) if line)
+    return (
+        f"### {finding_id} — Rename foo to bar **(BLOCKING)** — aie (1/3)\n"
+        "**Reference:** `src/sdlc/server.py:64`\n"
+        f"{extra}\n"
+        "**Issue:** The symbol `foo` should be `bar`.\n\n"
+        "**Remediation:**\n"
+        "- [x] Rename `foo` to `bar`.\n"
+        "- [ ] Other: ____\n\n"
+        "**Touched commit:** `abc1234`\n"
+    )
+
+
+def _parse_one(tmp_path, document):
+    path = tmp_path / "review-1.md"
+    path.write_text(document)
+    return parse_review_document(path, issue_number=42, iteration=1)
+
+
+@pytest.mark.parametrize(
+    "line, kind, evidence",
+    [
+        (
+            "**Basis:** defect — `tests/test_x.py::test_y`",
+            "defect",
+            "`tests/test_x.py::test_y`",
+        ),
+        (
+            '**Basis:** criterion — "Docs parse." — they raise',
+            "criterion",
+            '"Docs parse." — they raise',
+        ),
+        (
+            '**Basis:** `rule` — "MUST X" (`sdlc://guides/style/python`)',
+            "rule",
+            '"MUST X" (`sdlc://guides/style/python`)',
+        ),
+        ("**Basis:** Judgement: reads awkwardly", "judgement", "reads awkwardly"),
+    ],
+)
+def test_parse_review_document_should_read_each_basis_kind(
+    tmp_path, line, kind, evidence
+):
+    """Test each of the four basis kinds is split from its evidence.
+
+    Given:
+        A blocking finding whose Basis line names one of the four kinds, in
+        the plain, backticked or capitalised spellings a consolidator writes.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read the kind into `basis` and everything after it into
+        `basis_evidence`, leaving the finding blocking.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_based_finding(line)))
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.basis == kind
+    assert finding.basis_evidence == evidence
+    assert finding.severity == "blocking"
+
+
+def test_parse_review_document_should_read_a_legacy_finding_as_unrecorded(tmp_path):
+    """Test a document written before the field existed parses unchanged.
+
+    Given:
+        A blocking finding with no Basis and no Escalated line — the shape of
+        every legacy document and every PR-URL conversion.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read `basis: unrecorded` with no evidence and no escalation,
+        and keep the finding blocking.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_BLOCKING_FINDING))
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.basis == "unrecorded"
+    assert finding.basis_evidence == ""
+    assert finding.escalated is None
+    assert finding.severity == "blocking"
+
+
+def test_parse_review_document_should_keep_an_unclassifiable_basis_as_evidence(
+    tmp_path,
+):
+    """Test a basis the parser cannot classify is reported, not lost.
+
+    Given:
+        A Basis line whose first word is none of the four kinds.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read `basis: unrecorded` and keep the whole value as the
+        evidence, so the malformed basis stays visible to the escalation that
+        exists to surface it.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path,
+        _review_document(blocking=_based_finding("**Basis:** hunch — feels off")),
+    )
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.basis == "unrecorded"
+    assert finding.basis_evidence == "hunch — feels off"
+
+
+_DECORATIONS = ("", "`", "*", "**", "_", "__")
+
+
+_SEPARATORS = (" — ", " – ", ": ", " - ", " ")
+
+
+@st.composite
+def _basis_values(draw):
+    """Draw a Basis value and the (kind, evidence) the parser should read."""
+    evidence = draw(st.from_regex(r"[A-Za-z0-9][A-Za-z0-9 .,()/]{0,30}[A-Za-z0-9)]", fullmatch=True))
+    separator = draw(st.sampled_from(_SEPARATORS))
+    if draw(st.booleans()):
+        kind = draw(st.sampled_from(BASES))
+        spelled = draw(st.sampled_from([kind, kind.capitalize(), kind.upper()]))
+        mark = draw(st.sampled_from(_DECORATIONS))
+        return f"{mark}{spelled}{mark}{separator}{evidence}", (kind, evidence)
+    word = draw(st.from_regex(r"[a-z]{1,10}", fullmatch=True).filter(lambda w: w not in BASES))
+    value = f"{word}{separator}{evidence}"
+    return value, ("unrecorded", value)
+
+
+@settings(max_examples=100, deadline=None)
+@given(case=_basis_values())
+@example(case=("rule-based approach", ("unrecorded", "rule-based approach")))
+@example(case=("rule_x", ("unrecorded", "rule_x")))
+@example(case=("_rule_ — x", ("rule", "x")))
+@example(case=("_defect_: y", ("defect", "y")))
+@example(case=("__rule__ x", ("rule", "x")))
+def test_parse_review_document_should_split_any_basis_value(case, tmp_path_factory):
+    """Test the Basis line parser over its whole input domain.
+
+    Given:
+        A Basis value built from a kind in any spelling (lower, capitalised
+        or upper case), wrapped in any decoration (backticks, asterisks or
+        underscores), followed by any separator (dash, colon or space) and
+        evidence — or opening with a word that is not one of the four kinds,
+        including a kind glued to a hyphen or an underscore and more letters.
+    When:
+        parse_review_document is called.
+    Then:
+        A recognised kind should be read into `basis` with the evidence after
+        it; any other first word should read `unrecorded` with the whole
+        value kept as the evidence.
+    """
+    # Arrange
+    value, (kind, evidence) = case
+    directory = tmp_path_factory.mktemp("basis")
+
+    # Act
+    result = _parse_one(
+        directory, _review_document(blocking=_based_finding(f"**Basis:** {value}"))
+    )
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.basis == kind
+    assert finding.basis_evidence == evidence
+
+
+def test_parse_review_document_should_read_an_escalation(tmp_path):
+    """Test an escalated finding carries its reason and keeps its tier.
+
+    Given:
+        A blocking finding with a judgement basis and an Escalated line.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read the escalation reason and leave the finding blocking,
+        since escalation never moves a finding between tiers.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path,
+        _review_document(
+            blocking=_based_finding(
+                "**Basis:** judgement — reads awkwardly",
+                "**Escalated:** judgement basis",
+            )
+        ),
+    )
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.escalated == "judgement basis"
+    assert finding.basis == "judgement"
+    assert finding.severity == "blocking"
+
+
+def test_parse_review_document_should_ignore_a_basis_inside_a_fence(tmp_path):
+    """Test a quoted sample's Basis line is not read as the finding's.
+
+    Given:
+        A finding with no Basis line of its own whose issue quotes a fenced
+        template sample carrying `**Basis:** defect`.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read the finding as `unrecorded`; a sample must never
+        supply a basis that would let a finding gate.
+    """
+    # Arrange
+    finding = _BLOCKING_FINDING.replace(
+        "**Issue:** The symbol",
+        "**Issue:** The template reads:\n\n```markdown\n"
+        "**Basis:** defect — `tests/fake.py`\n```\n\nThe symbol",
+    )
+
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=finding))
+
+    # Assert
+    assert result.findings[0].basis == "unrecorded"
+
+
+def test_parse_review_document_should_read_an_advisory_issue_after_a_basis_line(
+    tmp_path,
+):
+    """Test the new fields do not swallow an advisory finding's bare issue.
+
+    Given:
+        An advisory finding whose bare issue paragraph follows a Basis and an
+        Escalated line beneath the Reference.
+    When:
+        parse_review_document is called.
+    Then:
+        It should still capture the paragraph as the issue, without the
+        Basis line in it.
+    """
+    # Arrange
+    finding = _ADVISORY_FINDING.replace(
+        "**Reference:** `src/sdlc/server.py`\n",
+        "**Reference:** `src/sdlc/server.py`\n"
+        "**Basis:** judgement — grouping is taste\n"
+        "**Escalated:** judgement basis\n",
+    )
+
+    # Act
+    result = _parse_one(tmp_path, _review_document(advisory=finding))
+
+    # Assert
+    parsed = result.findings[0]
+    assert "readability nit" in parsed.issue
+    assert "**Basis:**" not in parsed.issue
+    assert parsed.basis == "judgement"
+
+
+def test_parse_review_document_should_not_read_remediation_prose_as_the_issue(
+    tmp_path,
+):
+    """Test a finding with no issue paragraph parses with an empty issue.
+
+    Given:
+        An advisory finding whose Reference is followed directly by its
+        Touched commit and a Remediation label with prose under it, and no
+        issue paragraph.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read an empty issue rather than the Remediation prose; only
+        Basis and Escalated may precede the paragraph.
+    """
+    # Arrange
+    finding = (
+        "### A1 — Tidy the import block — aie (1/3)\n"
+        "**Reference:** `src/sdlc/server.py`\n\n"
+        "**Touched commit:** `def5678`\n\n"
+        "**Remediation:**\n"
+        "Just fix it by hand.\n"
+        "- [x] Group stdlib imports first.\n"
+    )
+
+    # Act
+    result = _parse_one(tmp_path, _review_document(advisory=finding))
+
+    # Assert
+    assert result.findings[0].issue == ""
+
+
+_PENDING_SECTIONS = textwrap.dedent(
+    """\
+
+    ## Closed this round
+
+    - `B7` — Closed earlier — closed by pin
+
+    ## Pending confirmation
+
+    - `B1` — close — one reviewer, no pin
+    - `A2` — escalated — judgement basis
+
+    ## Rejected in earlier passes
+
+    - `B9` — Rejected claim — pass 1 — rule not in the guide
+    """
+)
+
+
+def test_parse_review_document_should_collect_pending_confirmation_ids(tmp_path):
+    """Test the ledger the batched confirmation answers is read whole.
+
+    Given:
+        A document whose Pending confirmation section lists two ids, between
+        a Closed and a Rejected ledger that list ids of their own.
+    When:
+        parse_review_document is called.
+    Then:
+        It should collect exactly the two pending ids, in order, and none
+        from the neighbouring ledgers.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path, _review_document(blocking=_BLOCKING_FINDING) + _PENDING_SECTIONS
+    )
+
+    # Assert
+    assert result.pending_confirmation == ["B1", "A2"]
+
+
+def test_parse_review_document_should_report_no_pending_confirmation_when_absent(
+    tmp_path,
+):
+    """Test a document without the ledger has nothing pending.
+
+    Given:
+        An ordinary review document with no Pending confirmation section.
+    When:
+        parse_review_document is called.
+    Then:
+        It should report an empty pending list.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_BLOCKING_FINDING))
+
+    # Assert
+    assert result.pending_confirmation == []
+
+
+def test_render_outline_should_keep_the_basis_and_escalation_lines(tmp_path):
+    """Test the outline keeps what a consumer gates on without a fetch.
+
+    Given:
+        A blocking finding with a Basis and an Escalated line.
+    When:
+        render_outline is called.
+    Then:
+        Both lines should survive verbatim while the body is elided.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    basis = "**Basis:** judgement — reads awkwardly"
+    escalated = "**Escalated:** judgement basis"
+    path.write_text(_review_document(blocking=_based_finding(basis, escalated)))
+
+    # Act
+    outline = render_outline(path)
+
+    # Assert
+    assert basis in outline
+    assert escalated in outline
+    assert "**Issue:**" not in outline
+
+
+def test_render_outline_should_pass_the_pending_confirmation_ledger_through(
+    tmp_path,
+):
+    """Test the outline carries the ledger the next round must copy forward.
+
+    Given:
+        A document with a Pending confirmation ledger.
+    When:
+        The outline is rendered and parsed as a document in its own right.
+    Then:
+        It should yield the same pending ids as the source.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    path.write_text(_review_document(blocking=_BLOCKING_FINDING) + _PENDING_SECTIONS)
+    outline = tmp_path / "outline.md"
+
+    # Act
+    outline.write_text(render_outline(path))
+
+    # Assert
+    echoed = parse_review_document(outline, issue_number=42, iteration=1)
+    assert echoed.pending_confirmation == ["B1", "A2"]
+
+
+def test_render_findings_should_carry_the_basis_of_a_fetched_finding(
+    tmp_path, monkeypatch
+):
+    """Test a fetched finding states what it rests on.
+
+    Given:
+        A document whose blocking finding has a defect basis.
+    When:
+        render_findings fetches it.
+    Then:
+        The rendering should carry the basis and its artifact, since a
+        remediation of a defect finding must leave a pin for that artifact.
+    """
+    # Arrange
+    monkeypatch.chdir(tmp_path)
+    path = _reviews_document(
+        tmp_path,
+        _review_document(
+            blocking=_based_finding("**Basis:** defect — `tests/test_x.py::test_y`")
+        ),
+    )
+
+    # Act
+    result = render_findings(path, ["B1"])
+
+    # Assert
+    assert "Basis: defect — `tests/test_x.py::test_y`" in result
+
+
+def _finding(severity="blocking", basis="unrecorded", finding_id="B1", escalated=None):
+    return ReviewFinding(
+        id=finding_id,
+        title="A finding",
+        severity=severity,
+        reference="`src/mod.py:1`",
+        issue="",
+        remediation="",
+        touched_commit=None,
+        basis=basis,
+        escalated=escalated,
+    )
+
+
+def _document(findings=(), pending=()):
+    return ReviewFindings(
+        issue_number=42,
+        iteration=1,
+        path=".sdlc/reviews/issue-#42/review-1.md",
+        findings=list(findings),
+        pending_confirmation=list(pending),
+    )
+
+
+def test_bases_should_name_the_four_writable_kinds():
+    """Test the kinds a writer may record are exactly the issue's four.
+
+    Given:
+        The module's BASES constant.
+    When:
+        It is read.
+    Then:
+        It should hold defect, criterion, rule and judgement — and not
+        `unrecorded`, which is what a document without the field parses as
+        rather than a basis anyone chooses.
+    """
+    # Act & assert
+    assert BASES == ("defect", "criterion", "rule", "judgement")
+
+
+@pytest.mark.parametrize("basis", ["defect", "criterion"])
+@pytest.mark.parametrize("iterate", [False, True])
+@pytest.mark.parametrize("rule_gates", [False, True])
+def test_basis_may_gate_should_always_allow_defect_and_criterion(
+    basis, iterate, rule_gates
+):
+    """Test evidence a second reader can check may always gate.
+
+    Given:
+        A defect or criterion basis, in either mode and under either role
+        policy for rule findings.
+    When:
+        basis_may_gate is called.
+    Then:
+        It should return True: no role policy keeps such a finding out of the
+        gating set.
+    """
+    # Act & assert
+    assert basis_may_gate(basis, iterate=iterate, rule_gates=rule_gates) is True
+
+
+@pytest.mark.parametrize("iterate", [False, True])
+def test_basis_may_gate_should_follow_the_role_policy_for_rule(iterate):
+    """Test a rule finding gates as the raising role's policy says.
+
+    Given:
+        A rule basis, in either mode.
+    When:
+        basis_may_gate is called with the role policy allowing rule findings
+        to gate, and again with it declaring them advisory-only.
+    Then:
+        It should follow the policy: True, then False.
+    """
+    # Act
+    gating = basis_may_gate("rule", iterate=iterate, rule_gates=True)
+    advisory_only = basis_may_gate("rule", iterate=iterate, rule_gates=False)
+
+    # Assert
+    assert gating is True
+    assert advisory_only is False
+
+
+def test_basis_may_gate_should_bar_judgement_only_in_iterate_mode():
+    """Test a judgement finding never holds an iterate run open.
+
+    Given:
+        A judgement basis.
+    When:
+        basis_may_gate is called in and out of iterate mode.
+    Then:
+        It should return False in iterate mode, and True outside it, where a
+        blocking judgement finding is escalated rather than demoted.
+    """
+    # Act & assert
+    assert basis_may_gate("judgement", iterate=True) is False
+    assert basis_may_gate("judgement", iterate=False) is True
+
+
+@pytest.mark.parametrize("iterate", [False, True])
+def test_basis_may_gate_should_let_unrecorded_gate_as_before(iterate):
+    """Test a legacy finding keeps today's gating.
+
+    Given:
+        An unrecorded basis — a legacy or converted document.
+    When:
+        basis_may_gate is called in either mode.
+    Then:
+        It should return True.
+    """
+    # Act & assert
+    assert basis_may_gate("unrecorded", iterate=iterate) is True
+
+
+@pytest.mark.parametrize("iterate", [False, True])
+def test_may_report_clean_should_refuse_while_confirmation_is_pending(iterate):
+    """Test a run cannot report clean on an unconfirmed removal.
+
+    Given:
+        A round whose only blocking finding was closed by one reviewer with
+        no pin: removed from the tiers provisionally, its id recorded in the
+        Pending confirmation ledger, so no gating finding remains open.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False — neither corroboration nor the batched
+        confirmation has settled the removal.
+    """
+    # Arrange
+    document = _document(findings=[], pending=["B1"])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=iterate) is False
+
+
+@pytest.mark.parametrize("iterate", [False, True])
+def test_may_report_clean_should_report_clean_once_the_ledger_is_empty(iterate):
+    """Test the batched confirmation is what releases the run.
+
+    Given:
+        An empty Pending confirmation ledger and only an incidental
+        finding.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return True.
+    """
+    # Arrange
+    document = _document(findings=[_finding("incidental", "judgement", "I1")])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=iterate) is True
+
+
+@pytest.mark.parametrize("basis", ["defect", "criterion", "rule", "judgement", "unrecorded"])
+def test_may_report_clean_should_refuse_an_open_blocking_finding_outside_iterate_mode(
+    basis,
+):
+    """Test an ordinary review terminates only with no blocking finding.
+
+    Given:
+        An open blocking finding of any basis, outside iterate mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False, as it always has.
+    """
+    # Arrange
+    document = _document(findings=[_finding("blocking", basis)])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=False) is False
+
+
+def test_may_report_clean_should_ignore_advisory_findings_outside_iterate_mode():
+    """Test advisories never gate an ordinary review.
+
+    Given:
+        Open advisory findings with gating bases, outside iterate mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return True.
+    """
+    # Arrange
+    document = _document(
+        findings=[_finding("advisory", "defect", "A1"), _finding("advisory", "rule", "A2")]
+    )
+
+    # Act & assert
+    assert may_report_clean(document, iterate=False) is True
+
+
+@pytest.mark.parametrize("basis", ["defect", "criterion"])
+def test_may_report_clean_should_gate_an_advisory_with_a_gating_basis_in_iterate_mode(
+    basis,
+):
+    """Test the loop cannot empty its predicate by leaving work advisory.
+
+    Given:
+        An open advisory finding with a defect or criterion basis, in iterate
+        mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False.
+    """
+    # Arrange
+    document = _document(findings=[_finding("advisory", basis, "A1")])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is False
+
+
+@pytest.mark.parametrize("basis", ["rule", "unrecorded"])
+def test_may_report_clean_should_not_gate_an_advisory_rule_or_unrecorded_finding_in_iterate_mode(
+    basis,
+):
+    """Test an advisory the role's policy placed below blocking does not gate.
+
+    Given:
+        An open advisory finding with a rule basis (one its role's Blocking
+        policy made advisory) or an unrecorded basis (an advisory never
+        gated), in iterate mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return True.
+    """
+    # Arrange
+    document = _document(findings=[_finding("advisory", basis, "A1")])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is True
+
+
+def test_may_report_clean_should_not_gate_an_advisory_judgement_finding_in_iterate_mode():
+    """Test a matter of taste left advisory cannot hold the loop open.
+
+    Given:
+        An open advisory judgement finding in iterate mode, with an empty
+        ledger.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return True.
+    """
+    # Arrange
+    document = _document(findings=[_finding("advisory", "judgement", "A1")])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is True
+
+
+def test_may_report_clean_should_release_an_escalated_blocking_judgement_finding():
+    """Test an escalated judgement finding is held by the ledger, not by itself.
+
+    Given:
+        An open blocking judgement finding carrying an Escalated line, in
+        iterate mode, with an empty ledger — the state after the batched
+        confirmation kept it.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return True.
+    """
+    # Arrange
+    finding = _finding("blocking", "judgement", escalated="judgement basis")
+    document = _document(findings=[finding])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is True
+
+
+def test_may_report_clean_should_hold_an_unescalated_blocking_judgement_finding():
+    """Test a blocking judgement finding cannot leave the predicate silently.
+
+    Given:
+        An open blocking judgement finding with no Escalated line, in iterate
+        mode, with an empty ledger.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False; nothing recorded its escalation, so dropping
+        it would be the silent demotion the escalation rule forbids.
+    """
+    # Arrange
+    document = _document(findings=[_finding("blocking", "judgement")])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is False
+
+
+@pytest.mark.parametrize("iterate", [False, True])
+def test_may_report_clean_should_never_gate_an_incidental_finding(iterate):
+    """Test a deferral never holds a run open.
+
+    Given:
+        An open incidental finding with a defect basis.
+    When:
+        may_report_clean is called in either mode.
+    Then:
+        It should return True.
+    """
+    # Arrange
+    document = _document(findings=[_finding("incidental", "defect", "I1")])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=iterate) is True
+
+
+_SEVERITIES = st.sampled_from(["blocking", "advisory", "incidental"])
+_ALL_BASES = st.sampled_from(["defect", "criterion", "rule", "judgement", "unrecorded"])
+_ESCALATIONS = st.sampled_from([None, "judgement basis"])
+_FINDING_SETS = st.lists(
+    st.tuples(_SEVERITIES, _ALL_BASES, _ESCALATIONS), max_size=6
+).map(
+    lambda triples: [
+        _finding(severity, basis, f"X{index}", escalated)
+        for index, (severity, basis, escalated) in enumerate(triples)
+    ]
+)
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    findings=_FINDING_SETS,
+    pending=st.lists(st.from_regex(r"[BAI][1-9]", fullmatch=True), min_size=1),
+    iterate=st.booleans(),
+)
+def test_may_report_clean_should_be_false_whenever_confirmation_is_pending(
+    findings, pending, iterate
+):
+    """Test no finding set clears a run while the ledger holds an entry.
+
+    Given:
+        Any set of open findings, any non-empty Pending confirmation ledger,
+        and either mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False.
+    """
+    # Act & assert
+    assert may_report_clean(_document(findings, pending), iterate=iterate) is False
+
+
+@settings(max_examples=100, deadline=None)
+@given(findings=_FINDING_SETS, iterate=st.booleans())
+def test_may_report_clean_should_match_the_gating_predicate(findings, iterate):
+    """Test clean means exactly that no finding gates.
+
+    Given:
+        Any set of open findings, an empty ledger, and either mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should be True exactly when no finding gates: outside iterate mode
+        no blocking finding is open; in iterate mode no blocking finding is
+        open other than an escalated judgement one, and no advisory finding
+        with a defect or criterion basis is open.
+    """
+    # Arrange
+    # The oracle is the issue's table, stated without the unit's helper: in
+    # iterate mode a blocking finding gates unless it is an escalated
+    # judgement, and an advisory gates only on a defect or criterion basis.
+    if iterate:
+        gating = any(
+            (
+                f.severity == "blocking"
+                and not (f.basis == "judgement" and f.escalated)
+            )
+            or (f.severity == "advisory" and f.basis in ("defect", "criterion"))
+            for f in findings
+        )
+    else:
+        gating = any(f.severity == "blocking" for f in findings)
+
+    # Act
+    clean = may_report_clean(_document(findings), iterate=iterate)
+
+    # Assert
+    assert clean is (not gating)
