@@ -1038,7 +1038,7 @@ def record_round(
         unassigned = summary["unassigned_natures"]
         notes.append(
             f"{', '.join(unassigned)} carr{'ies' if len(unassigned) == 1 else 'y'} "
-            "no taxonomy nature (missing or misspelled): the displaced-problem "
+            "no taxonomy nature (missing, misspelled or retired): the displaced-problem "
             f"check skipped {'it' if len(unassigned) == 1 else 'them'}."
         )
     reverts = attribution.plan_reverts(previous, summary) if previous is not None else []
