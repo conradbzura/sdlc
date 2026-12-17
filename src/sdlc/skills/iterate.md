@@ -1,0 +1,170 @@
+---
+name: iterate
+description: >
+  Drive a GitHub issue through the whole pipeline (implement → test →
+  commit → pr → review) and then repeated `implement --review` → commit →
+  `review --verify` rounds until no gating finding remains or a stop
+  condition fires. Invoked by the `sdlc_iterate` MCP endpoint. Runs in the
+  main thread after one up-front approval; an escalation ends the run with
+  resumable state.
+subagent:
+  support: none
+---
+
+The key words MUST, MUST NOT, SHALL, SHALL NOT, SHOULD, SHOULD NOT, REQUIRED, RECOMMENDED, MAY, and OPTIONAL in this document are to be interpreted as described in RFC 2119.
+
+# Iterate Skill
+
+Take one issue from a fresh branch to a review chain with no gating findings, asking the user for approval once, up front. Every stage's logic stays in that stage's skill: this skill only sequences the stages, records what happened in the run's state, and decides when to stop.
+
+## Pipeline Context
+
+`sdlc_iterate` wraps the pipeline `issue` → `implement` → `test` → `commit` → `pr` → `review`: it starts after `issue` and loops the last stages. Outside it, every stage asks the user before acting; inside it, each stage is called with `iterate=True`, which appends an `Iterate mode:` directive and keeps that skill's **Iterate mode** section, naming exactly which of its approval rules the loop waives.
+
+## Execution model
+
+- This skill MUST run in the **main thread**. Call each stage's MCP tool and execute the skill it returns **inline**, as if the user had invoked it.
+- MUST NOT use any stage's "Subagent Execution" brief, and MUST NOT delegate a whole stage to a subagent. The review stage dispatches its own reviewers and keeps phase 1 blind by messaging each one twice (`SendMessage`); a review run inside a subagent cannot do that.
+- MUST NOT reimplement a stage. Where this skill and a stage's skill both speak, the stage's skill decides how the stage is done; this skill decides only whether the loop continues.
+
+## Invariants
+
+- MUST stop for the user at exactly two points: the up-front gate (step 2) and the batched confirmation (step 8). Nothing else stops for the user: every other point where a stage would stop or ask becomes an **escalation** (see below).
+- MUST record every stage attempt, round, escalation and ending through the `sdlc_iterate_*` tools. The state file is what `--resume` continues from; a fact recorded only in the conversation is lost when the run ends.
+- MUST commit every remediation as its own commit carrying a `Remediates: <id>[, <id>…]` trailer, and MUST run `sdlc_iterate_check` on each before the next. MUST NOT amend, rebase, squash or force-push before the finalize pass (step 9): the loop's attribution relies on each remediation keeping its sha.
+- MUST review committed state: the working tree MUST be clean at every review, by the review's own test — `git status --porcelain -- ":(exclude,top)$(git rev-parse --show-prefix).sdlc/reviews"` prints nothing. The state tools keep `.sdlc/iterate/` ignored.
+- MUST NOT edit a frozen input once round 1 has frozen it: the guides and role documents, `.sdlc/config.json`, the issue's acceptance criteria, and every test, fixture, helper and `conftest.py` that existed at round 1.
+- MUST NOT merge the PR or mark it ready for review. MUST NOT push except as the push policy allows (step 5).
+
+## Arguments
+
+The endpoint appends these directives:
+
+- `Target issue: #<N>` — the issue to drive.
+- `Iterate state: .sdlc/iterate/issue-#<N>/state.json` — the run's state file. `sdlc_iterate_gate` creates it.
+- `Iterate caps: {…}` — the caps the run enforces: `max-rounds`, `max-attempts-per-finding`, `advisory-gates-for-rounds`, `stall-rounds`, `max-remediation-lines`, `max-stage-attempts`, the default `budget` and `push`. On a fresh start they are the merged `iterate` config section; on `--resume`, the run's own, refreshed from that section. `regression-floor` and `regression-budget` are not consumed yet.
+- `Reviewers per role: 2` — the default `subagents` for every review this run starts.
+- `Target repo: <id>` — as for every stage.
+- **On `--resume` only:** `Resume: from <step>`, `Escalation: <reason> — <detail>`, the recorded state, a `Caps changed at this resume:` line when the config's caps moved, and, when a frozen input changed while the run was stopped, a `Frozen-input drift:` line.
+
+## Escalation
+
+An escalation ends the run; it does not block waiting for an answer. Record it with `sdlc_iterate_record(event="escalate", reason=…, resume_step=…, detail=…)` (the check, round and stage tools record their own), write the summary (step 10), and stop. Any reply from an `sdlc_iterate_*` tool other than its success shape (`Gate recorded`, `Frozen at`, `Already frozen at`, `PASS`, a round verdict, `ok`, `retry`, `escalated`, `clean`, `continue`, `finished`) is an escalation: unless the tool recorded it itself (`ESCALATE`, `stop:`, or the stage event's `escalate`), record it with the tool's message as the detail and one of step 1's resume-map names as `resume_step`, then go to step 10. Except: a refusal naming a missing or invalid argument (`… needs …`, an incomplete confirmation) is corrected and retried once, a second escalating; and at step 2 a `Gate not recorded:` reply is resolved inside the gate (correct the arguments or ask the user its question), not recorded. The user resolves it and runs `sdlc_iterate <N> --resume`. Escalate when:
+
+- a finding has no pre-selected `[x]` remediation, or only `Other`;
+- `sdlc_iterate_check` or `sdlc_iterate_round` returns `ESCALATE` — the frozen judge or the scope check tripped, or the check could not run;
+- `sdlc_iterate_round` returns `stop: <condition>`;
+- `sdlc_iterate_record(event="stage")` returns `escalate` — `implement` or `test` failed `max-stage-attempts` times in a row, or another stage failed once;
+- a stage's skill says to stop, or to ask the user something its **Iterate mode** section does not waive;
+- a stage returns another skill than the one the loop expects (`unexpected-skill`, naming it).
+
+A gated removal that fails the closure rules does not escalate: the review records it in the `## Pending confirmation` ledger, and the batched confirmation (step 8) answers it.
+
+**Escalation does not finalize.** It leaves the fixup commits unsquashed, so a resumed run attributes findings to the same shas. The finalize pass runs on a clean ending, or when the user, at a resume, chooses to end the run where it stands.
+
+## Workflow
+
+### Checklist
+
+1. Start or resume
+2. Implement, with the up-front gate
+3. Test
+4. Commit
+5. Open the draft PR
+6. Round 1: review and freeze
+7. Remediation rounds
+8. Batched confirmation
+9. Finalize pass
+10. Summary
+
+### 1. Start or resume
+
+On a fresh start, go to step 2. On `--resume`, read the `Resume:` and `Escalation:` lines and the recorded state, tell the user what stopped the run, and continue from the recorded step once the cause is resolved — the user's resume is their answer to it. A resume re-reads the config's caps from disk and keeps the recorded rounds and attempts, so raising a cap in `.sdlc/config.json` is how the user resolves a cap stop, and the raised cap grants exactly the headroom they chose. If the user changed the approved file set, the budget or the push policy, record it with `sdlc_iterate_gate` (same issue, only the changed arguments; `wall_clock="none"` or `tokens=0` removes a cap, and a budget left with no enforceable cap needs `uncapped=True` on an explicit yes again). A second `--resume` before anything else was recorded reports the same `Resume:` step. If a `Frozen-input drift:` line is present, call `sdlc_iterate_freeze(<N>, refreeze=True)` before the next round, and name the drifted inputs in the summary.
+
+Resume steps map to stages: `implement` → step 2 (past the gate), `test` → step 3, `commit` → step 4, `pr` → step 5, `review` → the review half of step 6 or 7, `remediate` → step 7, `remediation-check <sha>` → the check in step 7 for the commits after `<sha>` (the user has amended or reverted `<sha>`), `confirm` → step 8, `finalize` → step 9. If the user chooses to end the run where it stands, go to step 9 and finish with `condition="ended-by-user"` (never `clean`, which is refused).
+
+### 2. Implement, with the up-front gate
+
+Call `sdlc_implement(<N>, iterate=True)` and execute the skill; if it returns another skill (a PR already exists), escalate with reason `unexpected-skill`, naming it. Its planning phase is the **one up-front gate**: the plan the user approves MUST also state, for approval in the same answer,
+
+- the **approved file set** — every path or glob a remediation may touch, tests included (a pin test lands somewhere); a directory entry is recorded as `<dir>/**`;
+- the **testing strategy** — what the test stage will cover;
+- an **existing branch**, if the issue's branch already exists — its commits ahead of the base, since the run adopts them;
+- the **iteration budget** — a wall-clock cap, a token cap, or both, defaulting to the `budget` in `Iterate caps`. A token cap is enforced only when the harness reports the run's token use to you at each round — token counts are unavailable unless it exposes them; if it does not, say so, since a budget whose only cap is tokens is then uncapped. A budget with no enforceable cap needs an explicit "yes, uncapped";
+- the **push policy** — `never` (the default) or `each-round` (step 5).
+
+On approval, call `sdlc_iterate_gate(<N>, approved_files=[…], push=…, wall_clock=…, tokens=…, token_counts=…)` before writing any code; pass `token_counts=True` only if you will supply `tokens_used` at every round, and pass `uncapped=True` only on that explicit yes. A rejected plan ends the run before it starts; there is nothing to record.
+
+Then implement the plan. When the stage completes, call `sdlc_iterate_record(<N>, event="stage", stage="implement", passed=True)`. When it cannot complete — the project does not build, or its tests fail in a way the implementation cannot resolve — record `passed=False` and follow the answer: `retry` means try again with what the failure showed, `escalate` means stop.
+
+### 3. Test
+
+Call `sdlc_test(<N>, iterate=True)` and execute it. Its test plan is covered by the testing strategy approved at the gate. Run the full suite; record the stage the same way as step 2 (`stage="test"`).
+
+### 4. Commit
+
+Call `sdlc_commit(iterate=True)` and execute it: atomic conventional commits on the branch itself (its **Iterate mode** section says what is waived). Record `stage="commit"`.
+
+### 5. Open the draft PR
+
+Call `sdlc_pr(<N>, iterate=True)` and execute it. This is the one push the loop makes regardless of policy: the review needs a PR. When a PR already exists, push nothing here. Record `stage="pr"`.
+
+The **push policy** governs every push after this one:
+
+- `never` — rounds review the local HEAD, so each round's metadata records `head_matches_target: false`, which is expected and recorded as expected. The `pr` stage does not run again, since it updates the description only when a push happens. The finalize pass does not push either; the summary tells the user to.
+- `each-round` — after each round's commits, `git push` (plain: the fixups are new commits), then `sdlc_pr(<N>, iterate=True)` to update the description.
+
+### 6. Round 1: review and freeze
+
+Confirm the tree is clean (the Invariants' test); if not, run step 4 again. Call `sdlc_review(pr_number=<PR>, roles=[…], iterate=True)` and execute it inline, dispatching its reviewers as it says. For the roles, call `sdlc_roles`, then `sdlc_role_scope` for each role over the PR's changed files, and pass every role whose scope is non-empty; the review defaults `subagents` to 2.
+
+Then, before any remediation, call `sdlc_iterate_freeze(<N>)` unless the recorded state already has a manifest: it hashes the guides, role documents and config in use, the issue's acceptance criteria, and every test committed at HEAD. Without it no check passes and no later round records; `Frozen at` or `Already frozen at` means the judge is frozen; any other reply escalates (`resume_step="review"`). Then call `sdlc_iterate_round(<N>, "<the Review document: path>", tokens_used=<the run's token use, only if the harness reports it — never an estimate>)` and act on its first line, which names the verdict and the next step:
+
+- `continue` → step 7;
+- `confirm` → step 8;
+- `clean` → step 9;
+- `stop: <condition>` → the run is escalated; go to step 10.
+
+Carry every `Note:` line into the summary — among them, that the token cap is not being enforced.
+
+### 7. Remediation rounds
+
+Repeat until the round tool returns something other than `continue`:
+
+1. **Remediate.** Call `sdlc_implement(<PR>, iterate=True)` and execute `implement-feedback` inline; if it returns any other skill, no review document was found: escalate with reason `unexpected-skill`. Carry in the ids on the last verdict's `Gating:` line: it walks only those, applying each one's pre-selected remediation without a per-finding approval, and reports the other Tier 1/2 findings as debt. It commits each as its own commit — a `fixup!`, or a new commit for an omission — with a `Remediates: <id>` trailer (and, for a `defect`, its `Pin:` line). **After each commit, call `sdlc_iterate_check(<N>, "<sha>")`.** `PASS` → the next finding. `ESCALATE` → the run is escalated: go to step 10 without committing anything further.
+2. **Commit the rest.** If anything is left uncommitted, call `sdlc_commit(iterate=True)`, and check each commit it makes the same way.
+3. **Push** if the policy is `each-round` (step 5).
+4. **Review.** Confirm the tree is clean (the Invariants' test), then call `sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True)` with the roles the previous round used, and execute it inline.
+5. **Decide.** Call `sdlc_iterate_round(<N>, "<the new round's path>", tokens_used=…)` and act on its first line as in step 6. It first checks any commit since the freeze that `sdlc_iterate_check` did not see; `ESCALATE` → step 10. `Remaining debt:` lists advisories that stopped gating after `advisory-gates-for-rounds`; carry them into the summary.
+
+The round tool enforces the caps: `max-rounds`; `max-attempts-per-finding` (a finding still gating after that many remediation attempts means the strategy is wrong); `stall-rounds` (no finding **closed** in that many rounds — a rejection is not progress); `advisory-gates-for-rounds`; and the `budget`. Do not second-guess a `stop`, and do not start another round to get under a cap.
+
+### 8. Batched confirmation
+
+The round tool returned `confirm`: nothing gates, but the `## Pending confirmation` ledger holds entries, or findings left the predicate on something other than a pin. Present every `Confirm:` line together, in **one** message: for each, the id, what happened (`close`, `reject`, `re-tier`, `escalated`) and the evidence from the round document. Ask the user to confirm or decline each.
+
+Record the answers with `sdlc_iterate_record(<N>, event="confirm", confirmed=[…], declined=[…])`, naming every id; an incomplete answer is refused, as is a second or one to a round that is not `confirm`:
+
+- `clean` → step 9. Only step 9's `finish` ends the run.
+- `continue` → run one more round (step 7, item 4); the endpoint passes the answers to its consolidator as `Confirmation answers:`. Then decide as usual.
+
+### 9. Finalize pass
+
+Run once, on a clean ending (or a resumed run the user chose to end). In order:
+
+1. **Strip residue** the loop left: narration comments ("now we…", "fixed per review"), debug output, dead scaffolding, unused helpers introduced by this run. Commit each removal as a `fixup!` of the commit that introduced it, and check it with `sdlc_iterate_check`.
+2. **The deferred autosquash.** Note `pre=$(git rev-parse HEAD)`, then run `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash $(git merge-base HEAD <default branch>)`; if it stops on a conflict, `git rebase --abort` and escalate (`resume_step="finalize"`). Then `git diff "$pre" HEAD` MUST print nothing, else `git reset --hard "$pre"` and escalate. Then, if the history still mixes kinds, regroup it by calling `sdlc_commit(iterate=True)` and executing its **finalize regroup** procedure — this is the finalize invocation, not a mid-loop commit. This is the only history rewrite of the run.
+3. **Run the full test suite.** A failure escalates (`resume_step="finalize"`); do not push a failing head.
+4. **Push** under `each-round` with `git push --force-with-lease`, then `sdlc_pr(<N>, iterate=True)`. Under `never`, push nothing.
+
+Then call `sdlc_iterate_record(<N>, event="finish", condition="clean")`, or the condition the user ended the run on.
+
+### 10. Summary
+
+End every run — clean, escalated or stopped — with a summary that:
+
+- **names the condition that ended the loop** first: `clean`, or the escalation's reason (`frozen-judge`, `scope`, `max-rounds`, `max-attempts-per-finding`, `stall-rounds`, `budget`, `stage-attempts`, `no remediation`, `unexpected-skill`, …) with its detail;
+- gives the rounds run, the findings closed and rejected, what the batched confirmation settled, and what remains: gating findings, advisory debt, and incidental deferrals;
+- names the PR and the head; under `never`, gives the hand-off: `git push --force-with-lease` (the finalize pass rewrote the history the PR was opened from), then `sdlc_pr <N>` to refresh the description;
+- on an escalation, says what the user must resolve and that `sdlc_iterate <N> --resume` continues the run;
+- says, on a clean ending: if you reject this result, the rules failed, not the code — the gating rules, a role, or a guide let it through. File a follow-up against the rule, role or guide rather than re-running the loop, which would converge on the same result.

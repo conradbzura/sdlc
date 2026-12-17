@@ -594,12 +594,18 @@ def _iterations(
         return []
     # A later round, `review-<N>.<k>.md`, belongs to review `<N>` and is not a
     # review of its own, so it contributes `<N>` and nothing else.
-    iterations: set[int] = set()
-    for path in directory.glob("review-*.md"):
-        match = re.fullmatch(r"review-(\d+)(?:\.\d+)?", path.stem)
-        if match:
-            iterations.add(int(match.group(1)))
-    return sorted(iterations)
+    iterations = {iteration_of(path) for path in directory.glob("review-*.md")}
+    return sorted(i for i in iterations if i is not None)
+
+
+def iteration_of(path: str | Path) -> int | None:
+    """Return the review a round document's filename belongs to, or ``None``.
+
+    ``review-<N>.md`` and ``review-<N>.<k>.md`` both belong to review
+    ``<N>``; any other name is not a review round document.
+    """
+    match = re.fullmatch(r"review-(\d+)(?:\.\d+)?\.md", Path(path).name)
+    return int(match.group(1)) if match else None
 
 
 def _latest_iteration(
@@ -1934,3 +1940,20 @@ def closing_issue(pr_number: int) -> int | None:
     """
     repo = resolve_repo()
     return _find_closing_issue(repo, pr_number)
+
+
+def fetch_issue_body(issue_number: int, repo: Repo | None = None) -> str:
+    """Return the body of issue ``issue_number`` (empty when it has none).
+
+    Resolves the target repository when ``repo`` is not given, routing to the
+    upstream when the current repo is a fork. Raises ``GhUnavailable`` when
+    ``gh`` is missing, unauthenticated, or errors.
+    """
+    repo = repo or resolve_repo()
+    body = _run_gh(
+        _with_repo(
+            ["issue", "view", str(issue_number), "--json", "body", "--jq", ".body"],
+            repo.repo_flag,
+        )
+    )
+    return body or ""
