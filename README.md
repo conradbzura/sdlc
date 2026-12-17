@@ -53,7 +53,7 @@ cd sdlc
 pip install -e .
 ```
 
-You now have eighteen tools available: the pipeline stages `sdlc_issue`, `sdlc_implement`, `sdlc_test`, `sdlc_commit`, `sdlc_pr`, and `sdlc_review`; the loop `sdlc_iterate`, with its state tools `sdlc_iterate_gate`, `sdlc_iterate_freeze`, `sdlc_iterate_check`, `sdlc_iterate_round`, and `sdlc_iterate_record`; plus the supporting tools `sdlc_review_findings`, `sdlc_understand_chat`, `sdlc_guides_for`, `sdlc_roles`, `sdlc_role_scope`, and `sdlc_role`.
+You now have twenty-one tools available: the pipeline stages `sdlc_issue`, `sdlc_implement`, `sdlc_test`, `sdlc_commit`, `sdlc_pr`, and `sdlc_review`; the loop `sdlc_iterate`, with its state tools `sdlc_iterate_gate`, `sdlc_iterate_freeze`, `sdlc_iterate_check`, `sdlc_iterate_round`, `sdlc_iterate_record`, `sdlc_iterate_origin`, `sdlc_iterate_churn`, and `sdlc_iterate_revert`; plus the supporting tools `sdlc_review_findings`, `sdlc_understand_chat`, `sdlc_guides_for`, `sdlc_roles`, `sdlc_role_scope`, and `sdlc_role`.
 
 ### End-to-End Example
 
@@ -105,7 +105,9 @@ Nothing is committed: the round files are the history. Each round says what it d
 
 **8. Or Let It Iterate**
 
-Once you trust the gates, `sdlc_iterate 42` runs steps 2 to 7 for you. It asks once, up front: you approve the plan together with the files remediations may touch, a budget (wall clock, tokens, or both) and a push policy (`never`, the default, or `each-round`). Then it implements, tests, commits, opens the draft PR and loops `sdlc_implement --review` → commit → `sdlc_review --verify` in the main thread until no gating finding remains or a cap fires — `max-rounds`, `max-attempts-per-finding`, `stall-rounds`, the budget — configured in the `iterate` section of `.sdlc/config.json`. Every remediation is its own commit with a `Remediates: <id>` trailer, and a remediation that edits a guide, a role, the config, the acceptance criteria or a pre-existing test, skips a test, weakens an assertion, adds a `noqa`, strays outside the approved files, changes a public signature or grows past `max-remediation-lines` stops the run. A stop is an escalation, not a prompt: the run writes a summary naming what stopped it, keeps its state in `.sdlc/iterate/issue-#42/state.json`, and `sdlc_iterate 42 --resume` continues it. On a clean ending it asks you to confirm, in one batch, every gated finding that was closed, rejected or re-tiered without a passing pin, and every escalated finding, then folds the fixups, runs the suite and summarises. It never merges.
+Once you trust the gates, `sdlc_iterate 42` runs steps 2 to 7 for you. It asks once, up front: you approve the plan together with the files remediations may touch, a budget (wall clock, tokens, or both) and a push policy (`never`, the default, or `each-round`). Then it implements, tests, commits, opens the draft PR and loops `sdlc_implement --review` → commit → `sdlc_review --verify` in the main thread until no gating finding remains or a cap fires — `max-rounds`, `regression-trip`, `max-attempts-per-finding`, `stall-rounds` and the budget, configured in the `iterate` section of `.sdlc/config.json`, and `displaced-problem` (inactive until findings record a nature). Every remediation is its own commit with a `Remediates: <id>` trailer, and a remediation that edits a guide, a role, the config, the acceptance criteria or a pre-existing test, skips a test, weakens an assertion, adds a `noqa`, strays outside the approved files, changes a public signature, grows past `max-remediation-lines` or undoes an earlier remediation (churn) stops the run. A stop is an escalation, not a prompt: the run writes a summary naming what stopped it, keeps its state in `.sdlc/iterate/issue-#42/state.json`, and `sdlc_iterate 42 --resume` continues it. On a clean ending it asks you to confirm, in one batch, every gated finding that was closed, rejected or re-tiered without a passing pin, and every escalated finding, then folds the fixups, runs the suite and summarises. It never merges.
+
+Each finding the loop raises after round 1 is attributed to its cause: did it already hold before the last round of fixes (`latent` — the earlier review missed it), or did a fix introduce it (`regression of <id>@<k>`, found by bisecting that round's remediation commits)? A fix that caused a regression while its own finding stayed open is reverted, two rounds of too many regressions stop the run, and a fix that undoes an earlier one escalates as churn. Everything lands in a per-review ledger, `.sdlc/reviews/issue-#42/iterate-<#>.json`: open counts by tier and origin, each remediation's hypothesis and whether it was strategy right, strategy wrong or execution poor, reverts, and the resume state.
 
 ## Project Structure
 
@@ -121,6 +123,8 @@ sdlc/
         ├── server.py               # FastMCP server, tool & resource registrations
         ├── pr_state.py             # gh wrappers and PR-state dispatch for sdlc_implement
         ├── iterate.py              # sdlc_iterate state, frozen judge, scope check, stop conditions
+        ├── attribution.py          # counterfactual origin, churn, revert planning
+        ├── ledger.py               # the per-review iterate ledger
         ├── AGENTS.md               # Technical reference for agent implementations
         ├── skills/                 # Canonical skill definitions (read by server)
         │   ├── issue.md
@@ -161,7 +165,10 @@ sdlc/
 | `sdlc_iterate_freeze` | Freeze the judge at round 1: hash the guides, roles, config, acceptance criteria and pre-existing tests |
 | `sdlc_iterate_check` | Run the frozen-judge and scope checks on one remediation commit |
 | `sdlc_iterate_round` | Fold a review round into the run and return the loop's verdict, enforcing the caps |
-| `sdlc_iterate_record` | Record a stage attempt, an escalation, the batched confirmation or the run's end |
+| `sdlc_iterate_record` | Record a stage attempt, an escalation, the batched confirmation, a remediation's hypothesis, the finalize sha mapping or the run's end |
+| `sdlc_iterate_origin` | Attribute a round's new findings: did each hold at the previous round's HEAD (`latent`), or did a remediation cause it (`regression of <id>@<k>`)? |
+| `sdlc_iterate_churn` | Check a staged remediation for reversing an earlier one before it is committed |
+| `sdlc_iterate_revert` | Revert the remediations the last round found caused a regression |
 | `sdlc_review_findings` | Return the full text of named findings from a review document — the endpoints inject the document as an outline with every finding body elided, and this fetches the ones you act on |
 | `sdlc_understand_chat` | Query the codebase knowledge graph |
 | `sdlc_roles` | List the available review roles |
