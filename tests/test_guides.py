@@ -3,18 +3,25 @@
 import json
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from sdlc.guides import (
+    ITERATE_KEYS,
     discover_guides,
     files_for_role,
     globs_for_role,
     list_roles,
+    load_config,
     load_package_default,
     load_state,
     load_user_config,
     merge_configs,
+    parse_duration,
     read_guide,
     resolve_guides,
+    user_config_path,
+    user_guides_dir,
 )
 
 
@@ -1342,6 +1349,79 @@ def test_load_state_should_merge_user_config_into_default(tmp_path, monkeypatch)
     assert state.guide_map["test"]["tests/**/*.py"] == ["pytest-patterns"]
 
 
+def test_load_config_should_merge_the_user_config_and_return_its_directory(tmp_path, monkeypatch):
+    """Test load_config returns the merged config and where the user config lives.
+
+    Given:
+        A user .sdlc/config.json setting iterate.max-rounds to 9.
+    When:
+        load_config is called.
+    Then:
+        It should return the default merged with max-rounds 9, and the
+        .sdlc directory.
+    """
+    # Arrange
+    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    (tmp_path / ".sdlc").mkdir()
+    (tmp_path / ".sdlc/config.json").write_text(json.dumps({"iterate": {"max-rounds": 9}}))
+
+    # Act
+    config, directory = load_config(tmp_path)
+
+    # Assert
+    assert config["iterate"]["max-rounds"] == 9
+    assert config["iterate"]["push"] == load_package_default()["iterate"]["push"]
+    assert directory == tmp_path / ".sdlc"
+
+
+def test_load_config_should_return_the_default_and_no_directory_without_a_user_config(
+    tmp_path, monkeypatch
+):
+    """Test load_config with no user config is the package default.
+
+    Given:
+        A working directory with no user config and no SDLC_CONFIG.
+    When:
+        load_config is called.
+    Then:
+        It should return the package default and None, and load_state should
+        carry the same config.
+    """
+    # Arrange
+    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+
+    # Act
+    config, directory = load_config(tmp_path)
+
+    # Assert
+    assert config == load_package_default()
+    assert directory is None
+    assert load_state(cwd=tmp_path).config == config
+
+
+def test_user_guides_dir_should_resolve_guides_dir_against_the_given_directory(tmp_path):
+    """Test the guides directory is resolved against the directory load_config returned.
+
+    Given:
+        A config naming guides-dir "docs/guides" and a user config directory.
+    When:
+        user_guides_dir is called with and without that directory.
+    Then:
+        It should resolve against the directory when given, and fall back
+        to the convention path otherwise.
+    """
+    # Arrange
+    config_dir = tmp_path / "conf"
+
+    # Act
+    named = user_guides_dir({"guides-dir": "docs/guides"}, tmp_path, config_dir)
+    convention = user_guides_dir({}, tmp_path, None)
+
+    # Assert
+    assert named == (config_dir / "docs/guides").resolve()
+    assert convention == (tmp_path / ".sdlc/guides").resolve()
+
+
 def test_load_state_should_discover_bundled_guides(tmp_path, monkeypatch):
     """Test the state's discovered map includes the package-bundled guides.
 
@@ -1433,3 +1513,394 @@ def test_load_state_should_honor_custom_package_dir(tmp_path, monkeypatch):
     assert state.guide_map == {"test": {"**/*.rs": ["rust"]}}
     assert ("test", "rust") in state.discovered
     assert ("test", "python") not in state.discovered
+
+
+# ---------------------------------------------------------------------------
+# The iterate section
+# ---------------------------------------------------------------------------
+
+
+def _write_user_config(tmp_path, monkeypatch, data):
+    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    sdlc_dir = tmp_path / ".sdlc"
+    sdlc_dir.mkdir()
+    (sdlc_dir / "config.json").write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [("2h", 7_200), ("90m", 5_400), ("1h30m", 5_400), ("1d", 86_400), ("45s", 45), (" 2h ", 7_200)],
+)
+def test_parse_duration_should_return_seconds(value, seconds):
+    """Test the wall-clock budget's duration syntax.
+
+    Given:
+        A duration in d, h, m and s units.
+    When:
+        parse_duration is called.
+    Then:
+        It should return its length in seconds.
+    """
+    # Act & assert
+    assert parse_duration(value) == seconds
+
+
+@pytest.mark.parametrize("value", ["", "2", "h", "2x", "30m1h", "0h", "0m0s", 7200, None])
+def test_parse_duration_should_raise_on_an_invalid_duration(value):
+    """Test an empty, zero, misordered or non-string duration is refused.
+
+    Given:
+        A value that is not a positive duration in the documented units.
+    When:
+        parse_duration is called.
+    Then:
+        It should raise ValueError: a budget of nothing is a typo, not a cap.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="invalid duration"):
+        parse_duration(value)
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    parts=st.tuples(*(st.integers(0, 99) for _ in range(4))).filter(any),
+)
+def test_parse_duration_should_sum_its_units(parts):
+    """Test any well-formed duration is the weighted sum of its units.
+
+    Given:
+        Any non-zero day, hour, minute and second counts, zero counts omitted.
+    When:
+        They are written largest unit first and parsed.
+    Then:
+        It should return days*86400 + hours*3600 + minutes*60 + seconds.
+    """
+    # Arrange
+    text = "".join(f"{n}{unit}" for n, unit in zip(parts, "dhms") if n)
+
+    # Act
+    seconds = parse_duration(text)
+
+    # Assert
+    assert seconds == parts[0] * 86_400 + parts[1] * 3_600 + parts[2] * 60 + parts[3]
+
+
+def test_load_package_default_should_ship_the_iterate_defaults():
+    """Test the shipped config carries the loop's default caps.
+
+    Given:
+        The package's config.json.
+    When:
+        load_package_default is called.
+    Then:
+        It should carry the iterate section the issue specifies, plus
+        max-stage-attempts, and validate against the iterate schema.
+    """
+    # Act
+    section = load_package_default()["iterate"]
+
+    # Assert
+    assert section == {
+        "max-rounds": 5,
+        "max-attempts-per-finding": 2,
+        "advisory-gates-for-rounds": 3,
+        "stall-rounds": 2,
+        "regression-floor": 2,
+        "regression-budget": 1.0,
+        "max-remediation-lines": 200,
+        "max-stage-attempts": 3,
+        "budget": {"wall-clock": "2h", "tokens": None},
+        "push": "never",
+    }
+    assert set(section) == ITERATE_KEYS
+
+
+def test_load_user_config_should_accept_an_iterate_section(tmp_path, monkeypatch):
+    """Test a user config with a full iterate section loads.
+
+    Given:
+        A .sdlc/config.json setting every iterate key.
+    When:
+        load_user_config is called.
+    Then:
+        It should return the section unchanged.
+    """
+    # Arrange
+    section = {
+        "max-rounds": 3,
+        "max-attempts-per-finding": 1,
+        "advisory-gates-for-rounds": 2,
+        "stall-rounds": 1,
+        "regression-floor": 4,
+        "regression-budget": 0,
+        "max-remediation-lines": 50,
+        "max-stage-attempts": 2,
+        "budget": {"wall-clock": "30m", "tokens": 100_000},
+        "push": "each-round",
+    }
+    _write_user_config(tmp_path, monkeypatch, {"iterate": section})
+
+    # Act
+    config, _ = load_user_config(tmp_path)
+
+    # Assert
+    assert config == {"iterate": section}
+
+
+@pytest.mark.parametrize(
+    ("section", "match"),
+    [
+        ([], "'iterate' must be an object"),
+        ({"max-round": 3}, "unknown keys: \\['max-round'\\]"),
+        ({"max-rounds": 0}, "'iterate.max-rounds' must be a positive integer"),
+        ({"stall-rounds": True}, "'iterate.stall-rounds' must be a positive integer"),
+        ({"max-remediation-lines": 1.5}, "'iterate.max-remediation-lines' must be"),
+        ({"regression-budget": -0.5}, "regression-budget' must be a non-negative number"),
+        ({"regression-budget": False}, "regression-budget' must be a non-negative number"),
+        ({"push": "always"}, "'iterate.push' must be one of"),
+        ({"budget": "2h"}, "'iterate.budget' must be an object"),
+        ({"budget": {"time": "2h"}}, "'iterate.budget' has unknown keys"),
+        ({"budget": {"wall-clock": "soon"}}, "iterate.budget.wall-clock"),
+        ({"budget": {"tokens": 0}}, "'iterate.budget.tokens' must be a positive integer or null"),
+    ],
+)
+def test_load_user_config_should_raise_on_a_malformed_iterate_section(
+    tmp_path, monkeypatch, section, match
+):
+    """Test each malformed iterate value is rejected at load, naming the key.
+
+    Given:
+        An iterate section that is not an object, carries an unknown key at
+        either level, or has a value of the wrong type or range.
+    When:
+        load_user_config is called.
+    Then:
+        It should raise ValueError naming the offending key.
+    """
+    # Arrange
+    _write_user_config(tmp_path, monkeypatch, {"iterate": section})
+
+    # Act & assert
+    with pytest.raises(ValueError, match=match):
+        load_user_config(tmp_path)
+
+
+def test_load_user_config_should_accept_null_budget_caps(tmp_path, monkeypatch):
+    """Test either budget cap may be null.
+
+    Given:
+        An iterate budget whose wall-clock and tokens are both null.
+    When:
+        load_user_config is called.
+    Then:
+        It should load; the uncapped refusal belongs to the gate, not the config.
+    """
+    # Arrange
+    _write_user_config(
+        tmp_path, monkeypatch, {"iterate": {"budget": {"wall-clock": None, "tokens": None}}}
+    )
+
+    # Act
+    config, _ = load_user_config(tmp_path)
+
+    # Assert
+    assert config["iterate"]["budget"] == {"wall-clock": None, "tokens": None}
+
+
+def test_load_user_config_should_still_reject_unknown_top_level_keys_beside_iterate(
+    tmp_path, monkeypatch
+):
+    """Test allowing iterate did not loosen the top-level check.
+
+    Given:
+        A config with a valid iterate section and an unknown top-level key.
+    When:
+        load_user_config is called.
+    Then:
+        It should raise ValueError naming the unknown key.
+    """
+    # Arrange
+    _write_user_config(tmp_path, monkeypatch, {"iterate": {}, "iterates": {}})
+
+    # Act & assert
+    with pytest.raises(ValueError, match="iterates"):
+        load_user_config(tmp_path)
+
+
+def test_user_config_path_should_honour_sdlc_config(tmp_path, monkeypatch):
+    """Test $SDLC_CONFIG names the user config wherever it points.
+
+    Given:
+        SDLC_CONFIG set to a path outside the working directory.
+    When:
+        user_config_path is called.
+    Then:
+        It should return that path.
+    """
+    # Arrange
+    target = tmp_path / "elsewhere/sdlc.json"
+    monkeypatch.setenv("SDLC_CONFIG", str(target))
+
+    # Act
+    path = user_config_path(tmp_path / "work")
+
+    # Assert
+    assert path == target
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_user_config_path_should_return_the_convention_path(tmp_path, monkeypatch, present):
+    """Test the convention path is returned whether or not a file is there.
+
+    Given:
+        No SDLC_CONFIG, and a working directory with or without
+        .sdlc/config.json.
+    When:
+        user_config_path is called.
+    Then:
+        It should return <cwd>/.sdlc/config.json either way.
+    """
+    # Arrange
+    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    if present:
+        (tmp_path / ".sdlc").mkdir()
+        (tmp_path / ".sdlc/config.json").write_text("{}\n")
+
+    # Act
+    path = user_config_path(tmp_path)
+
+    # Assert
+    assert path == tmp_path / ".sdlc" / "config.json"
+
+
+def test_merge_configs_should_merge_iterate_key_by_key():
+    """Test a user iterate key replaces only the default's same key.
+
+    Given:
+        The package default and a user config setting max-rounds and push.
+    When:
+        merge_configs is called.
+    Then:
+        It should take those two from the user and keep every other default.
+    """
+    # Arrange
+    default = load_package_default()
+
+    # Act
+    merged = merge_configs(default, {"iterate": {"max-rounds": 9, "push": "each-round"}})
+
+    # Assert
+    expected = dict(default["iterate"], **{"max-rounds": 9, "push": "each-round"})
+    assert merged["iterate"] == expected
+
+
+def test_merge_configs_should_merge_the_budget_one_level_down():
+    """Test setting one budget cap keeps the other default.
+
+    Given:
+        The package default and a user config setting only budget.tokens.
+    When:
+        merge_configs is called.
+    Then:
+        It should keep the default wall-clock beside the user's tokens, and
+        leave the default config unmutated.
+    """
+    # Arrange
+    default = load_package_default()
+
+    # Act
+    merged = merge_configs(default, {"iterate": {"budget": {"tokens": 5_000}}})
+
+    # Assert
+    assert merged["iterate"]["budget"] == {"wall-clock": "2h", "tokens": 5_000}
+    assert default["iterate"]["budget"] == {"wall-clock": "2h", "tokens": None}
+
+
+_ITERATE_USER_SECTIONS = st.fixed_dictionaries(
+    {},
+    optional={
+        "max-rounds": st.integers(min_value=1, max_value=50),
+        "stall-rounds": st.integers(min_value=1, max_value=50),
+        "max-remediation-lines": st.integers(min_value=1, max_value=5_000),
+        "push": st.sampled_from(["never", "each-round"]),
+        "budget": st.fixed_dictionaries(
+            {},
+            optional={
+                "wall-clock": st.sampled_from(["30m", "2h", None]),
+                "tokens": st.none() | st.integers(min_value=1, max_value=10**7),
+            },
+        ),
+    },
+)
+
+
+@settings(max_examples=100, deadline=None)
+@given(section=_ITERATE_USER_SECTIONS)
+def test_merge_configs_should_let_every_user_iterate_key_win(section):
+    """Test the iterate merge over any subset of keys and budget caps.
+
+    Given:
+        The package default and a user iterate section holding any subset of
+        top-level iterate keys and of the budget's two caps, with any valid
+        values.
+    When:
+        merge_configs is called.
+    Then:
+        Every user key (and budget cap) should win, every default key the
+        user did not mention should survive, and the default should be left
+        unmutated.
+    """
+    # Arrange
+    default = load_package_default()
+    before = json.loads(json.dumps(default))
+
+    # Act
+    merged = merge_configs(default, {"iterate": section})["iterate"]
+
+    # Assert
+    for key, value in default["iterate"].items():
+        if key == "budget":
+            assert merged["budget"] == dict(value, **section.get("budget", {}))
+        else:
+            assert merged[key] == section.get(key, value)
+    assert set(merged) == set(default["iterate"]) | set(section)
+    assert default == before
+
+
+def test_merge_configs_should_add_iterate_when_the_default_lacks_it():
+    """Test a user iterate section lands even on a default without one.
+
+    Given:
+        A default with no iterate section and a user config with one.
+    When:
+        merge_configs is called.
+    Then:
+        It should carry the user's section.
+    """
+    # Act
+    merged = merge_configs({"guide-map": {}}, {"iterate": {"budget": {"tokens": 1}}})
+
+    # Assert
+    assert merged["iterate"] == {"budget": {"tokens": 1}}
+
+
+def test_load_state_should_merge_a_user_iterate_section(tmp_path, monkeypatch):
+    """Test the server's config carries the user's caps over the defaults.
+
+    Given:
+        A user config setting iterate.stall-rounds.
+    When:
+        load_state is called from that directory.
+    Then:
+        Its merged config should carry the user's stall-rounds and the
+        default max-rounds.
+    """
+    # Arrange
+    _write_user_config(tmp_path, monkeypatch, {"iterate": {"stall-rounds": 4}})
+
+    # Act
+    state = load_state(cwd=tmp_path)
+
+    # Assert
+    assert state.config["iterate"]["stall-rounds"] == 4
+    assert state.config["iterate"]["max-rounds"] == 5

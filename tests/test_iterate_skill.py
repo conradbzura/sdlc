@@ -1,0 +1,1171 @@
+"""Pin the rules the `sdlc_iterate` loop's skills must state.
+
+The loop is an instruction document plus a few state tools, so the skill's
+prose is its contract: an agent running it has no way to discover a rule the
+text omits. These tests assert the rules the issue requires — the main-thread
+execution model, the one up-front gate, the commit discipline, the escalation
+list, the finalize pass and the summary — and that each stage skill's waivers
+are fenced so they reach only a loop's call.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS = ROOT / "src/sdlc/skills"
+ITERATE = SKILLS / "iterate.md"
+AGENTS = ROOT / "src/sdlc/AGENTS.md"
+README = ROOT / "README.md"
+
+# The stage skills whose approval rules the loop waives.
+WAIVING_SKILLS = ["implement", "implement-feedback", "test", "commit", "pr"]
+
+
+def _text() -> str:
+    return ITERATE.read_text()
+
+
+def _section(text: str, heading: str) -> str:
+    """Return the body of the section introduced by `heading`, to the next of its level."""
+    start = text.index(heading)
+    level = "\n" + heading.split(" ", 1)[0] + " "
+    nxt = text.find(level, start + len(heading))
+    return text[start : nxt if nxt != -1 else len(text)]
+
+
+def _waiver(name: str) -> tuple[str, str]:
+    """Return ``(fenced Iterate mode span, the rest of the skill)`` for a stage skill."""
+    text = (SKILLS / f"{name}.md").read_text()
+    start = text.index("<!-- iterate:begin -->\n## Iterate mode")
+    end = text.index("<!-- iterate:end -->", start)
+    return text[start:end], text[:start] + text[end:]
+
+
+# ---------------------------------------------------------------------------
+# Execution model
+# ---------------------------------------------------------------------------
+
+
+def test_iterate_skill_should_run_in_the_main_thread():
+    """Test the loop runs inline and never hands a stage to a subagent.
+
+    Given:
+        The review stage must dispatch its own reviewers and keep phase 1
+        blind by messaging each one twice.
+    When:
+        The execution model is read.
+    Then:
+        It should require the main thread, forbid any stage's Subagent
+        Execution brief, say why, and forbid reimplementing a stage.
+    """
+    # Arrange
+    model = _section(_text(), "## Execution model")
+
+    # Act & assert
+    assert "MUST run in the **main thread**" in model
+    assert "MUST NOT use any stage's \"Subagent Execution\" brief" in model
+    assert "`SendMessage`" in model
+    assert "MUST NOT reimplement a stage" in model
+
+
+def test_iterate_skill_should_declare_no_subagent_support():
+    """Test the skill's own front matter rules out running it in a subagent.
+
+    Given:
+        The skill's front matter.
+    When:
+        Its subagent support is read.
+    Then:
+        It should be none.
+    """
+    # Act & assert
+    assert re.search(r"^subagent:\n  support: none$", _text(), re.MULTILINE)
+
+
+def test_iterate_skill_should_call_every_stage_in_iterate_mode():
+    """Test each stage is invoked with the flag that injects its waivers.
+
+    Given:
+        The workflow.
+    When:
+        Its stage calls are read.
+    Then:
+        Each of implement, test, commit, pr and review should be called with
+        iterate=True.
+    """
+    # Arrange
+    text = _text()
+
+    # Act & assert
+    for call in (
+        "sdlc_implement(<N>, iterate=True)",
+        "sdlc_test(<N>, iterate=True)",
+        "sdlc_commit(iterate=True)",
+        "sdlc_pr(<N>, iterate=True)",
+        "sdlc_review(pr_number=<PR>, roles=[…], iterate=True)",
+        "sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True)",
+    ):
+        assert call in text, call
+
+
+# ---------------------------------------------------------------------------
+# The up-front gate
+# ---------------------------------------------------------------------------
+
+
+def test_iterate_skill_should_ask_for_one_up_front_approval_of_the_plans_terms():
+    """Test the gate approves the plan's terms together.
+
+    Given:
+        The implement step.
+    When:
+        Its gate is read.
+    Then:
+        It should name the approved file set, the testing strategy, an
+        existing branch, the iteration budget and the push policy as one
+        answer, record them with sdlc_iterate_gate before any code, and allow
+        uncapped only on an explicit yes.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+
+    # Act & assert
+    assert "**one up-front gate**" in step
+    assert "the **approved file set**" in step
+    assert "the **testing strategy**" in step
+    assert "an **existing branch**" in step
+    assert "the **iteration budget**" in step
+    assert "the **push policy**" in step
+    assert "for approval in the same answer" in step
+    assert "before writing any code" in step
+    assert "pass `uncapped=True` only on that explicit yes" in step
+
+
+def test_iterate_skill_should_ask_the_user_only_at_the_gate_and_the_confirmation():
+    """Test nothing else stops for the user: it escalates instead.
+
+    Given:
+        The invariants.
+    When:
+        The approval rule is read.
+    Then:
+        It should stop for the user at exactly two points, the gate and the
+        batched confirmation, and make every other stop an escalation.
+    """
+    # Arrange
+    invariants = _section(_text(), "## Invariants")
+
+    # Act & assert
+    rule = next(line for line in invariants.splitlines() if "exactly two points" in line)
+    assert "MUST stop for the user" in rule
+    assert "up-front gate (step 2)" in rule
+    assert "batched confirmation (step 8)" in rule
+    assert "**escalation**" in rule
+
+
+# ---------------------------------------------------------------------------
+# Commit discipline and committed state
+# ---------------------------------------------------------------------------
+
+
+def test_iterate_skill_should_keep_every_remediation_a_separate_trailered_commit():
+    """Test remediations stay separate commits until the finalize pass.
+
+    Given:
+        Attribution reads each remediation's sha.
+    When:
+        The invariants are read.
+    Then:
+        They should require one commit per remediation with a Remediates
+        trailer, a check after each, and no amend, rebase, squash or force
+        push before the finalize pass.
+    """
+    # Arrange
+    invariants = _section(_text(), "## Invariants")
+
+    # Act & assert
+    assert "`Remediates: <id>[, <id>…]` trailer" in invariants
+    assert any(
+        "`sdlc_iterate_check`" in bullet and "MUST" in bullet
+        for bullet in invariants.split("\n- ")
+    )
+    assert "MUST NOT amend, rebase, squash or force-push before the finalize pass" in invariants
+
+
+def test_iterate_skill_should_autosquash_only_in_the_finalize_pass():
+    """Test the deferred autosquash appears once, in step 9.
+
+    Given:
+        The whole skill.
+    When:
+        Its autosquash commands are found.
+    Then:
+        There should be exactly one, inside the finalize pass, described as
+        the run's only history rewrite.
+    """
+    # Arrange
+    text = _text()
+    finalize = _section(text, "### 9. Finalize pass")
+
+    # Act & assert
+    assert text.count("--autosquash") == 1
+    assert "--autosquash" in finalize
+    assert "only history rewrite" in finalize
+
+
+def test_iterate_skill_should_review_committed_state_only():
+    """Test every round reviews a clean tree.
+
+    Given:
+        The invariants and the round-1 step.
+    When:
+        They are read.
+    Then:
+        They should require a clean tree at every review by the review's own
+        pathspec, so the loop and the review agree on what clean means, and
+        both clean checks should refer to it.
+    """
+    # Arrange
+    text = _text()
+
+    # Act & assert
+    assert "the working tree MUST be clean at every review, by the review's own test" in text
+    assert '`git status --porcelain -- ":(exclude,top)$(git rev-parse --show-prefix).sdlc/reviews"`' in text
+    assert "':!.sdlc'" not in text
+    assert "Confirm the tree is clean (the Invariants' test)" in _section(text, "### 6. Round 1")
+    assert "Confirm the tree is clean (the Invariants' test)" in _section(text, "### 7. Remediation rounds")
+
+
+def test_iterate_skill_should_state_both_push_policies_and_never_merge():
+    """Test the push policy decides every push after the PR opens, and nothing merges.
+
+    Given:
+        The PR step and the invariants.
+    When:
+        They are read.
+    Then:
+        They should describe never (head mismatch expected, no pr re-run) and
+        each-round, and forbid merging or marking the PR ready.
+    """
+    # Arrange
+    text = _text()
+    step = _section(text, "### 5. Open the draft PR")
+
+    # Act & assert
+    assert "`never` — rounds review the local HEAD" in step
+    assert "`head_matches_target: false`, which is expected and recorded as expected" in step
+    assert "The `pr` stage does not run again" in step
+    assert "`each-round` — after each round's commits, `git push`" in step
+    assert "MUST NOT merge the PR or mark it ready for review" in text
+
+
+def test_iterate_skill_should_freeze_the_judge_before_any_remediation():
+    """Test round 1 freezes the judge's inputs, which then stay read-only.
+
+    Given:
+        The round-1 step and the invariants.
+    When:
+        They are read.
+    Then:
+        The freeze should run before any remediation, and the frozen inputs
+        should be named as not editable.
+    """
+    # Arrange
+    text = _text()
+    step = _section(text, "### 6. Round 1: review and freeze")
+
+    # Act & assert
+    assert "before any remediation, call `sdlc_iterate_freeze(<N>)`" in step
+    rule = next(line for line in text.splitlines() if "MUST NOT edit a frozen input" in line)
+    for item in ("guides", "role documents", "`.sdlc/config.json`", "acceptance criteria", "test", "fixture", "helper", "`conftest.py`"):
+        assert item in rule, item
+
+
+# ---------------------------------------------------------------------------
+# Escalation, termination and the finalize pass
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [
+        "a finding has no pre-selected `[x]` remediation, or only `Other`;",
+        "a stage returns another skill than the one the loop expects (`unexpected-skill`",
+        "`sdlc_iterate_check` or `sdlc_iterate_round` returns `ESCALATE`",
+        "`sdlc_iterate_round` returns `stop: <condition>`;",
+        "`sdlc_iterate_record(event=\"stage\")` returns `escalate`",
+    ],
+)
+def test_iterate_skill_should_list_each_escalation_trigger(trigger):
+    """Test each condition the issue says escalates is in the escalation list.
+
+    Given:
+        The Escalation section.
+    When:
+        Its list is read.
+    Then:
+        It should name the trigger.
+    """
+    # Act & assert
+    assert trigger in _section(_text(), "## Escalation")
+
+
+def test_iterate_skill_should_end_an_escalated_run_resumably_without_finalizing():
+    """Test an escalation stops the run, keeps its shas and points at --resume.
+
+    Given:
+        The Escalation section.
+    When:
+        It is read.
+    Then:
+        It should say an escalation ends the run rather than blocking, that
+        `--resume` continues it, and that it does not finalize.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act & assert
+    assert "An escalation ends the run; it does not block waiting for an answer." in section
+    assert "`sdlc_iterate <N> --resume`" in section
+    assert "**Escalation does not finalize.**" in section
+
+
+def test_iterate_skill_should_map_every_resume_step():
+    """Test every resume step a tool records maps back to a workflow step.
+
+    Given:
+        The resume steps the tools record: the stage names, remediate, the
+        remediation check, confirm and finalize.
+    When:
+        The resume mapping is read.
+    Then:
+        Each should be mapped.
+    """
+    # Arrange
+    start = _section(_text(), "### 1. Start or resume")
+
+    # Act & assert
+    for step in ("implement", "test", "commit", "pr", "review", "remediate", "confirm", "finalize"):
+        assert f"`{step}` →" in start, step
+    assert "`remediation-check <sha>` →" in start
+
+
+def test_iterate_skill_should_batch_the_confirmation_into_one_message():
+    """Test the batched confirmation asks once, for every entry together.
+
+    Given:
+        Step 8.
+    When:
+        It is read.
+    Then:
+        It should present every Confirm line in one message and record the
+        answers through the confirm event.
+    """
+    # Arrange
+    step = _section(_text(), "### 8. Batched confirmation")
+
+    # Act & assert
+    assert "in **one** message" in step
+    assert 'sdlc_iterate_record(<N>, event="confirm", confirmed=[…], declined=[…])' in step
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "1. **Strip residue**",
+        "2. **The deferred autosquash.**",
+        "3. **Run the full test suite.**",
+        "4. **Push**",
+    ],
+)
+def test_iterate_skill_should_finalize_in_four_steps(item):
+    """Test the finalize pass strips residue, autosquashes, tests and pushes.
+
+    Given:
+        Step 9.
+    When:
+        Its list is read.
+    Then:
+        It should carry the item.
+    """
+    # Act & assert
+    assert item in _section(_text(), "### 9. Finalize pass")
+
+
+def test_iterate_skill_should_regroup_through_the_commit_skill_in_iterate_mode():
+    """Test the finalize regroup reaches commit.md's waivers through its endpoint.
+
+    Given:
+        Step 9's autosquash item, which regroups a history that mixes kinds.
+    When:
+        It is read.
+    Then:
+        It should call sdlc_commit(iterate=True), so the regroup does not stop
+        for commit.md's approvals, and name commit.md's finalize regroup
+        procedure so the skill knows which path it is on.
+    """
+    # Arrange
+    step = _section(_text(), "### 9. Finalize pass")
+    item = step[step.index("2. **The deferred autosquash.**") : step.index("3. **Run the full test suite.**")]
+
+    # Act & assert
+    assert "`sdlc_commit(iterate=True)`" in item
+    assert "**finalize regroup**" in item
+
+
+def test_iterate_skill_should_say_a_resume_refreshes_the_caps():
+    """Test step 1 tells the agent how a cap stop is resolved.
+
+    Given:
+        Step 1.
+    When:
+        It is read.
+    Then:
+        It should say a resume re-reads the config's caps from disk and keeps
+        the recorded rounds and attempts.
+    """
+    # Arrange
+    step = _section(_text(), "### 1. Start or resume")
+
+    # Act & assert
+    assert "A resume re-reads the config's caps from disk and keeps the recorded rounds and attempts" in step
+
+
+def test_iterate_skill_should_escalate_when_a_state_tool_refuses():
+    """Test a refused or failed state tool still leaves a step to resume from.
+
+    Given:
+        The Escalation section.
+    When:
+        It is read.
+    Then:
+        It should make any reply other than a tool's success shape an
+        escalation recorded with the tool's message and a resume-map step,
+        naming each success shape — `Already frozen at` among them — and
+        step 6 should treat either freeze reply as frozen and escalate any
+        other.
+    """
+    # Arrange
+    text = _text()
+    section = _section(text, "## Escalation")
+    step = _section(text, "### 6. Round 1")
+
+    # Act & assert
+    assert "other than its success shape" in section
+    assert "the tool's message as the detail" in section
+    assert "resume-map" in section and "`resume_step`" in section
+    shapes = ("Gate recorded", "Frozen at", "Already frozen at", "PASS", "ok", "retry", "escalated", "clean", "continue", "finished")
+    for shape in shapes:
+        assert f"`{shape}`" in section, shape
+    assert "`Frozen at` or `Already frozen at`" in step
+    assert "unless the recorded state already has a manifest" in step
+
+
+def test_iterate_skill_should_not_re_record_an_escalation_a_tool_recorded():
+    """Test the stage event's own escalation is in the self-recorded exception.
+
+    Given:
+        The Escalation section.
+    When:
+        Its exception for replies a tool recorded itself is read.
+    Then:
+        It should name `ESCALATE`, `stop:` and the stage event's `escalate`,
+        and the parenthetical should credit the stage tool too.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+    exception = section[section.index("unless the tool recorded it itself") :]
+
+    # Act & assert
+    assert "`ESCALATE`" in exception.split(")")[0]
+    assert "`stop:`" in exception.split(")")[0]
+    assert "stage event's `escalate`" in exception.split(")")[0]
+    assert "the check, round and stage tools record their own" in section
+
+
+def test_iterate_skill_should_retry_a_correctable_refusal_once():
+    """Test argument refusals and gate refusals do not end the run outright.
+
+    Given:
+        The Escalation section.
+    When:
+        Its exceptions are read.
+    Then:
+        It should retry an argument refusal once before escalating, and
+        resolve a `Gate not recorded:` reply inside the gate without
+        recording it.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act & assert
+    assert "`… needs …`" in section
+    assert "retried once" in section
+    assert "`Gate not recorded:`" in section
+    assert "not recorded" in section.split("`Gate not recorded:`", 1)[1]
+
+
+def test_iterate_skill_should_abort_a_conflicted_autosquash():
+    """Test the deferred autosquash captures its head and escapes a conflict.
+
+    Given:
+        Step 9's autosquash item.
+    When:
+        It is read.
+    Then:
+        It should note the head before the rebase, abort and escalate on a
+        conflict, and reset to that head when the trees differ.
+    """
+    # Arrange
+    finalize = _section(_text(), "### 9. Finalize pass")
+
+    # Act & assert
+    assert "`pre=$(git rev-parse HEAD)`" in finalize
+    assert "`git rebase --abort`" in finalize
+    assert '`git diff "$pre" HEAD`' in finalize
+    assert '`git reset --hard "$pre"`' in finalize
+
+
+def test_iterate_skill_should_remediate_only_the_gating_findings():
+    """Test step 7.1 limits the walk to the verdict's gating ids.
+
+    Given:
+        Step 7's remediation item.
+    When:
+        It is read.
+    Then:
+        It should carry in the `Gating:` ids, report the other findings as
+        debt, and allow a new commit for an omission.
+    """
+    # Arrange
+    step = _section(_text(), "### 7. Remediation rounds")
+
+    # Act & assert
+    assert "`Gating:` line" in step
+    assert "as debt" in step
+    assert "a new commit for an omission" in step
+
+
+def test_iterate_skill_should_escalate_when_remediation_finds_no_review_document():
+    """Test step 7.1 says what a non-feedback result means.
+
+    Given:
+        Step 7.
+    When:
+        Its remediate item is read.
+    Then:
+        It should escalate with `unexpected-skill` when implement returns any
+        skill other than implement-feedback.
+    """
+    # Arrange
+    step = _section(_text(), "### 7. Remediation rounds")
+
+    # Act & assert
+    assert "if it returns any other skill" in step
+    assert "escalate with reason `unexpected-skill`" in step
+
+
+def test_iterate_skill_should_name_every_id_in_the_confirmation():
+    """Test step 8 says an incomplete answer is refused.
+
+    Given:
+        Step 8.
+    When:
+        It is read.
+    Then:
+        It should say to name every id and that an incomplete answer is refused.
+    """
+    # Arrange
+    step = _section(_text(), "### 8. Batched confirmation")
+
+    # Act & assert
+    assert "naming every id; an incomplete answer is refused" in step
+
+
+def test_iterate_skill_should_make_a_tokens_only_budget_without_counts_uncapped():
+    """Test the gate treats an unenforceable token cap as no cap.
+
+    Given:
+        Step 2.
+    When:
+        It is read.
+    Then:
+        It should say a token cap needs token counts, and pass token_counts
+        to the gate.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+
+    # Act & assert
+    assert "a budget whose only cap is tokens is then uncapped" in step
+    assert "token_counts=" in step
+
+
+def test_iterate_skill_should_summarise_the_ending_condition_and_the_rules_prompt():
+    """Test the summary names what ended the loop and blames the rules on rejection.
+
+    Given:
+        Step 10.
+    When:
+        It is read.
+    Then:
+        It should name the ending condition first and, on a clean ending,
+        prompt the user to file a rule, role or guide follow-up rather than
+        re-run the loop.
+    """
+    # Arrange
+    step = _section(_text(), "### 10. Summary")
+
+    # Act & assert
+    assert "**names the condition that ended the loop** first" in step
+    assert "`unexpected-skill`" in step
+    assert "the rules failed, not the code" in step
+    assert "File a follow-up against the rule, role or guide rather than re-running the loop" in step
+
+
+# ---------------------------------------------------------------------------
+# The stage skills' waivers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", WAIVING_SKILLS)
+def test_stage_skill_should_fence_its_iterate_mode_section(name):
+    """Test each stage's waivers sit inside one iterate fence.
+
+    Given:
+        A stage skill the loop calls.
+    When:
+        Its source is read.
+    Then:
+        It should hold exactly one Iterate mode section, inside an iterate
+        fence, saying exactly which rules it waives when the directive is
+        present.
+    """
+    # Arrange
+    text = (SKILLS / f"{name}.md").read_text()
+
+    # Act
+    section, _ = _waiver(name)
+
+    # Assert
+    assert text.count("## Iterate mode") == 1
+    assert "When an `Iterate mode:` directive is present" in section
+    assert "exactly these rules are waived" in section
+
+
+@pytest.mark.parametrize("name", WAIVING_SKILLS)
+def test_stage_skill_should_waive_only_rules_it_states(name):
+    """Test every rule a waiver quotes is a rule the skill actually states.
+
+    Given:
+        A stage skill's Iterate mode section, whose bold spans quote the rules
+        it waives.
+    When:
+        Each quoted rule is looked up in the rest of the skill.
+    Then:
+        It should be found verbatim: a waiver of a rule the skill does not
+        state names nothing, and a paraphrase would leave the real rule
+        standing.
+    """
+    # Arrange
+    section, rest = _waiver(name)
+    quoted = [q for bold in re.findall(r"\*\*(.+?)\*\*", section) for q in re.findall(r'"(.+?)"', bold)]
+
+    # Act & assert
+    assert quoted, "the section quotes no rule"
+    for rule in quoted:
+        assert rule in rest, rule
+
+
+def test_implement_skill_should_keep_the_planning_approval_as_the_gate():
+    """Test the implement waiver leaves the plan approval standing.
+
+    Given:
+        The implement skill's Iterate mode section.
+    When:
+        It is read.
+    Then:
+        It should say the planning-phase approval is not waived and must
+        carry the approved file set, testing strategy, budget and push
+        policy.
+    """
+    # Arrange
+    section, _ = _waiver("implement")
+
+    # Act & assert
+    assert "The planning-phase approval is **not** waived" in section
+    for term in ("the approved file set", "the testing strategy", "the iteration budget", "the push policy"):
+        assert term in section, term
+
+
+def test_implement_feedback_skill_should_escalate_a_finding_without_a_selection():
+    """Test the feedback waiver applies only a pre-selected remediation.
+
+    Given:
+        The implement-feedback skill's Iterate mode section.
+    When:
+        It is read.
+    Then:
+        It should walk only the gating findings, applying each `[x]`
+        remediation without asking and reporting the rest as debt, escalate
+        a gating finding with none or only Other, and commit each
+        remediation with a Remediates trailer.
+    """
+    # Arrange
+    section, _ = _waiver("implement-feedback")
+
+    # Act & assert
+    assert "`Gating:` line" in section
+    assert "pre-selected `[x]` remediation without asking" in section
+    assert "as debt" in section
+    assert "A gating finding with no `[x]`, or with only `Other` checked, is not applied: escalate." in section
+    assert '--trailer "Remediates: <id>"' in section
+
+
+def test_implement_feedback_skill_should_commit_an_omission_without_a_fixup():
+    """Test the iterate commit command has a form for an omission finding.
+
+    Given:
+        The implement-feedback skill's Iterate mode section.
+    When:
+        Its commit commands are read.
+    Then:
+        It should give the `--fixup` form for a finding with an owning
+        commit and an ordinary `git commit -m` form, with the Remediates
+        trailer, for an omission.
+    """
+    # Arrange
+    section, _ = _waiver("implement-feedback")
+    omission = section[section.index("for an omission") :]
+
+    # Act & assert
+    assert "git commit --fixup=<sha>" in section
+    assert 'git commit -m "<type>: <subject>"' in omission
+    assert '--trailer "Remediates: <id>"' in omission.split("never a `--fixup`")[0]
+
+
+def test_test_skill_should_pass_a_guideless_change_the_strategy_left_untested():
+    """Test the test-guide stop yields to an approved no-tests strategy.
+
+    Given:
+        The test skill's Iterate mode section.
+    When:
+        It is read.
+    Then:
+        It should waive the no-test-guide stop only when the approved
+        testing strategy says no tests, passing the stage, and escalate
+        otherwise.
+    """
+    # Arrange
+    section, _ = _waiver("test")
+    bullet = section[section.index("**The test-guide stop**") :]
+
+    # Act & assert
+    assert "approved testing strategy says the change needs no tests" in bullet
+    assert "records the stage as passed" in bullet
+    assert "Otherwise it escalates" in bullet
+
+
+def test_commit_skill_should_forbid_rewriting_history_in_iterate_mode():
+    """Test the commit waiver keeps fixups separate until the finalize pass.
+
+    Given:
+        The commit skill's Iterate mode section.
+    When:
+        It is read.
+    Then:
+        It should forbid amend, squash, rebase and autosquash.
+    """
+    # Arrange
+    section, _ = _waiver("commit")
+
+    # Act & assert
+    assert "MUST NOT amend, squash, rebase or autosquash" in section
+
+
+def test_commit_skill_should_except_the_finalize_regroup_from_its_waivers():
+    """Test the finalize regroup can be performed as the iterate skill asks.
+
+    Given:
+        The commit skill's Iterate mode section, which otherwise waives the
+        staging branch and bans rewriting history.
+    When:
+        It is read.
+    Then:
+        It should name the finalize regroup as the exception, give its
+        procedure over a clean tree — a mixed intent-to-add reset of a
+        staging branch onto the merge-base, steps 3–6 as written, a clean
+        and tree-equality check and a hard reset of the working branch —
+        and waive only the approval prompts.
+    """
+    # Arrange
+    section, _ = _waiver("commit")
+
+    # Act & assert
+    assert "**The finalize regroup is the exception.**" in section
+    assert "the amend and rebase ban does not apply" in section
+    assert "git checkout -b {branch}-staging" in section
+    assert 'git reset -N "$(git merge-base HEAD <default branch>)"' in section
+    assert "git reset --soft" not in section
+    assert "Step 1's clean-tree stop does not apply" in section
+    assert "`git diff --cached` in place of `git diff HEAD`" not in section
+    assert "`git status --porcelain`" in section
+    assert '`git diff "$orig" HEAD`' in section
+    assert "git reset --hard {branch}-staging" in section
+    assert "Only the approval prompts" in section
+
+
+def test_commit_skill_should_state_the_remediates_trailer_outside_any_fence():
+    """Test the Remediates trailer is a footer rule every commit run can read.
+
+    Given:
+        The commit skill's footer rules.
+    When:
+        The trailer rule is looked up.
+    Then:
+        It should be outside the iterate fence and say finding ids are not
+        the forbidden issue references.
+    """
+    # Arrange
+    _, rest = _waiver("commit")
+
+    # Act
+    rule = next(line for line in rest.splitlines() if "`Remediates: <id>[, <id>…]` trailer" in line)
+
+    # Assert
+    assert rule.startswith("- A commit that remediates review findings MUST carry")
+    assert "final trailer block" in rule
+    assert "Finding ids are not issue references" in rule
+
+
+def test_pr_skill_should_keep_the_pr_a_draft_in_iterate_mode():
+    """Test the pr waiver does not reach the ready or push rules.
+
+    Given:
+        The pr skill's Iterate mode section.
+    When:
+        It is read.
+    Then:
+        It should keep the PR a draft and defer pushes to the push policy.
+    """
+    # Arrange
+    section, _ = _waiver("pr")
+
+    # Act & assert
+    assert "The PR is still a draft and is never marked ready." in section
+    assert "Push only when the loop's push policy allows it" in section
+
+
+def test_review_skill_should_fence_the_clean_tree_rule():
+    """Test the review's iterate rules are fenced so ordinary reviews never see them.
+
+    Given:
+        The review skill's source.
+    When:
+        The clean-tree rule and the hand-back are located.
+    Then:
+        Each should sit inside an iterate fence.
+    """
+    # Arrange
+    text = (SKILLS / "review.md").read_text()
+    spans = re.findall(r"<!-- iterate:begin -->\n(.*?)<!-- iterate:end -->", text, re.DOTALL)
+
+    # Act & assert
+    assert any("delete the metadata file and STOP before dispatching any reviewer" in s for s in spans)
+    assert any('"head_mismatch_expected": true' in s for s in spans)
+    assert any("hand the `Review document:` path back to the `iterate` skill" in s for s in spans)
+
+
+# ---------------------------------------------------------------------------
+# Documentation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        "sdlc_iterate",
+        "sdlc_iterate_gate",
+        "sdlc_iterate_freeze",
+        "sdlc_iterate_check",
+        "sdlc_iterate_round",
+        "sdlc_iterate_record",
+    ],
+)
+def test_agents_md_should_list_each_iterate_tool(tool):
+    """Test AGENTS.md's tool table carries the loop and its state tools.
+
+    Given:
+        AGENTS.md, the canonical statement of pipeline behaviour.
+    When:
+        Its tool table is read.
+    Then:
+        It should carry a row for the tool.
+    """
+    # Act & assert
+    assert re.search(rf"^\| `{tool}` \|", AGENTS.read_text(), re.MULTILINE)
+
+
+def test_agents_md_should_reference_the_loop_in_the_pipeline_references():
+    """Test the pipeline references name the loop.
+
+    Given:
+        AGENTS.md's Pipeline References.
+    When:
+        They are read.
+    Then:
+        They should give the loop's sequence.
+    """
+    # Act & assert
+    assert "The loop is referenced as: `sdlc_iterate` =" in AGENTS.read_text()
+
+
+def test_readme_should_describe_sdlc_iterate():
+    """Test the README tells a user the loop exists and how to resume it.
+
+    Given:
+        The README.
+    When:
+        It is read.
+    Then:
+        It should list sdlc_iterate in its tool table and describe --resume.
+    """
+    # Arrange
+    text = README.read_text()
+
+    # Act & assert
+    assert re.search(r"^\| `sdlc_iterate` \|", text, re.MULTILINE)
+    assert "--resume" in text
+
+
+def test_iterate_skill_should_escalate_when_step_2_returns_another_skill():
+    """Test step 2 has a route when the implement endpoint finds an existing PR.
+
+    Given:
+        Step 2 of the iterate skill.
+    When:
+        It is read.
+    Then:
+        It should escalate with reason `unexpected-skill` when sdlc_implement
+        returns a skill other than `implement`.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+
+    # Act & assert
+    assert "if it returns another skill (a PR already exists), escalate with reason `unexpected-skill`" in step
+
+
+def test_iterate_skill_should_leave_the_clean_ending_to_finish():
+    """Test step 8 says the confirmation does not end the run.
+
+    Given:
+        Step 8 of the iterate skill.
+    When:
+        It is read.
+    Then:
+        It should say only step 9's finish ends the run, and that the
+        endpoint passes the answers to the next round.
+    """
+    # Arrange
+    step = _section(_text(), "### 8. Batched confirmation")
+
+    # Act & assert
+    assert "Only step 9's `finish` ends the run." in step
+    assert "`Confirmation answers:`" in step
+
+
+def test_commit_skill_should_exempt_the_loops_artifacts_in_iterate_mode():
+    """Test the commit skill neither commits nor reports the loop's own files.
+
+    Given:
+        commit.md's fenced Iterate mode section.
+    When:
+        It is read.
+    Then:
+        It should name `.sdlc/reviews/**` and `.sdlc/iterate/**` as neither
+        committed nor reported.
+    """
+    # Arrange
+    span, _ = _waiver("commit")
+
+    # Act & assert
+    assert "`.sdlc/reviews/**` and `.sdlc/iterate/**` are neither committed nor reported" in span
+
+
+def test_review_skill_should_apply_the_confirmation_answers_inside_the_iterate_fence():
+    """Test the consolidator is told to apply the confirmation answers, in iterate mode only.
+
+    Given:
+        review.md.
+    When:
+        Its iterate spans are read.
+    Then:
+        The sentence consuming `Confirmation answers:` should sit inside an
+        iterate fence.
+    """
+    # Arrange
+    text = (SKILLS / "review.md").read_text()
+    spans = re.findall(r"<!-- iterate:begin -->(.*?)<!-- iterate:end -->", text, re.DOTALL)
+
+    # Act
+    inside = [span for span in spans if "`Confirmation answers:` directive" in span]
+
+    # Assert
+    assert inside
+    assert "every answered id leaves the section" in inside[0]
+    assert text.count("Confirmation answers:") == sum(span.count("Confirmation answers:") for span in spans)
+
+
+def test_review_skill_should_take_an_iterate_rounds_diff_from_local_committed_state():
+    """Test an iterate round reviews the local HEAD rather than the remote PR diff.
+
+    Given:
+        The review skill assembled for an iterate re-review and for an
+        ordinary re-review.
+    When:
+        The PR-mode acquisition is read.
+    Then:
+        Only the iterate assembly should take the diff from a local git diff
+        ending at HEAD and skip the PR-head checkout.
+    """
+    # Arrange
+    from sdlc.server import review_skill
+
+    local = 'git diff "$(git merge-base HEAD <remote>/<baseRefName>)" HEAD'
+    skip = "Skip the checkout and the warning"
+
+    # Act
+    looped = review_skill(rereview=True, iterate=True)
+    plain = review_skill(rereview=True, iterate=False)
+
+    # Assert
+    assert local in looped
+    assert skip in looped
+    assert local not in plain
+    assert skip not in plain
+
+
+def test_implement_feedback_skill_should_name_what_the_loops_check_escalates_on():
+    """Test the remediator is told what the frozen judge and scope check trip on.
+
+    Given:
+        The implement-feedback skill's Iterate mode section.
+    When:
+        It is read.
+    Then:
+        It should name pre-existing tests and fixtures, suppressions and
+        public signatures, and say such a remediation is reported rather
+        than committed.
+    """
+    # Arrange
+    section, _ = _waiver("implement-feedback")
+
+    # Act & assert
+    for item in ("existed at round 1", "fixture", "`noqa`", "`type: ignore`", "public Python signature", "`max-remediation-lines`"):
+        assert item in section, item
+    assert "is not committed: name it in your report instead" in section
+
+
+def test_iterate_skill_should_route_a_user_ending_at_a_resume_to_finalize():
+    """Test step 1 says how a run the user ends at a resume is finished.
+
+    Given:
+        Step 1.
+    When:
+        It is read.
+    Then:
+        It should send the run to step 9 and finish it with
+        `condition="ended-by-user"`, never `clean`.
+    """
+    # Arrange
+    step = _section(_text(), "### 1. Start or resume")
+
+    # Act & assert
+    assert 'go to step 9 and finish with `condition="ended-by-user"`' in step
+    assert "never `clean`" in step
+
+
+def test_iterate_skill_should_choose_round_1_roles_through_the_role_tools():
+    """Test round 1's roles come from the role tools over the PR's files.
+
+    Given:
+        Step 6.
+    When:
+        It is read.
+    Then:
+        It should name `sdlc_roles` and `sdlc_role_scope` and pass every role
+        with a non-empty scope.
+    """
+    # Arrange
+    step = _section(_text(), "### 6. Round 1: review and freeze")
+
+    # Act & assert
+    assert "`sdlc_roles`" in step
+    assert "`sdlc_role_scope`" in step
+    assert "every role whose scope is non-empty" in step
+
+
+def test_iterate_skill_should_forbid_estimating_token_use():
+    """Test a token cap is fed only harness-reported counts.
+
+    Given:
+        Steps 2 and 6.
+    When:
+        They are read.
+    Then:
+        Step 2 should say counts are unavailable unless the harness exposes
+        them, and step 6 should forbid an estimate.
+    """
+    # Arrange
+    text = _text()
+
+    # Act & assert
+    assert "token counts are unavailable unless it exposes them" in _section(text, "### 2. Implement, with the up-front gate")
+    assert "never an estimate" in _section(text, "### 6. Round 1: review and freeze")
+    assert "estimate, if known" not in text
+
+
+def test_iterate_skill_should_hand_off_the_push_under_never():
+    """Test the summary gives the exact hand-off for a run that never pushed.
+
+    Given:
+        Step 10.
+    When:
+        It is read.
+    Then:
+        Under `never` it should name a force-with-lease push and a
+        description refresh.
+    """
+    # Arrange
+    step = _section(_text(), "### 10. Summary")
+
+    # Act & assert
+    assert "`git push --force-with-lease`" in step
+    assert "`sdlc_pr <N>`" in step
+
+
+def test_iterate_skill_should_keep_the_closure_rule_out_of_the_escalation_list():
+    """Test a gated removal that fails the closure rules is not listed as an escalation.
+
+    Given:
+        The Escalation section.
+    When:
+        Its list and the sentence after it are read.
+    Then:
+        No list item should name the closure rules, and a sentence should
+        say such a removal does not escalate.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act
+    items = [line for line in section.splitlines() if line.startswith("- ")]
+
+    # Assert
+    assert not any("closure rules" in item for item in items)
+    assert "A gated removal that fails the closure rules does not escalate" in section

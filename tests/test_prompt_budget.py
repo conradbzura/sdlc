@@ -108,6 +108,31 @@ REREVIEW_PROMPT_BUDGET = 106_000
 # tautological pin) so the skill would not have to.
 RATIONALE_BUDGET = 43_000
 
+# The `iterate` skill, returned by `sdlc_iterate` and held in the main
+# thread's context for the whole loop, alongside every stage skill the loop
+# calls inline. That residency is why it has a budget of its own, tighter
+# than the common one for the other skills: it is paid once per run but read
+# against everything the run accumulates.
+#
+# Raised to 17,500 (measured 17,105) when the skill gained the testing
+# strategy and existing-branch gate terms, the `unexpected-skill` reason, the
+# escalate-by-exclusion rule, the role tools for round 1, the user ending at
+# a resume and the `never` hand-off: every line of it is iterate-only, so
+# none of it can be fenced away.
+#
+# Raised to 18,000 (measured 17,872) when the escalation rule gained its
+# correctable-refusal and already-frozen cases, the remediation walk its
+# gating-only scope and omission commits, and the autosquash its conflict
+# escape: iterate-only text again, after tightening what it replaced.
+ITERATE_SKILL_BUDGET = 18_000
+
+# The review skill as an iterate round assembles it: the re-review protocol
+# plus every iterate span. Measured at 109,554 bytes when the loop first
+# assembled it. It is budgeted separately from REREVIEW_PROMPT_BUDGET because
+# an ordinary re-review never pays for the iterate spans and must not be
+# allowed to grow into this headroom.
+ITERATE_REREVIEW_PROMPT_BUDGET = 111_000
+
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for
 # 55 findings, against a 102,452-byte fresh prompt — because nothing budgeted
@@ -169,6 +194,27 @@ def test_review_skill_should_stay_within_the_rereview_budget():
         "budget. It is read on demand, so this is a one-off cost rather than "
         "a per-call one — but a document this size is one nobody finishes. "
         "Consider the templated `sdlc://review-rationale/{topic}` split."
+    )
+
+
+def test_the_iterate_review_assembly_should_stay_within_its_budget():
+    """Test an iterate round's review skill stays inside its own budget.
+
+    Given:
+        The review skill assembled for an iterate re-review, the largest
+        assembly any endpoint returns.
+    When:
+        Its size is measured.
+    Then:
+        It should fit the iterate budget. Every loop round pays it.
+    """
+    # Act
+    size = len(review_skill(rereview=True, iterate=True))
+
+    # Assert
+    assert size <= ITERATE_REREVIEW_PROMPT_BUDGET, (
+        f"the iterate re-review skill is {size - ITERATE_REREVIEW_PROMPT_BUDGET} "
+        f"bytes over budget. {REMEDY}"
     )
 
 
@@ -833,7 +879,11 @@ def test_every_registered_tool_should_be_documented(document):
 
 @pytest.mark.parametrize(
     ("skill", "budget"),
-    [(p, 26_000) for p in sorted(SKILLS.glob("*.md")) if p.name != "review.md"],
+    [
+        (p, ITERATE_SKILL_BUDGET if p.name == "iterate.md" else 26_000)
+        for p in sorted(SKILLS.glob("*.md"))
+        if p.name != "review.md"
+    ],
     ids=lambda x: x.name if isinstance(x, Path) else x,
 )
 def test_other_skills_should_stay_within_their_budget(skill, budget):
