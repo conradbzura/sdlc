@@ -44,6 +44,20 @@ This skill does **not** use the structured planning interface (`EnterPlanMode` f
 - MUST NOT proceed to the next pipeline step autonomously.
 - MUST use the `understand-chat` skill to query the knowledge graph for context gathering when `.understand-anything/knowledge-graph.json` exists.
 
+<!-- iterate:begin -->
+## Iterate mode
+
+When an `Iterate mode:` directive is present this skill runs inside `sdlc_iterate`, and exactly these rules are waived:
+
+- **The per-finding approval gate** — the Invariants' "wait for explicit user approval before editing" and step 7's item 4: walk only the findings whose ids the loop carries in from the last verdict's `Gating:` line, applying each one's pre-selected `[x]` remediation without asking, and report the other Tier 1 and Tier 2 findings as debt, as Tier 3 is reported; this replaces the advisory election. A gating finding with no `[x]`, or with only `Other` checked, is not applied: escalate.
+- **"MUST NOT auto-commit"** and step 8's **"The agent MUST NOT execute these commands"**: after each remediation, stage only its files and run its commit command yourself, keeping both trailers in the message's final block (the `Pin:` trailer only for a `defect`). For a finding with an owning commit use `git commit --fixup=<sha> --trailer "Pin: <id> — files: <paths>; command: <command>" --trailer "Remediates: <id>"`, one per owning commit when the remediation spans several; for an omission, `git commit -m "<type>: <subject>" --trailer "Pin: <id> — files: <paths>; command: <command>" --trailer "Remediates: <id>"`, never a `--fixup` against an invented sha. Then return each sha to the loop, which checks it before the next finding.
+- **"MUST prompt the user to run `sdlc_commit`"**, **"MUST NOT proceed to the next pipeline step autonomously"** and step 9's prompt: return to the `iterate` skill instead.
+
+A finding step 7's evaluation judges stale or invalid is left unremediated and named in your report: the next round's reviewers close or reject it, not you.
+
+The loop checks every commit and escalates when one edits a test, fixture, helper or `conftest.py` that existed at round 1; adds a skip or deselect marker; removes or weakens an assertion; adds a `noqa`, `type: ignore`, `pragma` or `pylint: disable`; touches a file outside the approved set; changes a public Python signature; or exceeds `max-remediation-lines`. A remediation that can only be done one of those ways is not committed: name it in your report instead.
+<!-- iterate:end -->
+
 ## Arguments
 
 The MCP endpoint supplies a rendered review-document block appended below this skill prompt. The block carries the source document path (the latest round of the selected review under `.sdlc/reviews/issue-#<N>/`), the issue number, the iteration and round, and the enumerated findings — each with its id, severity, `Reference`, title and touched commit, in the document's own structure, ordered blocking, then advisory, then incidental. **Each finding's `Issue` text and `Remediation` checklist are elided** behind a marker — the block names every finding but carries no bodies, so a walk pays for a finding when it reaches it rather than for all of them up front. Fetch a body with `sdlc_review_findings(<the document path>, [<ids>])`. The document was selected by the `--review` argument: the latest iteration by default, an explicit `--review <int>` iteration, or a document just converted from a `--review <pr-url>` (in which case each finding carries a generic pre-selected "address the reviewer's comment" remediation that the user disambiguates per finding). The agent MUST treat the rendered block as a starting point and re-read the named local document (step 3) to confirm completeness before walking through findings. The endpoint also appends a `Target repo: <id>` directive identifying the repository for `gh` commands that reference issues or PRs (the upstream `<owner>/<name>` when the current repo is a fork, otherwise the current repo); consume it in step 1 rather than re-deriving the target repo.

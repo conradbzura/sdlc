@@ -35,6 +35,16 @@ This skill is part of the development workflow pipeline: `issue` → `implement`
 - MUST assign the PR to the current user upon creation via `gh pr edit <number> --add-assignee @me`.
 - MUST use the `understand-chat` skill to query the knowledge graph for context gathering when `.understand-anything/knowledge-graph.json` exists.
 
+<!-- iterate:begin -->
+## Iterate mode
+
+When an `Iterate mode:` directive is present this skill runs inside `sdlc_iterate`, and exactly these rules are waived:
+
+- **"MUST NOT create the PR until the user explicitly approves the description"** and step 6's approval: show the draft, then create or update the PR without waiting.
+
+The PR is still a draft and is never marked ready. Push only when the loop's push policy allows it (the `iterate` skill's step 5).
+<!-- iterate:end -->
+
 ## Arguments
 
 An issue number MUST be provided (e.g., `pr` with issue #103). The issue number is used to identify the branch (`<number>-<kebab-case-summary>`) and to link the PR via `Closes #<number>`.

@@ -65,9 +65,33 @@ _FENCES = {
     "iterate": (_ITERATE_BEGIN, _ITERATE_END),
 }
 
+# Appended to a skill assembled in iterate mode, the same way `Target repo:` is.
+_ITERATE_DIRECTIVE = (
+    "Iterate mode: on\n"
+    "This stage runs inside the `sdlc_iterate` loop. The approval rules this "
+    "skill's **Iterate mode** section names are waived, and only those; every "
+    "other rule stands. Where a rule that is not waived says to stop or to "
+    "ask the user, escalate instead: record it with `sdlc_iterate_record` "
+    "and end the run, except for an approval this skill's **Iterate mode** "
+    "section says is kept, which you ask for as usual."
+)
+
+# The review has no **Iterate mode** section — its iterate rules are spans
+# through the skill, and its stop rules hand back to the loop — so it gets
+# its own directive rather than one pointing at a section it lacks.
+_REVIEW_ITERATE_DIRECTIVE = (
+    "Iterate mode: on\n"
+    "This review is a round of the `sdlc_iterate` loop. Its **(iterate)** "
+    "spans apply; where the skill says to stop, stop and hand back to the "
+    "`iterate` skill, which records the escalation."
+)
+
 
 def _strip_fences(
-    text: str, keep_rereview: bool = False, keep_iterate: bool = False
+    text: str,
+    keep_rereview: bool = False,
+    keep_iterate: bool = False,
+    source: str = "review.md",
 ) -> str:
     """Return ``text`` with the fence lines and every fenced span not kept removed.
 
@@ -77,7 +101,7 @@ def _strip_fences(
     keeps the re-review spans and ``keep_iterate`` the iterate spans; the
     fence lines themselves are always dropped. Phase-1 reviewer briefs are
     built from the assembled text, so an iterate rule that is not fenced
-    reaches them.
+    reaches them. ``source`` is the file the text came from, for the errors.
     """
     keep = {"re-review": keep_rereview, "iterate": keep_iterate}
     depth = {name: 0 for name in _FENCES}
@@ -96,13 +120,13 @@ def _strip_fences(
             name, opening = fence
             depth[name] += 1 if opening else -1
             if depth[name] < 0:
-                raise ValueError(f"review.md: unbalanced {name} fence")
+                raise ValueError(f"{source}: unbalanced {name} fence")
             continue
         if all(keep[name] or depth[name] == 0 for name in _FENCES):
             out.append(line)
     for name, open_spans in depth.items():
         if open_spans:
-            raise ValueError(f"review.md: {name} fence opened and never closed")
+            raise ValueError(f"{source}: {name} fence opened and never closed")
     return "".join(out)
 
 
@@ -125,10 +149,33 @@ def review_skill(rereview: bool, iterate: bool = False) -> str:
     emitted literally on the other, and only the fresh path ran the balance
     check that catches an unclosed opener — whose failure mode is silently
     deleting the rest of the prompt.
+
+    The review endpoint renders its own `Iterate mode:` directive, with the
+    run's push policy, so none is appended here.
     """
-    return _strip_fences(
-        _read_skill("review"), keep_rereview=rereview, keep_iterate=iterate
+    return _skill("review", rereview=rereview, iterate=iterate, directive=False)
+
+
+def _skill(
+    name: str, *, rereview: bool = False, iterate: bool = False, directive: bool = True
+) -> str:
+    """Return a skill assembled for the active mode — the one assembly step.
+
+    The implement, implement-feedback, test, commit and pr skills each fence
+    an **Iterate mode** section naming exactly which of their approval rules
+    the `sdlc_iterate` loop waives. Outside iterate mode the section is
+    stripped, so the waivers cannot be read, let alone applied, by an
+    ordinary run; inside it the `Iterate mode:` directive is appended, the
+    same way `Target repo:` is, unless ``directive`` is False or the skill
+    has no iterate section — a waiver claim with nothing behind it.
+    """
+    source = _read_skill(name)
+    text = _strip_fences(
+        source, keep_rereview=rereview, keep_iterate=iterate, source=f"{name}.md"
     )
+    if iterate and directive and _ITERATE_BEGIN in source:
+        return f"{text}\n---\n\n{_ITERATE_DIRECTIVE}\n"
+    return text
 
 
 def _read_file(path: Path) -> str:
@@ -273,7 +320,10 @@ async def sdlc_issue(
 
 @mcp.tool()
 async def sdlc_implement(
-    number: int, target: str | None = None, review: int | str | None = None
+    number: int,
+    target: str | None = None,
+    review: int | str | None = None,
+    iterate: bool = False,
 ) -> str:
     """Implement a GitHub issue or address local review feedback on a PR.
 
@@ -303,6 +353,12 @@ async def sdlc_implement(
             * ``str`` — a GitHub PR URL whose review feedback is converted into
               a new local review document (next iteration) and consumed. A
               non-PR-URL string returns a clear diagnostic string.
+        iterate: Set by the `sdlc_iterate` loop only. Keeps the skill's
+            **Iterate mode** section, which waives its named approval rules,
+            and appends the `Iterate mode:` directive. Only the fresh and
+            feedback prompts have that section: the `implement-continue`
+            prompt has none, so the flag changes nothing there, and the loop
+            escalates on receiving it.
     """
     try:
         repo = pr_state.resolve_repo()
@@ -314,7 +370,7 @@ async def sdlc_implement(
     try:
         state = pr_state.dispatch(number, repo=repo, review=review)
     except pr_state.GhUnavailable as exc:
-        skill = _read_skill("implement")
+        skill = _skill("implement", iterate=iterate)
         parts = [
             f"{skill}\n---\n\nTarget: #{number}\n\n"
             f"<!-- diagnostic: PR state could not be determined ({exc}); "
@@ -330,19 +386,19 @@ async def sdlc_implement(
             f"{exc}"
         )
     if state is None:
-        skill = _read_skill("implement")
+        skill = _skill("implement", iterate=iterate)
         parts = [f"{skill}\n---\n\nTarget issue: #{number}"]
         if target:
             parts.append(f"\n{_target_branch_directive(target)}")
         parts.append(repo_suffix)
         return "".join(parts)
     if isinstance(state, pr_state.ReviewFindings):
-        skill = _read_skill("implement-feedback")
+        skill = _skill("implement-feedback", iterate=iterate)
         return (
             f"{skill}\n---\n\nTarget: #{number}\n"
             f"{state.disclose()}{repo_suffix}"
         )
-    skill = _read_skill("implement-continue")
+    skill = _skill("implement-continue", iterate=iterate)
     return (
         f"{skill}\n---\n\n"
         f"Target PR: #{state.pr_number} ({state.url})\n"
@@ -351,7 +407,7 @@ async def sdlc_implement(
 
 
 @mcp.tool()
-async def sdlc_test(issue_number: int) -> str:
+async def sdlc_test(issue_number: int, iterate: bool = False) -> str:
     """Analyze code changes and write comprehensive tests.
 
     Use when the user says "test", "test #N", "write tests for #N",
@@ -360,8 +416,9 @@ async def sdlc_test(issue_number: int) -> str:
 
     Args:
         issue_number: The GitHub issue number to write tests for.
+        iterate: Set by the `sdlc_iterate` loop only; see `sdlc_implement`.
     """
-    skill = _read_skill("test")
+    skill = _skill("test", iterate=iterate)
     parts = [f"{skill}\n---\n\nTarget issue: #{issue_number}"]
     repo_directive = _resolve_target_repo_directive()
     if repo_directive is not None:
@@ -370,14 +427,17 @@ async def sdlc_test(issue_number: int) -> str:
 
 
 @mcp.tool()
-async def sdlc_commit() -> str:
+async def sdlc_commit(iterate: bool = False) -> str:
     """Stage and commit changes with atomic, well-described commits.
 
     Use when the user says "commit", "commit my changes", "stage and commit",
     or similar. Analyzes the working tree diff, groups changes by logical kind,
     and creates disciplined atomic commits with conventional-commit messages.
+
+    Args:
+        iterate: Set by the `sdlc_iterate` loop only; see `sdlc_implement`.
     """
-    skill = _read_skill("commit")
+    skill = _skill("commit", iterate=iterate)
     repo_directive = _resolve_target_repo_directive()
     if repo_directive is None:
         return skill
@@ -385,7 +445,9 @@ async def sdlc_commit() -> str:
 
 
 @mcp.tool()
-async def sdlc_pr(issue_number: int, target: str | None = None) -> str:
+async def sdlc_pr(
+    issue_number: int, target: str | None = None, iterate: bool = False
+) -> str:
     """Review changes and create a draft pull request.
 
     Use when the user says "pr", "create a PR for #N", "open a PR",
@@ -396,8 +458,9 @@ async def sdlc_pr(issue_number: int, target: str | None = None) -> str:
         issue_number: The GitHub issue number to create a PR for.
         target: Optional branch to override the resolved default. When set,
             the PR is based against this branch instead of the repo default.
+        iterate: Set by the `sdlc_iterate` loop only; see `sdlc_implement`.
     """
-    skill = _read_skill("pr")
+    skill = _skill("pr", iterate=iterate)
     parts = [f"{skill}\n---\n\nTarget issue: #{issue_number}"]
     if target:
         parts.append(f"\n{_target_branch_directive(target)}")
@@ -413,6 +476,7 @@ def _render_rereview(
     roles: list[str] | None,
     subagents: int,
     verify: int,
+    iterate: bool = False,
 ) -> str:
     """Render the `sdlc_review` re-review directive block.
 
@@ -428,8 +492,9 @@ def _render_rereview(
     Raises ``ValueError`` when a PR target closes no issue, or when the target
     has no round of review `<verify>` (surfaced by `load_review_findings`).
     """
-    skill = review_skill(rereview=True)
+    skill = review_skill(rereview=True, iterate=iterate)
     template = _read_file(REVIEW_TEMPLATE_PATH)
+    issue_number = None
     if paths is not None:
         slug = _paths_slug(paths)
         directory = Path(".sdlc/reviews") / slug
@@ -560,6 +625,8 @@ def _render_rereview(
         parts.append(f"\n\n{coverage_note}")
     if repo_directive is not None:
         parts.append(f"\n\n{repo_directive}")
+    if iterate:
+        parts.append(f"\n\n{_review_iterate_directive(issue_number, rereview=True)}")
     parts.extend(_review_round_directives(document, round))
     parts.append(f"\n\nReview document template:\n\n{template}")
     # The seeded block goes LAST. It is a rendered dump of an entire prior
@@ -590,8 +657,9 @@ async def sdlc_review(
     pr_number: int | None = None,
     paths: list[str] | None = None,
     roles: list[str] | None = None,
-    subagents: int = 1,
+    subagents: int | None = None,
     verify: int | None = None,
+    iterate: bool = False,
 ) -> str:
     """Review an open PR, or a set of local paths, into a consolidated document.
 
@@ -641,7 +709,7 @@ async def sdlc_review(
             passing an explicit list that does not cover the seeded roles
             narrows coverage rather than widening it.
         subagents: Number of independent reviewers to run per role. Defaults
-            to 1.
+            to 1, or to 2 in iterate mode.
         verify: When set, re-review review `<verify>` for the active target
             instead of starting a fresh chain, seeding from its latest round
             and writing the next. Raises `ValueError` when no target is supplied (the
@@ -650,7 +718,14 @@ async def sdlc_review(
             review `<verify>`. An explicit `roles` list that fails to cover
             the seeded document's roles emits a coverage warning naming the
             uncovered ones, as does a Composition line that cannot be read.
+        iterate: Set by the `sdlc_iterate` loop only. Keeps the review
+            skill's iterate spans — executing `defect` artifacts, gating
+            advisories, the Pending confirmation ledger, the clean-tree rule —
+            and appends the `Iterate mode:` directive with the run's push
+            policy. Outside it the termination predicate is unchanged.
     """
+    if subagents is None:
+        subagents = iterate_state.REVIEWERS_PER_ROLE if iterate else 1
     if (pr_number is None) == (paths is None):
         raise ValueError(
             "sdlc_review requires exactly one target: pass either pr_number "
@@ -660,10 +735,10 @@ async def sdlc_review(
         # `roles` stays None here on purpose: a re-review inherits the roles the
         # seeded document was produced under, and only an explicit list overrides
         # that. Defaulting to `general-purpose` first would erase the distinction.
-        return _render_rereview(pr_number, paths, roles, subagents, verify)
+        return _render_rereview(pr_number, paths, roles, subagents, verify, iterate)
     if not roles:
         roles = ["general-purpose"]
-    skill = review_skill(rereview=False)
+    skill = review_skill(rereview=False, iterate=iterate)
     template = _read_file(REVIEW_TEMPLATE_PATH)
     roles_line = ", ".join(roles)
     if paths is not None:
@@ -683,6 +758,8 @@ async def sdlc_review(
             "literal paths and globs above against the working tree and review "
             "each matched file's whole contents. Run no gh and post nothing.",
         ]
+        if iterate:
+            parts.append(f"\n\n{_review_iterate_directive(None)}")
         parts.extend(_review_round_directives(document, 1))
         parts.append(f"\n\nReview document template:\n\n{template}")
         return "".join(parts)
@@ -719,10 +796,44 @@ async def sdlc_review(
     repo_directive = _resolve_target_repo_directive()
     if repo_directive is not None:
         parts.append(f"\n\n{repo_directive}")
+    if iterate:
+        parts.append(f"\n\n{_review_iterate_directive(issue_number)}")
     if document is not None:
         parts.extend(_review_round_directives(document, 1))
     parts.append(f"\n\nReview document template:\n\n{template}")
     return "".join(parts)
+
+
+def _review_iterate_directive(issue_number: int | None, *, rereview: bool = False) -> str:
+    """Render the review's `Iterate mode:` directive, naming the push policy.
+
+    The push policy decides whether `head_matches_target: false` is expected,
+    so the review reads it here rather than guessing: from the run's state
+    file when the issue resolves and one exists, otherwise from the config as
+    it reads on disk now (a malformed config raises ``ValueError``). On a
+    re-review it also carries the batched confirmation's answers, read from
+    the state, for the consolidator to apply to the Pending confirmation
+    ledger.
+    """
+    state = None
+    if issue_number is not None:
+        try:
+            state = iterate_state.load(iterate_state.state_path(issue_number))
+        except ValueError:
+            pass
+    push = state.get("push") if state is not None else None
+    if push is None:
+        push = _iterate_caps()["push"]
+    lines = [_REVIEW_ITERATE_DIRECTIVE, f"Iterate push policy: {push}"]
+    answers = iterate_state.confirmation_answers(state) if rereview and state else None
+    if answers is not None:
+        lines.append(
+            "Confirmation answers: confirmed "
+            + (", ".join(f"`{i}`" for i in answers["confirmed"]) or "none")
+            + "; declined "
+            + (", ".join(f"`{i}`" for i in answers["declined"]) or "none")
+        )
+    return "\n".join(lines)
 
 
 @mcp.tool()

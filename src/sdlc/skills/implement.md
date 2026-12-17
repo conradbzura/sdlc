@@ -47,6 +47,17 @@ This skill is part of the development workflow pipeline: `issue` → `implement`
 - MUST NOT proceed to the next pipeline step autonomously -- always prompt the user.
 - MUST use the `understand-chat` skill to query the knowledge graph for context gathering when `.understand-anything/knowledge-graph.json` exists.
 
+<!-- iterate:begin -->
+## Iterate mode
+
+When an `Iterate mode:` directive is present this skill runs inside `sdlc_iterate`, and exactly these rules are waived:
+
+- **"MUST NOT proceed to the next pipeline step autonomously"** and step 8's prompt: return to the `iterate` skill instead.
+- **Step 3's "the user MUST be asked whether to switch to it or recreate it"**: switch to the existing branch. On a resumed run it is this run's own; on a fresh run the plan MUST name it and list its commits ahead of the base (`git log --oneline <base>..<branch>`), so the gate covers adopting it.
+
+The planning-phase approval is **not** waived: it is the loop's one up-front gate. The plan MUST also state, for approval in the same answer, the approved file set, the testing strategy (what the test stage will cover), the iteration budget and the push policy (the `iterate` skill's step 2).
+<!-- iterate:end -->
+
 ## Arguments
 
 An issue number MUST be provided (e.g., `implement` with issue #103). The MCP endpoint routes PR numbers to sibling skills; if this skill is reached, the supplied number is an issue with no linked PR.

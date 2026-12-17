@@ -153,6 +153,9 @@ The MCP endpoint appends the following below this skill prompt. **Exactly one** 
 <!-- rereview:begin -->
 - `Seeded-role coverage warning: …` — *(re-review only)* emitted when this pass's roles do not cover the roles the seeded findings were raised under, either because an explicit `--roles` list narrowed them or because the seeded document's Composition line could not be read. It names the uncovered roles. Every seeded finding from those roles carries unexamined and MUST be counted in `<u>` at step 8 and reported at step 11 — the warning is the only signal that a blocking finding went unlooked-at this pass.
 <!-- rereview:end -->
+<!-- iterate:begin -->
+- `Iterate mode: on` and `Iterate push policy: <never|each-round>` — *(iterate only)* the run is a round of the `sdlc_iterate` loop, which reviews committed state (step 2) and reads the document itself (step 11).
+<!-- iterate:end -->
 - The bundled review-document template (also available as the `sdlc://review-template` resource), which defines the exact structure of the document to write. It is the same template on a fresh round and a re-review — one document shape for the whole chain.
 
 **(PR mode)** The tool output also carries a `Target repo: <id>` directive identifying the repository for `gh` commands that reference issues or PRs (the upstream `<owner>/<name>` when the current repo is a fork, otherwise the current repo). Consume it in step 1 rather than re-deriving the target repo. **In paths mode there is no `Target repo` directive** — paths mode runs no `gh`, so skip step 1 entirely.
@@ -233,6 +236,10 @@ If the PR does not exist, inform the user and stop. Parse the PR title, body, br
 
 **Capture the diff text** returned by `gh pr diff` — this exact text is interpolated into each reviewer's brief in step 7 (the reviewers are spawned into fresh contexts and do NOT inherit this read).
 
+<!-- iterate:begin -->
+**(iterate)** Take the diff from local committed state instead, under either push policy: `git fetch <remote> <baseRefName>` and then `git diff "$(git merge-base HEAD <remote>/<baseRefName>)" HEAD`, where `<remote>` is the target repo's remote. Under `never` the round's remediations exist only locally, so this is the only source that contains them; under `each-round` it equals `gh pr diff` once the round's push is made. Capture this text as the diff in place of `gh pr diff`'s, and record the local HEAD as the reviewed sha.
+<!-- iterate:end -->
+
 **Fetch the originating issue too, and capture its body the same way.** `<N>` is the `Resolved issue: #<N>` directive appended below this prompt; do not re-derive it.
 
 ```bash
@@ -248,6 +255,10 @@ git rev-parse HEAD
 ```
 
 If `HEAD` does not equal `headRefOid`, the local tree is not on the PR head (a stale branch, or a different worktree) and the `file:line` references would be off. Note what this check does *not* catch: `git rev-parse HEAD` returns the same sha however dirty the tree is, so a matching sha is not by itself evidence that the working tree is the PR head's content. The block below tests cleanliness separately and folds it into `head_matches_target`. Fetch and check out the PR head (`gh pr checkout <number> --repo <target>`, or `git fetch` + checkout of `headRefOid`), or — if you cannot or the user declines — warn the user that the recorded `<sha>` assumes the working tree is at the PR head and that references may drift.
+
+<!-- iterate:begin -->
+**(iterate)** Skip the checkout and the warning: the reviewed tree is the local HEAD the diff above ends at, so there is nothing to check out, and a mismatch with `headRefOid` is expected under `never` and recorded in the metadata below. In step 7, interpolate the checkout line as "the checkout is the local HEAD `<sha>` the diff above was taken from, so your `file:line` references line up with it".
+<!-- iterate:end -->
 
 **Build the branch commit map.** The header commit map, each finding's `Touched commit`, and the fixup mapping all need each commit's sha, conventional-commit subject, and touched files. No earlier step supplies these, so enumerate them now from the PR's commit range:
 
@@ -358,6 +369,10 @@ Only the `<…>` placeholders are yours to substitute; every `$` field is filled
 *Why: `sdlc://review-rationale` §R4.2 — read it if the tree SHA changes between rounds on unchanged code, or if you are about to drop the `top` anchor or seed the index from `HEAD`.*
 
 `worktree_dirty` is `true` when `git status --porcelain`, **over the same pathspec `excluded` records**, was non-empty — review documents written by earlier rounds do not make the reviewed tree dirty. `head_matches_target` records whether the reviewed state corresponds to the PR head. **(PR mode)** Set it `true` only when `HEAD == headRefOid` **and** `worktree_dirty` is `false`. The sha check alone is not enough: `git rev-parse HEAD` returns the same sha however dirty the tree is, while `tree` is hashed over the **working tree** and deliberately includes uncommitted and untracked work. When either condition fails, write `false` and record `"target_head": "<headRefOid>"` beside it: `tree` still states what was reviewed, but it is NOT a claim about the PR head. **(paths mode)** There is no PR head, so omit `head_matches_target` and `target_head` entirely.
+
+<!-- iterate:begin -->
+**(iterate)** The loop reviews committed state, so `head` is the commit reviewed. If `worktree_dirty` is `true`, delete the metadata file and STOP before dispatching any reviewer: the loop commits or escalates, and a round over uncommitted work could not be attributed to a commit. Under `Iterate push policy: never` the PR head trails the local HEAD by design, so `head_matches_target` is `false` as expected: add `"head_mismatch_expected": true` on the line after `target_head`.
+<!-- iterate:end -->
 
 `git add -A` honours `.gitignore`, so ignored files stay out of the hash. To check later whether what merged is what was reviewed, hash the merged tree the same way — empty index, `git add -A` with the pathspec `excluded` records — and compare.
 
@@ -581,7 +596,7 @@ The main session agent (NOT a reviewer) merges every reviewer's findings into on
   *Why: `sdlc://review-rationale` §R16 — read it before demoting a blocking finding whose basis is weak, or before letting a role's policy keep a `defect` out of Tier 1.*
 <!-- iterate:begin -->
 - **(iterate)** Execute every `defect` artifact against HEAD's committed files, as the pin block's HEAD half does — `git archive HEAD | tar -x -C "$head"; out=$(cd "$head" && { <artifact>; } 2>&1); rc=$?; printf '%s\n' "$out"` with `head=$(mktemp -d)` from the repository top — under the pin command's environment rule. Execution supersedes the static check above: an artifact that exists but has no quoted output is run rather than relabelled, and its output becomes the failing output. Only exit 1 showing the defect confirms it. Otherwise the finding is escalated, not demoted, with the output quoted: `**Escalated:** unconfirmed — <artifact> passed at <sha>` on exit 0, `**Escalated:** unconfirmed — <artifact> errored (exit <n>) at <sha>` on any other status or an exit 1 that is not the defect, `**Escalated:** artifact not found` when it is missing. `judgement` findings never gate: a blocking one is escalated rather than counted, and one left unescalated still holds the run. Advisory findings gate only on a `defect` or `criterion` basis — a Tier 2 `rule` finding is one its role's policy placed below blocking. From round 3 a new finding whose origin is `latent` gates only on a `defect` or `criterion` basis and is otherwise recorded as debt; this rule is inactive until findings record an origin.
-- **(iterate)** Nothing stops for the user mid-loop. Every escalation, and every gated removal step 9 would ask about, is recorded in the cumulative `## Pending confirmation` section — one `` - `<id>` — <close|reject|re-tier|escalated> — <evidence> `` line each, copied forward every round — and a pending removal leaves the tiers provisionally rather than being treated as **carry**. Every removal gate in this step and step 9 applies to a gating advisory (Tier 2, basis `defect` or `criterion`) as to a blocking finding. The run MUST NOT report clean while the section holds an entry; the batched confirmation at loop end empties it. A removal the user declines is restored to its tier. Confirming an escalation accepts that the finding does not gate — it keeps its tier and its `**Escalated:**` line; declining one makes it gate again — restate its basis or drop the `**Escalated:**` line.
+- **(iterate)** Nothing stops for the user mid-loop. Every escalation, and every gated removal step 9 would ask about, is recorded in the cumulative `## Pending confirmation` section — one `` - `<id>` — <close|reject|re-tier|escalated> — <evidence> `` line each, copied forward every round — and a pending removal leaves the tiers provisionally rather than being treated as **carry**. Every removal gate in this step and step 9 applies to a gating advisory (Tier 2, basis `defect` or `criterion`) as to a blocking finding. The run MUST NOT report clean while the section holds an entry; the batched confirmation at loop end empties it. The round after it carries the answers in a `Confirmation answers:` directive, which the consolidator applies: every answered id leaves the section, and a declined removal is restored to its tier. Confirming an escalation accepts that the finding does not gate — it keeps its tier and its `**Escalated:**` line; declining one makes it gate again — restate its basis or drop the `**Escalated:**` line.
 <!-- iterate:end -->
 - **Assign stable IDs** — `B1, B2, …` for blocking findings, `A1, A2, …` for advisory, `I1, I2, …` for incidental, in a stable order. The prefix records where a finding was FIRST raised, not where it sits now: a re-tiered finding keeps its id, so `max(retired ∪ open) + 1` is computed per PREFIX rather than per section. **(re-review)** Only NEW findings are assigned here, by that same per-prefix rule; findings carried over from the seeded set keep the ids they already have.
 - **Pre-select remediation** — for each finding, choose the recommended remediation and mark it `[x]`, list reasonable alternatives as `[ ]`, and always append an `Other: ___` slot.
@@ -666,6 +681,10 @@ The path was resolved by the endpoint as unused, so the guard firing means somet
 Confirm the metadata file step 2 wrote is beside the document — `Review metadata:` — and names this round. If step 2 skipped it, say so in step 11 rather than writing one now: the tree may have moved since the reviewers read it.
 
 ### 11. Prompt the user with next steps
+
+<!-- iterate:begin -->
+**(iterate)** Prompt nobody: hand the `Review document:` path back to the `iterate` skill, whose next call is `sdlc_iterate_round`. The escalated findings go into the loop's summary.
+<!-- iterate:end -->
 
 After the document is written, prompt the user. **(PR mode):**
 
