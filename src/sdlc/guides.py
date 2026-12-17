@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import warnings
 from dataclasses import dataclass
 from pathlib import Path, PurePath
@@ -23,8 +24,25 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = PACKAGE_DIR / "config.json"
 
 KINDS = ("test", "style", "role")
-ALLOWED_TOP_LEVEL_KEYS = {"guides-dir", "guide-map"}
+ALLOWED_TOP_LEVEL_KEYS = {"guides-dir", "guide-map", "iterate"}
 CAMEL_CASE_HINTS = {"guidesDir": "guides-dir", "guideMap": "guide-map"}
+
+# The `iterate` section's positive-integer keys. `regression-floor` is
+# reserved for the loop's later attribution stage and validated here so a
+# config that sets it loads; `regression-budget` (a non-negative number) is
+# validated separately.
+ITERATE_INT_KEYS = (
+    "max-rounds",
+    "max-attempts-per-finding",
+    "advisory-gates-for-rounds",
+    "stall-rounds",
+    "regression-floor",
+    "max-remediation-lines",
+    "max-stage-attempts",
+)
+ITERATE_KEYS = set(ITERATE_INT_KEYS) | {"regression-budget", "budget", "push"}
+ITERATE_BUDGET_KEYS = {"wall-clock", "tokens"}
+PUSH_POLICIES = ("never", "each-round")
 
 
 @dataclass(frozen=True)
@@ -47,24 +65,38 @@ def load_package_default(package_dir: Path | None = None) -> dict:
     return _load_json(path)
 
 
+def user_config_path(cwd: Path) -> Path:
+    """Return where the user config is read from, whether or not it exists.
+
+    ``$SDLC_CONFIG`` if set, otherwise ``<cwd>/.sdlc/config.json`` — the one
+    statement of the resolution order.
+    """
+    env_path = os.environ.get("SDLC_CONFIG")
+    return Path(env_path) if env_path else cwd / ".sdlc" / "config.json"
+
+
 def load_user_config(cwd: Path) -> tuple[dict, Path] | None:
     """Resolve and load the user config, returning ``(config, config_dir)`` or ``None``.
 
     Resolution order: ``$SDLC_CONFIG`` if set, then ``<cwd>/.sdlc/config.json``,
     then ``None``. A missing env-pointed file raises ``ValueError``.
     """
-    env_path = os.environ.get("SDLC_CONFIG")
-    if env_path:
-        path = Path(env_path)
-        if not path.is_file():
-            raise ValueError(
-                f"SDLC_CONFIG points to non-existent file: {env_path}"
-            )
+    path = user_config_path(cwd)
+    if path.is_file():
         return _load_json(path), path.parent
-    default_path = cwd / ".sdlc" / "config.json"
-    if default_path.is_file():
-        return _load_json(default_path), default_path.parent
+    if os.environ.get("SDLC_CONFIG"):
+        raise ValueError(f"SDLC_CONFIG points to non-existent file: {path}")
     return None
+
+
+def user_guides_dir(config: dict, cwd: Path, user_config_dir: Path | None) -> Path:
+    """Return the user guides directory ``config`` names, whether or not it exists.
+
+    The same resolution `discover_guides` uses: ``guides-dir`` against
+    ``user_config_dir`` (the user config's directory, as `load_config`
+    returns it) when there is one, else the convention path.
+    """
+    return _resolve_user_guides_dir(config, cwd, user_config_dir)[0]
 
 
 def merge_configs(default: dict, user: dict | None) -> dict:
@@ -74,7 +106,9 @@ def merge_configs(default: dict, user: dict | None) -> dict:
     ``guide-map``: per-namespace deep merge — user's namespace dict updates
     default's. Inside a namespace, pattern keys are merged shallowly so a user
     pattern key replaces the default's same-pattern entry while disjoint keys
-    coexist.
+    coexist. ``iterate``: key by key — a user key replaces the default's, and
+    ``iterate.budget`` merges the same way one level down, so a user who sets
+    only ``tokens`` keeps the default ``wall-clock``.
     """
     merged = copy.deepcopy(default)
     if user is None:
@@ -85,6 +119,13 @@ def merge_configs(default: dict, user: dict | None) -> dict:
         merged_map = merged.setdefault("guide-map", {})
         for kind, user_patterns in user["guide-map"].items():
             merged_map.setdefault(kind, {}).update(user_patterns)
+    if "iterate" in user:
+        merged_iterate = merged.setdefault("iterate", {})
+        for key, value in user["iterate"].items():
+            if key == "budget":
+                merged_iterate.setdefault("budget", {}).update(value)
+            else:
+                merged_iterate[key] = value
     return merged
 
 
@@ -214,6 +255,21 @@ def files_for_role(
     return result
 
 
+def load_config(cwd: Path, package_dir: Path | None = None) -> tuple[dict, Path | None]:
+    """Return the effective config and the user config's directory.
+
+    The package default with the user config merged onto it, read from disk
+    on every call and validated as at startup (a malformed config raises
+    ``ValueError``); the directory is ``None`` when there is no user config.
+    """
+    default = load_package_default(package_dir or PACKAGE_DIR)
+    loaded = load_user_config(cwd)
+    if loaded is None:
+        return merge_configs(default, None), None
+    user_config, user_config_dir = loaded
+    return merge_configs(default, user_config), user_config_dir
+
+
 def load_state(
     cwd: Path | None = None,
     package_dir: Path | None = None,
@@ -221,20 +277,39 @@ def load_state(
     """Build the runtime guides state from the package default and user config."""
     cwd = cwd or Path.cwd()
     package_dir = package_dir or PACKAGE_DIR
-    default = load_package_default(package_dir)
-    loaded = load_user_config(cwd)
-    if loaded is None:
-        user_config = None
-        user_config_dir = None
-    else:
-        user_config, user_config_dir = loaded
-    merged = merge_configs(default, user_config)
+    merged, user_config_dir = load_config(cwd, package_dir)
     discovered = discover_guides(merged, package_dir, cwd, user_config_dir)
     return GuidesState(
         discovered=discovered,
         guide_map=merged.get("guide-map", {}),
         config=merged,
     )
+
+
+_DURATION = re.compile(r"(?:(?P<d>\d+)d)?(?:(?P<h>\d+)h)?(?:(?P<m>\d+)m)?(?:(?P<s>\d+)s)?")
+_DURATION_SECONDS = {"d": 86_400, "h": 3_600, "m": 60, "s": 1}
+
+
+def parse_duration(value: str) -> int:
+    """Return the seconds in a duration such as ``"2h"``, ``"90m"`` or ``"1h30m"``.
+
+    Units are ``d``, ``h``, ``m`` and ``s``, largest first, each at most once.
+    Raises ``ValueError`` on anything else, including an empty or zero
+    duration: a wall-clock budget of nothing is a typo, not a cap.
+    """
+    match = _DURATION.fullmatch(value.strip()) if isinstance(value, str) else None
+    if match is None or not any(match.groupdict().values()):
+        raise ValueError(
+            f"invalid duration {value!r}: use units d, h, m, s, e.g. '2h' or '1h30m'"
+        )
+    seconds = sum(
+        int(amount) * _DURATION_SECONDS[unit]
+        for unit, amount in match.groupdict().items()
+        if amount
+    )
+    if seconds <= 0:
+        raise ValueError(f"invalid duration {value!r}: it must be longer than zero")
+    return seconds
 
 
 def _resolve_user_guides_dir(
@@ -300,3 +375,62 @@ def _validate_schema(data: object, path: Path) -> None:
                         f"{path}: 'guide-map.{kind}[{pattern!r}]' must be "
                         f"a list of strings"
                     )
+    if "iterate" in data:
+        _validate_iterate(data["iterate"], path)
+
+
+def _positive_int(value: object) -> bool:
+    # `bool` is an `int` subclass, and `true` is not a round count.
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _validate_iterate(section: object, path: Path) -> None:
+    """Validate the ``iterate`` section, rejecting unknown keys as the top level does.
+
+    The config loads at import, so a section this function lets through with
+    the wrong type would fail later, inside the loop, on every ``sdlc_*``
+    call; and an unknown key is almost always a misspelt cap that would
+    otherwise be silently ignored, leaving the loop on its default.
+    """
+    if not isinstance(section, dict):
+        raise ValueError(f"{path}: 'iterate' must be an object")
+    unknown = set(section) - ITERATE_KEYS
+    if unknown:
+        raise ValueError(
+            f"{path}: 'iterate' has unknown keys: {sorted(unknown)} "
+            f"(allowed: {sorted(ITERATE_KEYS)})"
+        )
+    for key in ITERATE_INT_KEYS:
+        if key in section and not _positive_int(section[key]):
+            raise ValueError(f"{path}: 'iterate.{key}' must be a positive integer")
+    if "regression-budget" in section:
+        value = section["regression-budget"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise ValueError(
+                f"{path}: 'iterate.regression-budget' must be a non-negative number"
+            )
+    if "push" in section and section["push"] not in PUSH_POLICIES:
+        raise ValueError(
+            f"{path}: 'iterate.push' must be one of {list(PUSH_POLICIES)}"
+        )
+    if "budget" in section:
+        budget = section["budget"]
+        if not isinstance(budget, dict):
+            raise ValueError(f"{path}: 'iterate.budget' must be an object")
+        unknown = set(budget) - ITERATE_BUDGET_KEYS
+        if unknown:
+            raise ValueError(
+                f"{path}: 'iterate.budget' has unknown keys: {sorted(unknown)} "
+                f"(allowed: {sorted(ITERATE_BUDGET_KEYS)})"
+            )
+        wall_clock = budget.get("wall-clock")
+        if wall_clock is not None:
+            try:
+                parse_duration(wall_clock)
+            except ValueError as exc:
+                raise ValueError(f"{path}: 'iterate.budget.wall-clock': {exc}") from exc
+        tokens = budget.get("tokens")
+        if tokens is not None and not _positive_int(tokens):
+            raise ValueError(
+                f"{path}: 'iterate.budget.tokens' must be a positive integer or null"
+            )
