@@ -7,7 +7,11 @@ tier × origin, the dispositions with their agreement level, the remediation
 commits and hypotheses, the outcome of each remediation attempt, the revert
 events, the frozen-input hashes, the budget spent, the stop condition, and
 a copy of the resume state ``--resume`` reads from the run's state file.
-Its baseline also records
+Each round also records every open finding's facets — severity, basis,
+origin, subsystem, nature and anchor — the ids whose subsystem could not be
+resolved, and the knowledge-graph status its metadata recorded; the ledger
+records whether the run suppressed the graph tool's auto-update and whether
+the graph was refreshed at exit. Its baseline also records
 ``reviewers_per_role`` from round 1's Composition line and flags
 ``under_powered`` below two, when the ``latent`` counts are less reliable.
 
@@ -32,9 +36,12 @@ from datetime import datetime
 from importlib import metadata
 from pathlib import Path
 
-from sdlc import attribution, iterate, pr_state
+from sdlc import attribution, guides, iterate, pr_state
 
-SCHEMA_VERSION = 1
+# 2: each round records its findings' facets, the subsystems left
+# unresolved and the knowledge-graph status; the ledger records the run's
+# graph auto-update suppression.
+SCHEMA_VERSION = 2
 
 # The fields recorded at the moment they are made and carried over by every
 # rebuild, since neither the documents, git nor the run's state hold them.
@@ -196,9 +203,19 @@ def build(
                 "document": summary["document"],
                 "head": head,
                 "open": _open_counts(findings, origins),
+                "findings": {f.id: _facets(f) for f in findings},
+                "unresolved_subsystems": [f.id for f in findings if f.subsystem == guides.RESERVED_SUBSYSTEM],
+                "graph": _round_graph(summary["document"]),
                 "new": new,
                 "latent": [i for i in new if origins[i].kind == "latent"],
                 "unrecorded": [i for i in new if origins[i].kind == "unrecorded"],
+                "unassigned_natures": [
+                    f.id
+                    for f in findings
+                    if f.id in new
+                    and origins[f.id].kind == "regression"
+                    and f.nature == pr_state.NATURE_UNASSIGNED
+                ],
                 "regressions": [
                     {"id": i, "of": list(origins[i].of), "round": origins[i].round, "commit": origins[i].commit}
                     for i in new
@@ -246,6 +263,7 @@ def build(
         },
         "rounds": rounds,
         "churn": [c for c in state.get("churn", [])],
+        "graph": _graph_record(state.get("graph")),
         "recorded": recorded,
         "resume": {
             "state": state_path,
@@ -338,6 +356,36 @@ def _frozen(manifest: dict | None) -> dict | None:
         "criteria": manifest.get("criteria"),
         "tests": len(manifest.get("tests", {})),
     }
+
+
+def _facets(finding: pr_state.ReviewFinding) -> dict:
+    """Return one finding's facets as the ledger records them."""
+    anchor = (
+        {"node": finding.anchor, "commit": finding.anchor_commit}
+        if finding.anchor is not None
+        else None
+    )
+    return {
+        "severity": finding.severity,
+        "basis": finding.basis,
+        "origin": finding.origin,
+        "subsystem": finding.subsystem,
+        "nature": finding.nature,
+        "anchor": anchor,
+    }
+
+
+def _round_graph(document: str) -> dict | None:
+    """Return the knowledge-graph status a round's metadata records, or ``None``."""
+    graph = pr_state.read_metadata(pr_state.metadata_path(document)).get("graph")
+    return graph if isinstance(graph, dict) else None
+
+
+def _graph_record(record: dict | None) -> dict | None:
+    """Return the run's auto-update record without the config text it keeps for restoring."""
+    if not isinstance(record, dict):
+        return None
+    return {k: v for k, v in record.items() if k != "original"}
 
 
 def _open_counts(findings: list[pr_state.ReviewFinding], origins: dict) -> dict:

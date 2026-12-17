@@ -721,6 +721,18 @@ def metadata_path(document: str | Path) -> str:
     return f"{str(document).removesuffix('.md')}.meta.json"
 
 
+def read_metadata(path: str | Path) -> dict:
+    """Return the reviewed-state metadata at ``path`` (see `metadata_path`).
+
+    Empty when the file is absent, unreadable, not JSON or not an object.
+    """
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def round_path(directory: Path, iteration: int, round: int) -> Path:
     """Return the document path for ``round`` of review ``iteration``.
 

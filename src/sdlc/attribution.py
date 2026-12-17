@@ -28,7 +28,6 @@ or the state. `iterate` folds what it returns into the run.
 from __future__ import annotations
 
 import io
-import json
 import os
 import re
 import shutil
@@ -40,7 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
-from sdlc import pr_state
+from sdlc import guides, pr_state
 
 # The finding origins, in the order the ledger reports them. `unrecorded` is
 # a finding with no `**Origin:**` line: every finding outside iterate mode.
@@ -164,15 +163,30 @@ def parse_reference(reference: str) -> tuple[str | None, int | None]:
 
 
 def subsystem(reference: str) -> str:
-    """Return the subsystem a reference sits in: its file's parent directory.
+    """Return the parent directory of the reference's file.
 
-    It stands in for a per-finding subsystem. An issue-level or
-    cross-cutting reference has none (``""``).
+    The scheme `subsystems_of` compares on when either summary entry has no
+    resolved subsystem facet. An issue-level or cross-cutting reference has
+    none (``""``).
     """
     path, _ = parse_reference(reference)
     if path is None:
         return ""
     return PurePath(path).parent.as_posix()
+
+
+def subsystems_of(entry: dict, other: dict) -> tuple[str, str]:
+    """Return the subsystems of two summary entries, compared on one scheme.
+
+    Their recorded ``subsystem`` facets when both carry a resolved one;
+    otherwise the parent-directory fallback for both, since a facet name and
+    a directory are not comparable. A reference that names no file has no
+    subsystem (``""``).
+    """
+    here, there = entry.get("subsystem"), other.get("subsystem")
+    if _resolved(here) and _resolved(there):
+        return here, there
+    return subsystem(entry.get("reference", "")), subsystem(other.get("reference", ""))
 
 
 def remediates(message: str) -> list[str]:
@@ -201,12 +215,7 @@ def reverts(message: str) -> dict | None:
 
 def round_head(document: str | Path) -> str | None:
     """Return the ``head`` a review round's ``.meta.json`` records, or ``None``."""
-    meta = Path(pr_state.metadata_path(document))
-    try:
-        data = json.loads(meta.read_text())
-    except (OSError, ValueError):
-        return None
-    head = data.get("head") if isinstance(data, dict) else None
+    head = pr_state.read_metadata(pr_state.metadata_path(document)).get("head")
     return head if isinstance(head, str) and head else None
 
 
@@ -608,16 +617,17 @@ def regression_tripped(rounds: list[dict], *, floor: int, budget: float, window:
 def displaced_problem(rounds: list[dict]) -> str | None:
     """Return the detail when a new regression shares its remediated finding's nature elsewhere.
 
-    Inactive while summaries record no ``nature`` (``None`` never matches).
     A regression of the same nature as the finding whose remediation caused
     it, at a different reference, is the problem moving rather than being
-    solved.
+    solved. Only a nature of the closed taxonomy matches: ``none`` (no
+    category fits), ``unassigned`` and a summary with no nature never do,
+    since two findings that share no category are not the same problem.
     """
     current = rounds[-1]
     for rid in current.get("regressions", []):
         entry = current["open"].get(rid, {})
         nature = entry.get("nature")
-        if nature is None:
+        if nature not in pr_state.NATURES:
             continue
         origin = parse_origin(entry.get("origin"))
         for of in origin.of:
@@ -642,10 +652,11 @@ def plan_reverts(previous: dict, current: dict) -> list[dict]:
       advisory included.
     * Balloon (the only guard that reads the tier): the open count fell,
       yet a new blocking regression sits in a different subsystem than the
-      finding the commit remediated. A reference that names no file has no
-      known subsystem (``""``), which is no evidence of a cross-subsystem
-      effect, so no balloon revert is planned when either side's subsystem
-      is unknown.
+      finding the commit remediated — the findings' ``subsystem`` facets
+      when both record one, else both files' parent directories
+      (`subsystems_of`). An unresolved subsystem, or a reference that names
+      no file, is no evidence of a cross-subsystem effect, so no balloon
+      revert is planned when either side's subsystem is unknown.
 
     Each entry is ``{"commit", "finding", "regressions", "guard"}``, the
     commit as the origin names it (an abbreviated sha).
@@ -657,13 +668,12 @@ def plan_reverts(previous: dict, current: dict) -> list[dict]:
         origin = parse_origin(entry.get("origin"))
         if origin.commit is None:
             continue
-        here = subsystem(entry.get("reference", ""))
         for of in origin.of:
             guard = None
             if of in current["open"]:
                 guard = REVERT_ON_REGRESSION
             elif fell and entry.get("severity") == "blocking" and of in previous["open"]:
-                there = subsystem(previous["open"][of].get("reference", ""))
+                here, there = subsystems_of(entry, previous["open"][of])
                 if here and there and here != there:
                     guard = BALLOON
             if guard is None:
@@ -675,6 +685,10 @@ def plan_reverts(previous: dict, current: dict) -> list[dict]:
             if rid not in plan["regressions"]:
                 plan["regressions"].append(rid)
     return list(plans.values())
+
+
+def _resolved(name: object) -> bool:
+    return isinstance(name, str) and bool(name) and name != guides.RESERVED_SUBSYSTEM
 
 
 def _check(top: Path, sha: str, tree: Callable[[Path, str], Path]) -> tuple[str, str, str | None]:
