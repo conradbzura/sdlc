@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
+from sdlc import guides
+
 
 class GhUnavailable(Exception):
     """Raised when ``gh`` is missing, unauthenticated, or returns an unexpected error.
@@ -94,6 +96,23 @@ BASES: tuple[str, ...] = tuple(b for b in get_args(_Basis) if b != "unrecorded")
 # placed below blocking; ``unrecorded`` because an advisory never gated.
 _ADVISORY_GATING_BASES = ("defect", "criterion")
 
+# The nature taxonomy is defined once, in `nature-taxonomy.md`, and included
+# byte for byte wherever it is used; the vocabulary is parsed from that file
+# so the parser cannot drift from the text the consolidator reads.
+NATURE_TAXONOMY_PATH = Path(__file__).resolve().parent / "nature-taxonomy.md"
+_NATURE_ENTRY = re.compile(r"^- `(?P<value>[a-z-]+)` — ")
+# What a consolidator writes when no category fits. Not a category.
+NATURE_NONE = "none"
+# What a finding with no `**Nature:**` line (or an unrecognised value) reads
+# as: nobody assigned one, which is not the same as "no category fits".
+NATURE_UNASSIGNED = "unassigned"
+# The closed nature taxonomy, in its defined order; `none` is not in it.
+NATURES: tuple[str, ...] = tuple(
+    match.group("value")
+    for match in map(_NATURE_ENTRY.match, NATURE_TAXONOMY_PATH.read_text().splitlines())
+    if match is not None and match.group("value") != NATURE_NONE
+)
+
 
 @dataclass(frozen=True)
 class ReviewFinding:
@@ -111,6 +130,17 @@ class ReviewFinding:
       consolidator escalated the finding. An escalated finding keeps its tier.
     * ``origin`` — the ``**Origin:**`` value an iterate round recorded, or
       ``None``.
+
+    Facets (`facets`):
+
+    * ``subsystem`` — the ``**Subsystem:**`` value resolved at consolidation
+      (``unresolved`` when the reference names no file), or ``None`` for a
+      finding written without one.
+    * ``nature`` — one of `NATURES`, `NATURE_NONE`, or `NATURE_UNASSIGNED`
+      for a finding with no recognised ``**Nature:**`` value.
+    * ``anchor`` / ``anchor_commit`` — the knowledge-graph node id and graph
+      commit of the ``**Anchor:**`` line, or ``None``: written only when the
+      graph was current for the round.
     """
 
     id: str
@@ -136,6 +166,11 @@ class ReviewFinding:
     # (`attribution.parse_origin` reads it) — or `None` when the finding has
     # no origin line, as every finding outside iterate mode does.
     origin: str | None = None
+    # The facets, all defaulted so a document written before them parses.
+    subsystem: str | None = None
+    nature: str = NATURE_UNASSIGNED
+    anchor: str | None = None
+    anchor_commit: str | None = None
 
 
 def basis_may_gate(basis: str, *, iterate: bool, rule_gates: bool = True) -> bool:
@@ -159,6 +194,22 @@ def basis_may_gate(basis: str, *, iterate: bool, rule_gates: bool = True) -> boo
     if basis == "judgement":
         return not iterate
     return True
+
+
+def parse_nature(value: str | None) -> str:
+    """Return the nature a ``**Nature:**`` value names.
+
+    The first word, case-insensitively and with any backticks dropped: one of
+    `NATURES`, or `NATURE_NONE` when the consolidator found no category fits.
+    A missing value, or a word outside both, is `NATURE_UNASSIGNED`.
+    """
+    if not value:
+        return NATURE_UNASSIGNED
+    match = re.match(r"^[`*_]*(?P<word>[A-Za-z-]+)", value.strip())
+    word = match.group("word").lower() if match is not None else ""
+    if word in NATURES or word == NATURE_NONE:
+        return word
+    return NATURE_UNASSIGNED
 
 
 def _by_severity(findings: list[ReviewFinding]) -> list[ReviewFinding]:
@@ -196,6 +247,12 @@ def _render_finding(index: int, finding: ReviewFinding) -> list[str]:
         lines.append(f"     Escalated: {finding.escalated}")
     if finding.origin is not None:
         lines.append(f"     Origin: {finding.origin}")
+    if finding.subsystem is not None:
+        lines.append(f"     Subsystem: {finding.subsystem}")
+    if finding.nature != NATURE_UNASSIGNED:
+        lines.append(f"     Nature: {finding.nature}")
+    if finding.anchor is not None:
+        lines.append(f"     Anchor: {finding.anchor} @ {finding.anchor_commit}")
     lines.append("     Remediation:")
     lines.extend(f"       {line}" for line in finding.remediation.splitlines())
     if finding.touched_commit is not None:
@@ -664,6 +721,18 @@ def metadata_path(document: str | Path) -> str:
     return f"{str(document).removesuffix('.md')}.meta.json"
 
 
+def read_metadata(path: str | Path) -> dict:
+    """Return the reviewed-state metadata at ``path`` (see `metadata_path`).
+
+    Empty when the file is absent, unreadable, not JSON or not an object.
+    """
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def round_path(directory: Path, iteration: int, round: int) -> Path:
     """Return the document path for ``round`` of review ``iteration``.
 
@@ -754,6 +823,9 @@ def _parse_finding_block(
     basis, basis_evidence = _parse_basis(_extract_field(body, "Basis"))
     escalated = _extract_field(body, "Escalated")
     origin = _extract_field(body, "Origin")
+    subsystem = _parse_subsystem(_extract_field(body, "Subsystem"))
+    nature = parse_nature(_extract_field(body, "Nature"))
+    anchor, anchor_commit = _parse_anchor(_extract_field(body, "Anchor"))
 
     # The issue text is the labelled `**Issue:**` paragraph for blocking
     # findings; advisory findings carry a bare paragraph between the Reference
@@ -773,7 +845,40 @@ def _parse_finding_block(
         basis_evidence=basis_evidence,
         escalated=escalated or None,
         origin=origin or None,
+        subsystem=subsystem,
+        nature=nature,
+        anchor=anchor,
+        anchor_commit=anchor_commit,
     )
+
+
+def _parse_subsystem(value: str | None) -> str | None:
+    """Return the subsystem name a ``**Subsystem:**`` value carries.
+
+    Backticks are dropped, and the reserved word alone or followed by a
+    parenthetical reason — ``unresolved (<why>)`` — reads as
+    `guides.RESERVED_SUBSYSTEM`; any other name, ``unresolved-legacy``
+    included, reads as written.
+    """
+    if not value:
+        return None
+    name = value.strip().strip("`").strip()
+    if guides.RESERVED_SUBSYSTEM_VALUE.fullmatch(name):
+        return guides.RESERVED_SUBSYSTEM
+    return name or None
+
+
+def _parse_anchor(value: str | None) -> tuple[str | None, str | None]:
+    """Return ``(node id, graph commit)`` from an ``**Anchor:** `<node>` @ `<sha>``` value."""
+    if not value or " @ " not in value:
+        return None, None
+    node, _, commit = value.rpartition(" @ ")
+    node = node.strip().strip("`")
+    words = commit.strip().split()
+    commit = words[0].strip("`") if words else ""
+    if not node or not commit:
+        return None, None
+    return node, commit
 
 
 # The kind ends at a boundary that is neither a hyphen nor a word character,
@@ -1266,6 +1371,9 @@ _OUTLINE_KEEP = (
     "**Basis:**",
     "**Escalated:**",
     "**Origin:**",
+    "**Subsystem:**",
+    "**Nature:**",
+    "**Anchor:**",
     "**Touched commit:**",
     "**Tests to add:**",
     "**Corroboration:**",
@@ -1291,6 +1399,9 @@ _FIELD_LABELS = (
     "**Basis:**",
     "**Escalated:**",
     "**Origin:**",
+    "**Subsystem:**",
+    "**Nature:**",
+    "**Anchor:**",
     "**Remediation:**",
     "**Tests to add:**",
     "**Touched commit:**",
@@ -1303,7 +1414,14 @@ _FIELD_LABELS = (
 # The single-line fields that may sit between `**Reference:**` and a bare
 # advisory paragraph. Only these are skipped while looking for the paragraph;
 # every other label ends it, so Remediation prose is never read as the issue.
-_PRECURSOR_LABELS = ("**Basis:**", "**Escalated:**", "**Origin:**")
+_PRECURSOR_LABELS = (
+    "**Basis:**",
+    "**Escalated:**",
+    "**Origin:**",
+    "**Subsystem:**",
+    "**Nature:**",
+    "**Anchor:**",
+)
 
 _ELIDED = "**Elided:** _(body elided — fetch with `sdlc_review_findings`)_"
 

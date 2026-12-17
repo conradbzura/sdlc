@@ -657,7 +657,7 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
 
     # Assert
     data = json.loads(LEDGER.read_text())
-    assert data["schema"] == 1 and data["producer"].startswith("sdlc ")
+    assert data["schema"] == 2 and data["producer"].startswith("sdlc ")
     assert data["baseline"]["findings"] == ["B1"]
     assert data["baseline"]["reviewers_per_role"] == 2
     assert data["baseline"]["under_powered"] is False
@@ -1360,3 +1360,335 @@ async def test_sdlc_review_should_name_no_reverted_remediation_before_a_revert(g
 
     # Assert
     assert not re.search(r"^Reverted remediations:", review, re.MULTILINE)
+
+
+# ---------------------------------------------------------------------------
+# The knowledge graph's auto-update
+# ---------------------------------------------------------------------------
+
+
+GRAPH_CONFIG = Path(".understand-anything/config.json")
+_AUTO_UPDATE = '{\n  "autoUpdate": true,\n  "model": "m"\n}\n'
+
+
+@pytest.fixture
+def auto_updating(git_repo):
+    """The git repository with a committed graph config that enables auto-update."""
+    (git_repo / GRAPH_CONFIG).parent.mkdir()
+    (git_repo / GRAPH_CONFIG).write_text(_AUTO_UPDATE)
+    _git(git_repo, "add", "-A")
+    _git(git_repo, "commit", "-m", "Graph config")
+    return git_repo
+
+
+@pytest.fixture
+def lock_state_directory(auto_updating):
+    """Return a callable that makes run #40's state directory unwritable, undone at teardown.
+
+    The state save writes a temporary file into that directory and renames
+    it, so a read-only directory is the filesystem fault that makes it fail.
+    """
+    directory = auto_updating / ".sdlc/iterate/issue-#40"
+
+    def lock():
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o555)
+        if os.access(directory, os.W_OK):
+            pytest.skip("mode bits do not stop this user's writes")
+
+    yield lock
+    if directory.exists():
+        directory.chmod(0o755)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_suppress_the_graphs_auto_update(auto_updating):
+    """Test a run turns the graph tool's auto-update off from its first save.
+
+    Given:
+        A repository whose committed graph config enables autoUpdate.
+    When:
+        sdlc_iterate_gate starts a run.
+    Then:
+        The config should set autoUpdate false, the tree should stay clean,
+        and the state should record the suppression with no refresh due.
+    """
+    # Act
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    assert json.loads(GRAPH_CONFIG.read_text())["autoUpdate"] is False
+    assert _git(auto_updating, "status", "--porcelain", "--", ".understand-anything") == ""
+    graph = load_state()["graph"]
+    assert (graph["auto_update"], graph["active"], graph["refresh"]) == ("suppressed", True, None)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_restore_the_auto_update_at_an_escalation(auto_updating):
+    """Test an escalation restores the config and asks for one refresh.
+
+    Given:
+        A run that suppressed the graph's auto-update.
+    When:
+        The run escalates.
+    Then:
+        The config should be its original bytes, the reply should ask for one
+        refresh and the graph-refreshed event, and the state should record a
+        refresh due.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(40, event="escalate", reason="scope", resume_step="remediate")
+
+    # Assert
+    assert GRAPH_CONFIG.read_text() == _AUTO_UPDATE
+    assert result.startswith("escalated")
+    assert "Graph refresh due: the knowledge graph's auto-update" in result
+    assert 'sdlc_iterate_record(event="graph-refreshed")' in result
+    graph = load_state()["graph"]
+    assert (graph["active"], graph["refresh"]) == (False, "due")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_save_the_escalation_when_the_restore_cannot_write(auto_updating):
+    """Test a graph config that cannot be restored costs the run neither its state nor a reply.
+
+    Given:
+        A run that suppressed the auto-update, whose config path has since
+        become a directory, so the restore's write fails.
+    When:
+        The run escalates.
+    Then:
+        The escalation should be saved, the reply should carry a Note naming
+        the config, ask for no refresh, and the record should stay active so
+        a later save retries.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    GRAPH_CONFIG.unlink()
+    GRAPH_CONFIG.mkdir()
+
+    # Act
+    result = await sdlc_iterate_record(40, event="escalate", reason="scope", resume_step="remediate")
+
+    # Assert
+    assert result.startswith("escalated")
+    assert "Note: the graph config .understand-anything/config.json was not restored" in result
+    assert "Graph refresh due:" not in result
+    state = load_state()
+    assert state["status"] == "escalated"
+    assert (state["graph"]["active"], state["graph"]["refresh"]) == (True, None)
+    assert "error" not in state["graph"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_restore_the_config_when_the_state_save_fails(
+    auto_updating, lock_state_directory
+):
+    """Test a failed first state save does not leave the user's config suppressed.
+
+    Given:
+        A repository whose committed graph config enables autoUpdate, and a
+        state directory that cannot be written.
+    When:
+        sdlc_iterate_gate starts a run.
+    Then:
+        The error should propagate and the config should be its original
+        bytes, since its original text was never saved anywhere.
+    """
+    # Arrange
+    lock_state_directory()
+
+    # Act
+    with pytest.raises(PermissionError):
+        await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    assert GRAPH_CONFIG.read_text() == _AUTO_UPDATE
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_resuppress_the_config_when_the_exit_save_fails(
+    auto_updating, lock_state_directory
+):
+    """Test a failed escalation save does not leave the config restored under a running state.
+
+    Given:
+        A run that suppressed the auto-update, and a state directory that
+        cannot be written once the run escalates.
+    When:
+        The run escalates.
+    Then:
+        The error should propagate, the saved state should still be running
+        with suppression active, and the config should again set autoUpdate
+        false, matching it.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    lock_state_directory()
+
+    # Act
+    with pytest.raises(PermissionError):
+        await sdlc_iterate_record(40, event="escalate", reason="scope", resume_step="remediate")
+
+    # Assert
+    state = load_state()
+    assert (state["status"], state["graph"]["active"]) == ("running", True)
+    assert json.loads(GRAPH_CONFIG.read_text())["autoUpdate"] is False
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_note_a_config_it_could_not_hide(auto_updating):
+    """Test a failed --skip-worktree reaches the reply as a Note.
+
+    Given:
+        A repository whose committed graph config enables autoUpdate, and a
+        stale `.git/index.lock` that makes `update-index --skip-worktree`
+        fail.
+    When:
+        sdlc_iterate_gate starts a run.
+    Then:
+        The reply should carry a Note saying the config could not be hidden
+        from git, and the saved record should be active with no `error`.
+    """
+    # Arrange
+    (auto_updating / ".git/index.lock").touch()
+
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    assert "Note: the graph config .understand-anything/config.json was suppressed but could not be hidden from git" in result
+    graph = load_state()["graph"]
+    assert graph["active"] is True and "error" not in graph
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_suppress_the_auto_update_again_on_resume(auto_updating):
+    """Test a resumed run suppresses what its escalation restored.
+
+    Given:
+        A run that suppressed the auto-update and then escalated, restoring it.
+    When:
+        sdlc_iterate resumes the run.
+    Then:
+        The config should set autoUpdate false again and the state record an
+        active suppression with no refresh due.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_record(40, event="escalate", reason="scope", resume_step="remediate")
+
+    # Act
+    await sdlc_iterate(40, resume=True)
+
+    # Assert
+    assert json.loads(GRAPH_CONFIG.read_text())["autoUpdate"] is False
+    graph = load_state()["graph"]
+    assert (graph["active"], graph["refresh"]) == (True, None)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_restore_at_a_finish_and_record_the_refresh(auto_updating):
+    """Test a finish restores the config once and the refresh is recorded once.
+
+    Given:
+        A run that suppressed the auto-update.
+    When:
+        The run finishes, the graph is regenerated at HEAD, graph-refreshed
+        is recorded, and graph-refreshed is recorded again.
+    Then:
+        The config should be restored, the first event recorded with the
+        refresh `done` in the state and the ledger, and the second refused.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    path = _write_attributed_round(auto_updating, 1, ("B1", {"origin": "baseline"}))
+    await sdlc_iterate_round(40, path)
+
+    # Act
+    finished = await sdlc_iterate_record(40, event="finish", condition="max-rounds")
+    _write_graph(auto_updating, _git(auto_updating, "rev-parse", "HEAD"))
+    refreshed = await sdlc_iterate_record(40, event="graph-refreshed")
+    again = await sdlc_iterate_record(40, event="graph-refreshed")
+
+    # Assert
+    assert GRAPH_CONFIG.read_text() == _AUTO_UPDATE
+    assert finished.startswith("finished") and "Graph refresh due:" in finished
+    assert refreshed == "recorded"
+    assert again == "Event not recorded: no knowledge-graph refresh is due."
+    assert load_state()["graph"]["refresh"] == "done"
+    ledger_graph = json.loads(LEDGER.read_text())["graph"]
+    assert ledger_graph["refresh"] == "done" and ledger_graph["auto_update"] == "suppressed"
+    assert "original" not in ledger_graph
+
+
+def _write_graph(root, commit):
+    """Write an Understand-Anything knowledge graph at ``root`` generated at ``commit``."""
+    path = root / ".understand-anything/knowledge-graph.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "project": {"name": "app", "gitCommitHash": commit.strip()},
+        "nodes": [{"id": "file:src/app.py", "type": "file", "filePath": "src/app.py"}],
+        "edges": [],
+    }))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("graph", "reason"),
+    [(None, "absent (no .understand-anything/knowledge-graph.json)"), ("0" * 40, "stale (graph at 0000000")],
+    ids=["absent", "stale"],
+)
+async def test_sdlc_iterate_record_should_refuse_a_refresh_the_graph_does_not_show(auto_updating, graph, reason):
+    """Test graph-refreshed is checked against the graph rather than taken on trust.
+
+    Given:
+        A finished run with a refresh due, and no knowledge graph or one
+        generated at another commit.
+    When:
+        graph-refreshed is recorded.
+    Then:
+        It should be refused naming the graph's status and reason, and the
+        refresh should still be due.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    path = _write_attributed_round(auto_updating, 1, ("B1", {"origin": "baseline"}))
+    await sdlc_iterate_round(40, path)
+    await sdlc_iterate_record(40, event="finish", condition="max-rounds")
+    if graph is not None:
+        _write_graph(auto_updating, graph)
+
+    # Act
+    result = await sdlc_iterate_record(40, event="graph-refreshed")
+
+    # Assert
+    assert result.startswith(f"Event not recorded: the graph is {reason}")
+    assert load_state()["graph"]["refresh"] == "due"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_record_an_unconfigured_auto_update(git_repo):
+    """Test a run with no graph config records that there was nothing to suppress.
+
+    Given:
+        A repository with no graph config.
+    When:
+        A run is gated and then escalates.
+    Then:
+        The state should record `not-configured`, the escalation reply should
+        carry no Graph note, and no config should be created.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(40, event="escalate", reason="scope", resume_step="remediate")
+
+    # Assert
+    assert load_state()["graph"]["auto_update"] == "not-configured"
+    assert "Graph refresh due:" not in result
+    assert not GRAPH_CONFIG.exists()

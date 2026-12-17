@@ -40,6 +40,7 @@ from sdlc.server import (
     sdlc_iterate_round,
     sdlc_pr,
     sdlc_review,
+    sdlc_review_facets,
     sdlc_review_findings,
     sdlc_role,
     sdlc_role_scope,
@@ -4451,7 +4452,7 @@ def test_sdlc_iterate_record_should_document_every_event_in_its_args():
     missing = [event for event in events if f"`{event}`" not in entry]
 
     # Assert
-    assert len(events) == 6
+    assert len(events) == 7
     assert missing == []
     assert "after the finalize autosquash and any regroup" in doc
 
@@ -4724,3 +4725,267 @@ async def test_sdlc_review_should_carry_no_confirmation_answers_without_a_confir
 
     # Assert
     assert not re.search(r"^Confirmation answers:", result, re.MULTILINE)
+
+
+# ---------------------------------------------------------------------------
+# sdlc_review_facets
+# ---------------------------------------------------------------------------
+
+
+_FACETS_HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _facets_graph(tmp_path, commit=_FACETS_HEAD, nodes=None):
+    path = tmp_path / ".understand-anything/knowledge-graph.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if nodes is None:
+        nodes = [
+            {"id": "file:src/app.py", "type": "file", "filePath": "src/app.py"},
+            {"id": "function:src/app.py:run", "type": "function", "filePath": "src/app.py", "lineRange": [1, 9]},
+        ]
+    path.write_text(json.dumps({"project": {"gitCommitHash": commit}, "nodes": nodes}))
+
+
+def _facets_metadata(tmp_path, head=_FACETS_HEAD):
+    path = tmp_path / ".sdlc/reviews/issue-#43/review-1.meta.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"mode": "pr", "round": 1, "head": head}))
+    return path
+
+
+_FACETS_FINDINGS = [
+    {"id": "B1", "reference": "`src/app.py:4`"},
+    {"id": "A1", "reference": "issue acceptance criterion #2"},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("findings", [[{"reference": "`a.py`"}], ["B1"], [{"id": "  "}]])
+async def test_sdlc_review_facets_should_refuse_malformed_findings(findings):
+    """Test a finding without an id is refused.
+
+    Given:
+        A finding with no id, a bare string, or a blank id.
+    When:
+        sdlc_review_facets is called.
+    Then:
+        It should refuse, naming the expected shape.
+    """
+    # Act
+    result = await sdlc_review_facets(findings)
+
+    # Assert
+    assert result == (
+        "Facets not resolved: findings must be a list of objects, each with an id and a reference."
+    )
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_facets_should_resolve_subsystems_with_no_graph(tmp_path):
+    """Test everything works with no knowledge graph at all.
+
+    Given:
+        No graph, no user config, and a finding in a file and one at an
+        issue-level reference.
+    When:
+        sdlc_review_facets is called with the round's metadata.
+    Then:
+        It should report the graph absent, give the file's top-level
+        directory, report the issue-level finding unresolved, write no
+        anchor, and record the absent status in the metadata.
+    """
+    # Arrange
+    metadata = _facets_metadata(tmp_path)
+
+    # Act
+    result = await sdlc_review_facets(_FACETS_FINDINGS, str(metadata))
+
+    # Assert
+    assert result.splitlines() == [
+        "Graph: absent (no .understand-anything/knowledge-graph.json) — treated as absent, no anchor is written",
+        "B1: subsystem: src",
+        "A1: subsystem: unresolved (the reference names no file)",
+        "Unresolved: A1",
+    ]
+    meta = json.loads(metadata.read_text())
+    assert meta["graph"] == {
+        "status": "absent", "commit": None, "reason": "no .understand-anything/knowledge-graph.json"
+    }
+    assert meta["head"] == _FACETS_HEAD
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_facets_should_record_the_graph_status_for_an_empty_list(tmp_path):
+    """Test a round with no finding needing facets still records its graph status.
+
+    Given:
+        No graph and the round's metadata.
+    When:
+        sdlc_review_facets is called with an empty list.
+    Then:
+        It should report the graph absent and nothing unresolved, and record
+        the absent status in the metadata.
+    """
+    # Arrange
+    metadata = _facets_metadata(tmp_path)
+
+    # Act
+    result = await sdlc_review_facets([], str(metadata))
+
+    # Assert
+    assert result.splitlines()[1:] == ["Unresolved: none"]
+    assert json.loads(metadata.read_text())["graph"]["status"] == "absent"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_facets_should_read_the_user_subsystems_map(tmp_path):
+    """Test the subsystem comes from the live user config's glob map.
+
+    Given:
+        A user .sdlc/config.json mapping src/** to `core`.
+    When:
+        sdlc_review_facets is called for a finding in src/app.py.
+    Then:
+        It should resolve the finding to `core` and report nothing unresolved.
+    """
+    # Arrange
+    (tmp_path / ".sdlc").mkdir()
+    (tmp_path / ".sdlc/config.json").write_text(json.dumps({"subsystems": {"src/**": "core"}}))
+
+    # Act
+    result = await sdlc_review_facets([{"id": "B1", "reference": "`src/app.py:4`"}])
+
+    # Assert
+    assert result.splitlines()[1:] == ["B1: subsystem: core", "Unresolved: none"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_facets_should_refuse_on_a_malformed_config(tmp_path):
+    """Test a config the server cannot load refuses rather than guessing.
+
+    Given:
+        A user config whose subsystems map uses the reserved name `unresolved`.
+    When:
+        sdlc_review_facets is called.
+    Then:
+        It should return a refusal naming the reserved name.
+    """
+    # Arrange
+    (tmp_path / ".sdlc").mkdir()
+    (tmp_path / ".sdlc/config.json").write_text(json.dumps({"subsystems": {"src/**": "unresolved"}}))
+
+    # Act
+    result = await sdlc_review_facets([{"id": "B1", "reference": "`src/app.py:4`"}])
+
+    # Assert
+    assert result.startswith("Facets not resolved: ")
+    assert "'unresolved'" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_facets_should_anchor_findings_when_the_graph_matches_head(tmp_path):
+    """Test a compatible graph at the round's HEAD writes anchors.
+
+    Given:
+        A graph at the metadata's head, with a function node covering line 4.
+    When:
+        sdlc_review_facets is called.
+    Then:
+        It should report the graph current, anchor B1 to the function at the
+        abbreviated commit, anchor nothing for the issue-level finding, and
+        record the current status.
+    """
+    # Arrange
+    _facets_graph(tmp_path)
+    metadata = _facets_metadata(tmp_path)
+
+    # Act
+    result = await sdlc_review_facets(_FACETS_FINDINGS, str(metadata))
+
+    # Assert
+    assert result.splitlines()[:3] == [
+        "Graph: current at 0123456 — anchors are written",
+        "B1: subsystem: src; anchor: `function:src/app.py:run` @ `0123456`",
+        "A1: subsystem: unresolved (the reference names no file)",
+    ]
+    assert json.loads(metadata.read_text())["graph"]["status"] == "current"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("graph", "status"),
+    [
+        ({"commit": "fedcba9876543210fedcba9876543210fedcba98"}, "stale"),
+        ({"nodes": [{"filePath": "src/app.py"}]}, "incompatible"),
+    ],
+)
+async def test_sdlc_review_facets_should_write_no_anchor_for_a_stale_or_incompatible_graph(
+    tmp_path, graph, status
+):
+    """Test a stale or incompatible graph is treated as absent and its status recorded.
+
+    Given:
+        A graph at another commit, or one with no node carrying an id and type.
+    When:
+        sdlc_review_facets is called with the round's metadata.
+    Then:
+        It should write no anchor and record which of the two the graph was.
+    """
+    # Arrange
+    _facets_graph(tmp_path, **graph)
+    metadata = _facets_metadata(tmp_path)
+
+    # Act
+    result = await sdlc_review_facets(_FACETS_FINDINGS, str(metadata))
+
+    # Assert
+    assert result.startswith(f"Graph: {status} (")
+    assert "anchor:" not in result
+    assert json.loads(metadata.read_text())["graph"]["status"] == status
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_facets_should_note_metadata_it_cannot_read(tmp_path):
+    """Test a missing metadata file is noted, not fatal, and the graph is then stale.
+
+    Given:
+        A graph and a metadata path that does not exist, outside any repository.
+    When:
+        sdlc_review_facets is called.
+    Then:
+        It should still resolve the subsystems, treat the graph as stale
+        (no HEAD is known), and note the status was not recorded.
+    """
+    # Arrange
+    _facets_graph(tmp_path)
+    missing = tmp_path / "nowhere.meta.json"
+
+    # Act
+    result = await sdlc_review_facets(_FACETS_FINDINGS, str(missing))
+
+    # Assert
+    assert result.startswith("Graph: stale (the round's HEAD is unknown)")
+    assert "B1: subsystem: src" in result
+    assert result.endswith(f"Note: the graph status was not recorded: no readable metadata at {missing}")
+    assert not missing.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_graph_refresh_that_is_not_due():
+    """Test graph-refreshed is refused when no restore asked for a refresh.
+
+    Given:
+        A gated run with no graph config, so nothing was suppressed.
+    When:
+        sdlc_iterate_record is called with graph-refreshed.
+    Then:
+        It should refuse, saying no refresh is due.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(40, event="graph-refreshed")
+
+    # Assert
+    assert result == "Event not recorded: no knowledge-graph refresh is due."

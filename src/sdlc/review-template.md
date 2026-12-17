@@ -26,6 +26,22 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 
 **Basis legend** — every finding records what it rests on, settled by where the smallest repair lands. `defect`: a runnable artifact, a test path or a command, that fails. `criterion`: an acceptance criterion quoted verbatim, with the observable violation. `rule`: a MUST / SHALL / SHOULD rule quoted verbatim from a supplied guide, with the guide's URI, or its repository path for a project file such as `AGENTS.md`. `judgement`: everything else. `defect` and `criterion` may gate whichever role raised them; `rule` follows the raising role's Blocking policy. A blocking finding whose basis is `judgement`, missing, or failed its check carries an `**Escalated:**` line and is not re-tiered. A finding with no `**Basis:**` line predates the field and reads as `unrecorded`.
 
+<!-- nature-taxonomy:begin -->
+**Nature legend** — what kind of problem a finding is, assigned by the consolidator, never by a reviewer. Exactly one value, settled by what the repair changes:
+
+- `correctness` — the code computes the wrong result or misbehaves at runtime.
+- `contract` — a public interface, schema or format breaks what its callers or readers rely on.
+- `error-handling` — a failure path is missing, swallowed, or reported wrongly.
+- `test-gap` — behaviour that should be pinned by a test is not, or a test cannot fail.
+- `intent-mismatch` — the change does something other than what the issue asked for.
+- `docs-drift` — documentation, a skill or a docstring disagrees with the behaviour.
+- `security` — the change exposes data, trusts unchecked input, or widens access.
+- `performance` — the change costs time, memory or tokens it does not need to.
+- `maintainability` — structure, duplication or naming that makes the next change harder.
+- `style` — a convention of a supplied guide is not followed.
+- `none` — no category fits; say why after the value. A finding with no `**Nature:**` line is unassigned, which is a different thing.
+<!-- nature-taxonomy:end -->
+
 **Branch commit map (for fixup mapping):**
 - `<sha>` — `<conventional-commit subject>` (`<touched files>`)
 - `<sha>` — `<conventional-commit subject>` (`<touched files>`)
@@ -42,6 +58,9 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 <!-- iterate:begin -->
 **Origin:** <(iterate) `baseline` (round 1, or as `sdlc_iterate_origin` returns it for an omission or an `issue acceptance criterion #<n>` finding) | `latent` (it held at the previous round's HEAD; a judged answer adds `— held at <sha7>: "<quoted line>"`) | `regression of <id>@<k> (<sha>)` (a judged one adds `— absent at <sha7>: "<quoted line>"`) | `undetermined (<reason>)` — what `sdlc_iterate_origin` returned for a new finding; a carried finding keeps its origin.>
 <!-- iterate:end -->
+**Subsystem:** <What `sdlc_review_facets` returned for the finding: a subsystem name, or `unresolved (<why>)` when the reference names no file. A carried finding keeps its own.>
+**Nature:** <One value of the Nature legend, or `none — <why>`.>
+**Anchor:** <Only when `sdlc_review_facets` returned one — the graph matched HEAD: `` `<node id>` @ `<graph sha>` ``. Omit the line otherwise.>
 
 **Issue:** <What is wrong and why it matters. State the evidence concretely — quote the offending text or name the exact symbol — and tie it to the guide rule, correctness property, or role lens it violates. If roles disagreed on severity, say so here and explain the dissent.>
 
@@ -59,6 +78,8 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 ### B2 — <one-line finding title> **(BLOCKING)** — <role(s) / reviewer agreement>
 **Reference:** `<file>:<line>` *(or `<file>` / `(cross-cutting — no single line)` / `issue acceptance criterion #<n>` for a line-less finding)*
 **Basis:** <kind> — <evidence>
+**Subsystem:** <name>
+**Nature:** <value>
 
 **Issue:** <…>
 
@@ -76,6 +97,8 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 ### A1 — <one-line finding title> — <role(s) / reviewer agreement>
 **Reference:** `<file>:<line>` *(or `<file>` / `(cross-cutting — no single line)` / `issue acceptance criterion #<n>` for a line-less finding)*
 **Basis:** <kind> — <evidence>
+**Subsystem:** <name>
+**Nature:** <value>
 
 <Concise statement of the advisory observation and the lens it comes from.>
 - [x] <Recommended fix.> *(Recommended — <rationale>.)*
@@ -92,6 +115,8 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 ### I1 — <one-line finding title> — <role(s) / reviewer agreement>
 **Reference:** `<file>:<line>` *(or `<file>` / `(cross-cutting — no single line)` for a line-less finding — an `issue acceptance criterion #<n>` reference cannot apply here, since a finding that traces to a criterion is by definition on-issue)*
 **Basis:** <kind> — <evidence>
+**Subsystem:** <name>
+**Nature:** <value>
 
 <Concise statement of the observation, the lens it comes from, and — the part that puts it in this tier rather than Tier 2 — what shows it is off-issue: the code predates this PR, or no acceptance criterion covers it. Evidence is required here exactly as in the tiers above; deferring a finding is not a lower standard of proof.>
 - [x] <Recommended fix, for whoever picks this up later.> *(Recommended — <rationale>.)*

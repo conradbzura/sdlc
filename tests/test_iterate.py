@@ -16,7 +16,7 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
-from sdlc import guides, iterate
+from sdlc import guides, iterate, pr_state
 from sdlc.pr_state import ReviewFinding, ReviewFindings, parse_review_document
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -3077,3 +3077,101 @@ def test_default_churn_share_should_equal_the_bundled_config():
 
     # Act & assert
     assert iterate.DEFAULT_CHURN_SHARE == bundled["churn-share"]
+
+
+# ---------------------------------------------------------------------------
+# Facets on the round summary
+# ---------------------------------------------------------------------------
+
+
+def _faceted(finding_id, reference, nature, subsystem, origin=None):
+    return ReviewFinding(
+        id=finding_id,
+        title=f"Finding {finding_id}",
+        severity="blocking",
+        reference=reference,
+        issue="",
+        remediation="",
+        touched_commit=None,
+        basis="defect",
+        origin=origin,
+        nature=nature,
+        subsystem=subsystem,
+    )
+
+
+def test_record_round_should_keep_each_findings_nature_and_subsystem():
+    """Test the round summary carries the facets the displaced-problem and balloon checks read.
+
+    Given:
+        A gated run and a round whose finding records a nature and a subsystem.
+    When:
+        record_round is called.
+    Then:
+        The summary's open entry should carry both.
+    """
+    # Arrange
+    finding = _faceted("B1", "`src/a.py:1`", "contract", "core", origin="baseline")
+
+    # Act
+    state, _ = _round(_state(), finding)
+
+    # Assert
+    entry = state["rounds"][-1]["open"]["B1"]
+    assert (entry["nature"], entry["subsystem"]) == ("contract", "core")
+
+
+@pytest.mark.parametrize(("nature", "stops"), [("contract", True), ("none", False)])
+def test_record_round_should_stop_on_a_displaced_problem(nature, stops):
+    """Test the displaced-problem cap fires end to end from recorded natures.
+
+    Given:
+        Round 1 with B1 at src/a.py, then round 2 with B1 still open and a
+        new regression B2 of B1 at src/b.py, both of a taxonomy nature or
+        both `none`.
+    When:
+        record_round records round 2.
+    Then:
+        It should stop on displaced-problem for the taxonomy nature, and not
+        for `none`.
+    """
+    # Arrange
+    state, _ = _round(_state(), _faceted("B1", "`src/a.py:1`", nature, "src", origin="baseline"))
+
+    # Act
+    _, verdict = _round(
+        state,
+        _faceted("B1", "`src/a.py:1`", nature, "src", origin="baseline"),
+        _faceted("B2", "`src/b.py:3`", nature, "src", origin="regression of B1@1 (abc1234)"),
+    )
+
+    # Assert
+    assert (verdict.verdict == "stop" and verdict.condition == "displaced-problem") is stops
+
+
+@pytest.mark.parametrize(("raw", "noted"), [(None, True), ("doc-drift", True), ("none — no category fits", False)])
+def test_record_round_should_note_a_regression_with_no_taxonomy_nature(raw, noted):
+    """Test a regression whose nature is missing or misspelled is named, not silently skipped.
+
+    Given:
+        Round 1 with B1 of nature `contract`, then round 2 adding regression
+        B2 of B1 whose Nature line is absent, misspelled (`doc-drift`), or
+        `none — <why>`.
+    When:
+        record_round folds round 2 in.
+    Then:
+        For the absent and misspelled natures the summary should list B2 in
+        unassigned_natures and the verdict carry a note that the
+        displaced-problem check skipped it; for `none` neither.
+    """
+    # Arrange
+    b1 = _faceted("B1", "`src/a.py:1`", "contract", "src", origin="baseline")
+    state, _ = _round(_state(), b1)
+    b2 = _faceted("B2", "`src/b.py:3`", pr_state.parse_nature(raw), "src", origin="regression of B1@1 (abc1234)")
+
+    # Act
+    state, verdict = _round(state, b1, b2)
+
+    # Assert
+    assert state["rounds"][-1]["unassigned_natures"] == (["B2"] if noted else [])
+    assert any("B2" in note and "displaced-problem check skipped" in note for note in verdict.notes) is noted

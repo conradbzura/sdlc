@@ -1,6 +1,7 @@
 """Tests for sdlc.pr_state — gh wrappers and PR-state dispatch."""
 
 import json
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -29,6 +30,7 @@ from sdlc.pr_state import (
     render_outline,
     resolve_repo,
 )
+from skill_text import taxonomy_block
 
 
 def _review_document(blocking="", advisory="", incidental=None):
@@ -1308,6 +1310,58 @@ class TestReviewFindings:
 
         # Assert
         assert "Origin: baseline" in rendered
+
+    def test_format_should_render_the_facets(self, tmp_path):
+        """Test the rendered feedback block carries each finding's facets.
+
+        Given:
+            A parsed document whose finding has a Subsystem, a Nature and an
+            Anchor line.
+        When:
+            format is called.
+        Then:
+            It should include all three.
+        """
+        # Arrange
+        result = _parse_one(
+            tmp_path,
+            _review_document(
+                blocking=_faceted_finding(
+                    "**Subsystem:** server",
+                    "**Nature:** contract",
+                    "**Anchor:** `function:src/sdlc/server.py:run` @ `abc1234`",
+                )
+            ),
+        )
+
+        # Act
+        rendered = result.format()
+
+        # Assert
+        assert "Subsystem: server" in rendered
+        assert "Nature: contract" in rendered
+        assert "Anchor: function:src/sdlc/server.py:run @ abc1234" in rendered
+
+    def test_format_should_render_no_facets_for_a_legacy_finding(self, tmp_path):
+        """Test a finding written before facets renders as it always did.
+
+        Given:
+            A parsed document whose finding has no facet lines.
+        When:
+            format is called.
+        Then:
+            It should include no Subsystem, Nature or Anchor line.
+        """
+        # Arrange
+        result = _parse_one(tmp_path, _review_document(blocking=_based_finding("**Basis:** defect — `x`")))
+
+        # Act
+        rendered = result.format()
+
+        # Assert
+        assert "Subsystem:" not in rendered
+        assert "Nature:" not in rendered
+        assert "Anchor:" not in rendered
 
 
 def test_parse_review_document_should_extract_a_blocking_finding(tmp_path):
@@ -3709,10 +3763,45 @@ def _review_documents(draw):
             escalated = draw(
                 st.sampled_from(["", "**Escalated:** judgement basis\n"])
             )
+            # The facets, written after the basis lines. Each is optional, so
+            # a legacy finding has none; the shapes include the reserved word,
+            # a legal name that begins with it, an off-taxonomy nature and a
+            # malformed anchor, which must all survive the outline as parsed.
+            subsystem = draw(
+                st.sampled_from(
+                    [
+                        "",
+                        "**Subsystem:** server\n",
+                        "**Subsystem:** `src/sdlc`\n",
+                        "**Subsystem:** unresolved (the reference names no file)\n",
+                        "**Subsystem:** unresolved-legacy\n",
+                        "**Subsystem:** unresolved/\n",
+                    ]
+                )
+            )
+            nature = draw(
+                st.sampled_from(
+                    [
+                        "",
+                        "**Nature:** contract\n",
+                        "**Nature:** none — no category fits\n",
+                        "**Nature:** bug\n",
+                    ]
+                )
+            )
+            anchor = draw(
+                st.sampled_from(
+                    [
+                        "",
+                        "**Anchor:** `function:src/mod.py:f` @ `abc1234`\n",
+                        "**Anchor:** malformed\n",
+                    ]
+                )
+            )
             rendered.append(
                 f"### {finding_id} — Title {index}{marker} — aie (1/3)\n"
                 f"**Reference:** `src/mod.py:{index}`\n"
-                f"{basis}{escalated}\n"
+                f"{basis}{escalated}{subsystem}{nature}{anchor}\n"
                 f"{evidence}"
                 f"**Issue:** {issue}\n\n"
                 f"**Remediation:**\n- [x] Fix it.\n"
@@ -3740,11 +3829,12 @@ def test_render_outline_should_preserve_every_finding_identity(
     Given:
         Any review document over the shapes that have broken this parser —
         fenced bodies, nested fences, paragraphs opening with a bold span,
-        blocking markers on any tier, and an absent incidental tier.
+        blocking markers on any tier, an absent incidental tier, and present,
+        absent, reserved, off-taxonomy or malformed facet lines.
     When:
         The document is rendered as an outline and both are parsed.
     Then:
-        Each finding's identity tuple — basis and escalation included — should
+        Each finding's identity tuple — basis, escalation and facets included — should
         be unchanged. The outline is what every endpoint injects, so a finding
         it drops or re-tiers is a finding the consumer never learns exists,
         and a basis it drops is a gating decision the consumer cannot make.
@@ -3770,6 +3860,10 @@ def test_render_outline_should_preserve_every_finding_identity(
                 f.basis,
                 f.basis_evidence,
                 f.escalated,
+                f.subsystem,
+                f.nature,
+                f.anchor,
+                f.anchor_commit,
             )
             for f in parse_review_document(path, issue_number=1, iteration=1).findings
         ]
@@ -5231,3 +5325,412 @@ def test_render_outline_should_keep_the_origin_line(tmp_path):
     assert "**Origin:** latent" in outline
     assert "**Issue:**" not in outline
 
+
+
+# ---------------------------------------------------------------------------
+# Facets: subsystem, nature and the graph anchor
+# ---------------------------------------------------------------------------
+
+
+def _faceted_finding(*lines, finding_id="B1"):
+    """A blocking finding with a Basis line followed by the given facet lines."""
+    return _based_finding("**Basis:** defect — `x`", "\n".join(lines), finding_id=finding_id)
+
+
+ISSUE_NATURES = (
+    "correctness",
+    "contract",
+    "error-handling",
+    "test-gap",
+    "intent-mismatch",
+    "docs-drift",
+    "security",
+    "performance",
+    "maintainability",
+    "style",
+)
+
+
+def test_natures_should_be_the_issues_closed_taxonomy():
+    """Test the parser's vocabulary is the ten values the issue names, in order.
+
+    Given:
+        pr_state.NATURES, parsed from nature-taxonomy.md at import.
+    When:
+        It is read.
+    Then:
+        It should be the ten taxonomy values, without `none` or `unassigned`.
+    """
+    # Act
+    natures = pr_state.NATURES
+
+    # Assert
+    assert natures == ISSUE_NATURES
+    assert pr_state.NATURE_NONE not in natures
+    assert pr_state.NATURE_UNASSIGNED not in natures
+
+
+def test_natures_should_list_every_value_the_block_defines():
+    """Test every bulleted value of the block is either a nature or `none`.
+
+    Given:
+        The canonical taxonomy block.
+    When:
+        Its bulleted values are collected.
+    Then:
+        They should be NATURES followed by `none`, so a value added to the
+        text cannot be missed by the parser.
+    """
+    # Act
+    values = re.findall(r"^- `([a-z-]+)` — ", taxonomy_block(), flags=re.MULTILINE)
+
+    # Assert
+    assert tuple(values) == (*pr_state.NATURES, pr_state.NATURE_NONE)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("correctness", "correctness"),
+        ("`contract`", "contract"),
+        ("Docs-Drift — the skill disagrees", "docs-drift"),
+        ("none — the finding is a question, not a problem", "none"),
+        ("`none` — no category fits", "none"),
+        (None, "unassigned"),
+        ("", "unassigned"),
+        ("naming", "unassigned"),
+        ("— dangling", "unassigned"),
+    ],
+)
+def test_parse_nature_should_read_the_first_word(value, expected):
+    """Test a Nature value reads as a taxonomy value, `none` or `unassigned`.
+
+    Given:
+        A taxonomy value (bare, backticked or capitalised, with or without a
+        trailing reason), `none` with its reason, a missing value, or a word
+        outside the taxonomy.
+    When:
+        parse_nature is called.
+    Then:
+        It should return the value, `none`, or `unassigned` for anything not
+        assigned from the taxonomy.
+    """
+    # Act
+    result = pr_state.parse_nature(value)
+
+    # Assert
+    assert result == expected
+
+
+@settings(max_examples=200)
+@given(st.text(max_size=40))
+def test_parse_nature_should_return_a_known_value_for_any_text(value):
+    """Test parse_nature is total over its closed vocabulary.
+
+    Given:
+        Any text.
+    When:
+        parse_nature is called.
+    Then:
+        It should return a nature, `none` or `unassigned`, never anything else.
+    """
+    # Act
+    result = pr_state.parse_nature(value)
+
+    # Assert
+    assert result in (*pr_state.NATURES, "none", "unassigned")
+
+
+@settings(max_examples=100)
+@given(st.sampled_from(ISSUE_NATURES), st.sampled_from(["", " — why", "`", " (x)"]))
+def test_parse_nature_should_round_trip_every_taxonomy_value(nature, suffix):
+    """Test a written taxonomy value always reads back as itself.
+
+    Given:
+        Any taxonomy value followed by a reason, a backtick or nothing.
+    When:
+        parse_nature is called on it.
+    Then:
+        It should return the value.
+    """
+    # Act
+    result = pr_state.parse_nature(f"{nature}{suffix}")
+
+    # Assert
+    assert result == nature
+
+
+def test_parse_review_document_should_read_a_findings_facets(tmp_path):
+    """Test the Subsystem, Nature and Anchor lines are read onto the finding.
+
+    Given:
+        A blocking finding with all three facet lines.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read the subsystem, the nature, the anchor node and the
+        graph commit, and keep the basis.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path,
+        _review_document(
+            blocking=_faceted_finding(
+                "**Subsystem:** `skills`",
+                "**Nature:** docs-drift",
+                "**Anchor:** `function:src/sdlc/server.py:App.run` @ `abc1234`",
+            )
+        ),
+    )
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.subsystem == "skills"
+    assert finding.nature == "docs-drift"
+    assert (finding.anchor, finding.anchor_commit) == ("function:src/sdlc/server.py:App.run", "abc1234")
+    assert finding.basis == "defect"
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("**Nature:** none — the finding is a question", "none"),
+        ("**Nature:** naming", "unassigned"),
+        ("", "unassigned"),
+    ],
+)
+def test_parse_review_document_should_keep_none_apart_from_unassigned(tmp_path, line, expected):
+    """Test "no category fits" and "not assigned" are distinct values.
+
+    Given:
+        A finding whose Nature is `none — <why>`, a word outside the
+        taxonomy, or absent.
+    When:
+        parse_review_document is called.
+    Then:
+        Its nature should be `none` for the first and `unassigned` for the others.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_faceted_finding(line)))
+
+    # Assert
+    assert result.findings[0].nature == expected
+
+
+def test_parse_review_document_should_read_an_unresolved_subsystem(tmp_path):
+    """Test an unresolved subsystem reads as `unresolved`, without its reason.
+
+    Given:
+        A finding whose Subsystem line is `unresolved (the reference names no file)`.
+    When:
+        parse_review_document is called.
+    Then:
+        Its subsystem should be `unresolved`.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path,
+        _review_document(blocking=_faceted_finding("**Subsystem:** unresolved (the reference names no file)")),
+    )
+
+    # Assert
+    assert result.findings[0].subsystem == "unresolved"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("unresolved-legacy", "unresolved-legacy"),
+        ("`unresolved_cases`", "unresolved_cases"),
+        ("unresolvedish", "unresolvedish"),
+        ("Unresolved", "unresolved"),
+        ("unresolved(no file)", "unresolved"),
+        ("unresolved/", "unresolved/"),
+        ("Unresolved/", "Unresolved/"),
+    ],
+)
+def test_parse_review_document_should_read_only_the_reserved_word_as_unresolved(tmp_path, value, expected):
+    """Test a subsystem name that merely begins with the reserved word reads as written.
+
+    Given:
+        A finding whose Subsystem line is a legal name starting with
+        `unresolved` (including a top-level directory spelled as the
+        reserved word, which resolve_subsystem writes with a trailing slash),
+        or the reserved word itself, alone or with a reason.
+    When:
+        parse_review_document is called.
+    Then:
+        Only the reserved word (any case, optionally followed by a
+        parenthetical) should read as `unresolved`; every other name should
+        round-trip unchanged.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_faceted_finding(f"**Subsystem:** {value}")))
+
+    # Assert
+    assert result.findings[0].subsystem == expected
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, {}),
+        ("{bad", {}),
+        ("[1, 2]", {}),
+        ('{"head": "abc", "graph": {"status": "absent"}}', {"head": "abc", "graph": {"status": "absent"}}),
+    ],
+    ids=["absent", "not-json", "not-an-object", "object"],
+)
+def test_read_metadata_should_return_the_object_or_empty(tmp_path, content, expected):
+    """Test the one tolerant reader of a round's metadata.
+
+    Given:
+        A round's metadata path that is missing, not JSON, a JSON array, or
+        a JSON object.
+    When:
+        read_metadata is called on it.
+    Then:
+        It should return the object, and an empty dict in every other case.
+    """
+    # Arrange
+    path = tmp_path / "review-1.meta.json"
+    if content is not None:
+        path.write_text(content)
+
+    # Act
+    result = pr_state.read_metadata(path)
+
+    # Assert
+    assert result == expected
+
+
+@pytest.mark.parametrize("line", ["**Anchor:** `function:a.py:f`", "**Anchor:**  @ `abc1234`", "**Anchor:** `n` @ "])
+def test_parse_review_document_should_ignore_a_malformed_anchor(tmp_path, line):
+    """Test an Anchor line missing its node or its commit records no anchor.
+
+    Given:
+        An Anchor line with no commit, no node, or an empty commit.
+    When:
+        parse_review_document is called.
+    Then:
+        The finding's anchor and anchor commit should both be None.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_faceted_finding(line)))
+
+    # Assert
+    assert (result.findings[0].anchor, result.findings[0].anchor_commit) == (None, None)
+
+
+def test_parse_review_document_should_parse_a_document_without_facets(tmp_path):
+    """Test a document written before facets still parses, with the defaults.
+
+    Given:
+        A document whose blocking and advisory findings carry no facet lines.
+    When:
+        parse_review_document is called.
+    Then:
+        Every finding should have no subsystem, an unassigned nature and no anchor.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_BLOCKING_FINDING, advisory=_ADVISORY_FINDING))
+
+    # Assert
+    assert [(f.subsystem, f.nature, f.anchor, f.anchor_commit) for f in result.findings] == [
+        (None, "unassigned", None, None)
+    ] * 2
+
+
+def test_parse_review_document_should_read_an_advisory_issue_after_facet_lines(tmp_path):
+    """Test facet lines between the Reference and an advisory's bare paragraph are skipped.
+
+    Given:
+        An advisory finding whose bare issue follows Basis, Subsystem, Nature
+        and Anchor lines.
+    When:
+        parse_review_document is called.
+    Then:
+        It should capture the paragraph as the issue, without any facet line,
+        and read the facets.
+    """
+    # Arrange
+    finding = _ADVISORY_FINDING.replace(
+        "**Reference:** `src/sdlc/server.py`\n",
+        "**Reference:** `src/sdlc/server.py`\n"
+        "**Basis:** judgement — reads poorly\n"
+        "**Subsystem:** src\n"
+        "**Nature:** style\n"
+        "**Anchor:** `file:src/sdlc/server.py` @ `abc1234`\n",
+    )
+
+    # Act
+    result = _parse_one(tmp_path, _review_document(advisory=finding))
+
+    # Assert
+    parsed = result.findings[0]
+    assert "readability nit" in parsed.issue
+    assert all(label not in parsed.issue for label in ("**Subsystem:**", "**Nature:**", "**Anchor:**"))
+    assert (parsed.subsystem, parsed.nature, parsed.anchor) == ("src", "style", "file:src/sdlc/server.py")
+
+
+def test_render_outline_should_keep_the_facet_lines(tmp_path):
+    """Test the outline the implement loop and phase 2 read keeps every facet.
+
+    Given:
+        A finding carrying Basis, Origin, Subsystem, Nature and Anchor lines.
+    When:
+        render_outline is called.
+    Then:
+        Every one of those lines should survive while the Issue body is elided.
+    """
+    # Arrange
+    lines = (
+        "**Origin:** latent",
+        "**Subsystem:** server",
+        "**Nature:** correctness",
+        "**Anchor:** `function:src/sdlc/server.py:run` @ `abc1234`",
+    )
+    path = tmp_path / "review-1.md"
+    path.write_text(_review_document(blocking=_faceted_finding(*lines)))
+
+    # Act
+    outline = render_outline(path)
+
+    # Assert
+    assert all(line in outline for line in ("**Basis:** defect — `x`", *lines))
+    assert "**Issue:**" not in outline
+
+
+def test_render_outline_should_round_trip_the_facets(tmp_path):
+    """Test parsing the outline yields the same facets as parsing the document.
+
+    Given:
+        A document whose finding carries all three facets.
+    When:
+        The outline is rendered and parsed.
+    Then:
+        Its finding should carry the same subsystem, nature and anchor.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    path.write_text(
+        _review_document(
+            blocking=_faceted_finding(
+                "**Subsystem:** server", "**Nature:** contract", "**Anchor:** `file:a.py` @ `abc1234`"
+            )
+        )
+    )
+    outline_path = tmp_path / "review-2.md"
+    outline_path.write_text(render_outline(path))
+
+    # Act
+    original = parse_review_document(path, issue_number=42, iteration=1).findings[0]
+    echoed = parse_review_document(outline_path, issue_number=42, iteration=2).findings[0]
+
+    # Assert
+    assert (echoed.subsystem, echoed.nature, echoed.anchor, echoed.anchor_commit) == (
+        original.subsystem,
+        original.nature,
+        original.anchor,
+        original.anchor_commit,
+    )

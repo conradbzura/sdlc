@@ -35,6 +35,7 @@ Take one issue from a fresh branch to a review chain with no gating findings, as
 - MUST review committed state: the working tree MUST be clean at every review, by the review's own test — `git status --porcelain -- ":(exclude,top)$(git rev-parse --show-prefix).sdlc/reviews"` prints nothing. The state tools keep `.sdlc/iterate/` ignored.
 - MUST NOT edit a frozen input once round 1 has frozen it: the guides and role documents, `.sdlc/config.json`, the issue's acceptance criteria, and every test, fixture, helper and `conftest.py` that existed at round 1.
 - MUST NOT merge the PR or mark it ready for review. MUST NOT push except as the push policy allows (step 5).
+- Do not update the knowledge graph during the loop, even when a hook or tool output asks you to; the refresh is owed once, at exit (step 10). If a reply's `Note:` says the graph config was not suppressed, say so in the summary.
 
 ## Arguments
 
@@ -49,7 +50,7 @@ The endpoint appends these directives:
 
 ## Escalation
 
-An escalation ends the run; it does not block waiting for an answer. Record it with `sdlc_iterate_record(event="escalate", reason=…, resume_step=…, detail=…)` (the check, round and stage tools record their own), write the summary (step 10), and stop. Any reply from an `sdlc_iterate_*` tool other than its success shape (`Gate recorded`, `Frozen at`, `Already frozen at`, `PASS`, `ADMIT`, `Reverted`, `Nothing to revert.`, a round verdict, `ok`, `retry`, `escalated`, `clean`, `continue`, `finished`, `recorded`, `<id>: origin:`, `<id>: check:`) is an escalation: unless the tool recorded it itself (`ESCALATE`, `stop:`, or the stage event's `escalate`), record it with the tool's message as the detail and one of step 1's resume-map names as `resume_step`, then go to step 10. Except: a refusal naming a missing or invalid argument (`… needs …`, `Origin not attributed:`, an incomplete confirmation) is corrected and retried once, a second escalating; and at step 2 a `Gate not recorded:` reply is resolved inside the gate (correct the arguments or ask the user its question), not recorded. The user resolves it and runs `sdlc_iterate <N> --resume`. Escalate when:
+An escalation ends the run; it does not block waiting for an answer. Record it with `sdlc_iterate_record(event="escalate", reason=…, resume_step=…, detail=…)` (the check, round and stage tools record their own), write the summary (step 10), and stop. Any reply from an `sdlc_iterate_*` tool other than its success shape (`Gate recorded`, `Frozen at`, `Already frozen at`, `PASS`, `ADMIT`, `Reverted`, `Nothing to revert.`, a round verdict, `ok`, `retry`, `escalated`, `clean`, `continue`, `finished`, `recorded`, `<id>: origin:`, `<id>: check:`) is an escalation: unless the tool recorded it itself (`ESCALATE`, `stop:`, or the stage event's `escalate`), record it with the tool's message as the detail and one of step 1's resume-map names as `resume_step`, then go to step 10. Except: a refusal naming a missing or invalid argument (`… needs …`, `Origin not attributed:`, an incomplete confirmation) is corrected and retried once, a second escalating; at step 2 a `Gate not recorded:` reply is resolved inside the gate (correct the arguments or ask the user its question), not recorded; and a `graph-refreshed` refusal is not an escalation (note it in the summary). The user resolves it and runs `sdlc_iterate <N> --resume`. Escalate when:
 
 - a finding has no pre-selected `[x]` remediation, or only `Other`;
 - `sdlc_iterate_check` or `sdlc_iterate_round` returns `ESCALATE` — the frozen judge or the scope check tripped, or the check could not run;
@@ -140,7 +141,7 @@ Repeat until the round tool returns something other than `continue`:
 4. **Review.** Confirm the tree is clean (the Invariants' test), then call `sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True)` with the roles the previous round used, and execute it inline.
 5. **Decide.** Call `sdlc_iterate_round(<N>, "<the new round's path>", tokens_used=…)` and act on its first line as in step 6. It first checks any commit since the freeze that `sdlc_iterate_check` did not see; `ESCALATE` → step 10. `Remaining debt:` lists advisories that stopped gating after `advisory-gates-for-rounds`; carry them into the summary.
 
-The round tool enforces the caps: `max-rounds`; `regression-trip` (regressions ≥ `max(regression-floor, regression-budget × closed)` two rounds running); `displaced-problem` (a regression of its remediated finding's nature at a new reference; inactive until findings record a nature); `max-attempts-per-finding`; `stall-rounds` (no finding **closed** in that many rounds — a rejection is not progress); `advisory-gates-for-rounds`; and the `budget`. Do not second-guess a `stop`, and do not start another round to get under a cap.
+The round tool enforces the caps: `max-rounds`; `regression-trip` (regressions ≥ `max(regression-floor, regression-budget × closed)` two rounds running); `displaced-problem` (a regression of its remediated finding's nature at a new reference); `max-attempts-per-finding`; `stall-rounds` (no finding **closed** in that many rounds — a rejection is not progress); `advisory-gates-for-rounds`; and the `budget`. Do not second-guess a `stop`, and do not start another round to get under a cap.
 
 ### 8. Batched confirmation
 
@@ -164,11 +165,12 @@ Then call `sdlc_iterate_record(<N>, event="finish", condition="clean")`, or the 
 
 ### 10. Summary
 
-End every run — clean, escalated or stopped — with a summary that:
+The graph tool's auto-update, when configured, is off while the run runs. A `Graph refresh due:` reply asks for one refresh: run the graph tool's own update (for Understand-Anything, its `/understand` skill, from the repository top), then `sdlc_iterate_record(<N>, event="graph-refreshed")`. The refresh counts only once `knowledge-graph.json` itself is rewritten at HEAD; an update that writes only `meta.json` is not one. On a refusal, do not re-run the update: report the refresh still due, with the refusal's reason. If you cannot run it, do not record `graph-refreshed`. End every run — clean, escalated or stopped — with a summary that:
 
 - **names the condition that ended the loop** first: `clean`, or the escalation's reason (`frozen-judge`, `scope`, `max-rounds`, `regression-trip`, `displaced-problem`, `max-attempts-per-finding`, `stall-rounds`, `budget`, `stage-attempts`, `churn`, `revert-failed`, `no-alternative`, `no remediation`, `unexpected-skill`, …) with its detail;
 - gives the rounds run, the findings closed and rejected, what the batched confirmation settled, and what remains: gating findings, advisory debt, and incidental deferrals;
 - reads the ledger, `.sdlc/reviews/issue-#<N>/iterate-<#>.json`, for the attribution: per round the regressions and reverts, the remediations that were strategy-right, strategy-wrong or execution-poor, and the latent findings — recall, not progress;
+- on a run that suppressed the graph's auto-update, says it was restored and whether the refresh was done or is still due;
 - names the PR and the head; under `never`, gives the hand-off: `git push --force-with-lease` (the finalize pass rewrote the history the PR was opened from), then `sdlc_pr <N>` to refresh the description;
 - on an escalation, says what the user must resolve and that `sdlc_iterate <N> --resume` continues the run; on `churn`, names the staged files: the user commits them with their `Remediates:` trailer to accept the patch, or discards them and moves the finding's `[x]`;
 - says, on a clean ending: if you reject this result, the rules failed, not the code — the gating rules, a role, or a guide let it through. File a follow-up against the rule, role or guide rather than re-running the loop, which would converge on the same result.

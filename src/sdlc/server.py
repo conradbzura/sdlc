@@ -8,7 +8,7 @@ from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 
-from sdlc import attribution, guides, ledger, pr_state
+from sdlc import attribution, facets, guides, ledger, pr_state
 from sdlc import iterate as iterate_state
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -862,7 +862,7 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
             pass
     push = state.get("push") if state is not None else None
     if push is None:
-        push = _iterate_caps()["push"]
+        push = _config_section("iterate")["push"]
     lines = [_REVIEW_ITERATE_DIRECTIVE, f"Iterate push policy: {push}"]
     answers = iterate_state.confirmation_answers(state) if rereview and state else None
     if answers is not None:
@@ -1001,6 +1001,85 @@ async def sdlc_review_findings(document: str, ids: list[str]) -> str:
 
 
 @mcp.tool()
+async def sdlc_review_facets(findings: list[dict], metadata: str | None = None) -> str:
+    """Resolve each finding's subsystem and knowledge-graph anchor for consolidation.
+
+    Call from the review's step 8 once every round, once the findings have
+    ids, with every finding that has no `**Subsystem:**` line yet — the new
+    ones, and a carried finding written before the facets existed — or with
+    an empty list when there are none, which records the graph status alone.
+    A carried finding keeps the facets it was written with. Returns:
+
+    * `Graph: current at <sha> …` or `Graph: <absent|incompatible|stale>
+      (<why>) …`. Only a graph in Understand-Anything's format
+      (`.understand-anything/knowledge-graph.json` with
+      `project.gitCommitHash` and `nodes[]` carrying `id` and `type`) whose
+      commit is the round's HEAD is current; any other is treated as absent.
+      With `metadata`, the status is also recorded in that file as `graph`.
+    * One `<id>: subsystem: <name>` line per finding — write
+      `**Subsystem:** <name>` on it — or `<id>: subsystem: unresolved (<why>)`
+      when the reference names no file; write that value as given, so the
+      finding is reported rather than dropped. A line may end
+      `; anchor: `<node>` @ `<sha>`` — write `**Anchor:** `<node>` @ `<sha>``
+      on that finding. No anchor, no line.
+    * `Unresolved: <ids>` or `Unresolved: none`.
+    * With `metadata`, a final `Note:` line when the status could not be
+      recorded in that file.
+
+    The subsystem is the first pattern of the config's `subsystems` glob map
+    the reference's file matches, else its top-level directory (`.` at the
+    repository top). A refusal returns `Facets not resolved: <why>`.
+
+    Args:
+        findings: One object per finding, `{"id": "B4", "reference":
+            "src/x.py:12"}`, the reference as the finding's `**Reference:**`
+            line gives it.
+        metadata: The `Review metadata:` path of the round being consolidated.
+            Its `head` is the round's HEAD (else `git rev-parse HEAD`), and
+            the graph status is written into it.
+    """
+    if not isinstance(findings, list) or not all(
+        isinstance(f, dict) and str(f.get("id", "")).strip() for f in findings
+    ):
+        return "Facets not resolved: findings must be a list of objects, each with an id and a reference."
+    try:
+        subsystems = _config_section("subsystems")
+    except ValueError as exc:
+        return f"Facets not resolved: {exc}"
+    meta = pr_state.read_metadata(metadata) if metadata is not None else {}
+    head = meta.get("head") if isinstance(meta.get("head"), str) else None
+    top = _repo_top()
+    if head is None:
+        try:
+            head = attribution.git(top, "rev-parse", "HEAD").strip() or None
+        except ValueError:
+            head = None
+    graph = facets.load_graph(top, head)
+    lines, unresolved = facets.resolve(findings, subsystems, graph)
+    note = ""
+    if metadata is not None:
+        if meta:
+            meta["graph"] = graph.record()
+            try:
+                Path(metadata).write_text(json.dumps(meta, indent=2) + "\n")
+            except OSError as exc:
+                note = f"\nNote: the graph status was not recorded in {metadata}: {exc}"
+        else:
+            note = f"\nNote: the graph status was not recorded: no readable metadata at {metadata}"
+    return "\n".join(
+        [graph.render(), *lines, f"Unresolved: {', '.join(unresolved) or 'none'}"]
+    ) + note
+
+
+def _repo_top() -> Path:
+    """Return the top of the repository the server runs in, else the working directory."""
+    try:
+        return attribution.toplevel(Path.cwd())
+    except ValueError:
+        return Path.cwd()
+
+
+@mcp.tool()
 async def sdlc_role(name: str) -> str:
     """Author a review role document.
 
@@ -1020,16 +1099,15 @@ async def sdlc_role(name: str) -> str:
     )
 
 
-def _iterate_caps() -> dict:
-    """Return the `iterate` config section as the config reads on disk now.
+def _config_section(name: str) -> dict:
+    """Return the config section ``name`` as the config reads on disk now.
 
     `_state` is loaded once, when the server starts, and the server lives for
-    the whole session; every iterate entry point reads the config afresh so
-    that an edit takes effect without a restart — a cap raised to resolve a
-    cap stop, or a cap set before a new run. A malformed config raises
+    the whole session; this is read by any entry point whose behaviour should
+    follow a config edit without a restart. A malformed config raises
     ``ValueError``.
     """
-    return guides.load_config(Path.cwd(), PACKAGE_DIR)[0].get("iterate", {})
+    return guides.load_config(Path.cwd(), PACKAGE_DIR)[0].get(name, {})
 
 
 def _frozen_files() -> list[Path]:
@@ -1113,18 +1191,77 @@ def _check_report(commit: str, violations: list[iterate_state.Violation]) -> str
 def _save(path: Path, state: dict, issue_number: int) -> str:
     """Save the run's state, then rebuild the ledger of every review it touched.
 
-    Returns ``""``, or a ``Note:`` line when the ledger could not be written:
-    the state — what ``--resume`` reads — is saved first and stands either
-    way, and the ledger can be rebuilt from it on the next save.
+    Returns ``""``, or the ``Graph refresh due:`` request when a restore
+    makes a refresh due, and ``Note:`` lines when the graph config could not
+    be suppressed or restored, or the ledger could not be written: the state —
+    what ``--resume`` reads — is saved first and stands either way, and the
+    ledger can be rebuilt from it on the next save. When saving the state
+    fails, the config is put back as the last saved state has it before the
+    error propagates: restored when this save had just suppressed it, so the
+    original text never exists only in memory, and suppressed again when
+    this save had just restored it, so a resumed run does not run with
+    auto-update on while its state says it is suppressed.
     """
-    iterate_state.save(path, state)
+    was_active = bool((state.get("graph") or {}).get("active"))
+    graph_note = _sync_graph_auto_update(state)
+    try:
+        iterate_state.save(path, state)
+    except BaseException:
+        record = state.get("graph") or {}
+        if record.get("active") and not was_active:
+            state["graph"] = facets.restore_auto_update(_repo_top(), record)
+        elif was_active and not record.get("active"):
+            state["graph"] = facets.resume_suppression(_repo_top(), record)
+        raise
     try:
         ledger.write_all(
             state, issue_number=issue_number, repo=Path.cwd(), state_path=path.as_posix()
         )
     except (OSError, ValueError, TypeError) as exc:
-        return f"\nNote: the iterate ledger was not written: {exc}"
-    return ""
+        return f"{graph_note}\nNote: the iterate ledger was not written: {exc}"
+    return graph_note
+
+
+def _sync_graph_auto_update(state: dict) -> str:
+    """Suppress or restore the graph tool's auto-update in ``state`` (in place); return a note.
+
+    A running run suppresses it (`facets.suppress_auto_update`): on its first
+    save, and again after a resume. A run that has exited — finished or
+    escalated — restores it, and the note tells the agent to refresh the
+    graph once and record that it did. Done here because every exit and
+    every resume goes through `_save`. ``state`` is updated in place, so a
+    caller saving the same state twice does not suppress twice — a second
+    suppression would read the already-suppressed config and record that
+    nothing was configured. A suppression that could not be written is
+    recorded ``failed`` and a restore that could not be written leaves the
+    record active; either way the note carries a ``Note:`` line saying why
+    and the next save tries again.
+    """
+    record = state.get("graph")
+    top = _repo_top()
+    note = ""
+    if state["status"] == "running":
+        if record is None:
+            record = facets.suppress_auto_update(top)
+        else:
+            record = facets.resume_suppression(top, record)
+    elif record is not None and record.get("active"):
+        record = facets.restore_auto_update(top, record)
+        if not record.get("active"):
+            note = (
+                "\nGraph refresh due: the knowledge graph's auto-update, suppressed "
+                "during the run, is restored. Refresh the graph once now with the "
+                "graph tool's own update (for Understand-Anything, its /understand "
+                "skill, from the repository top), then call "
+                "sdlc_iterate_record(event=\"graph-refreshed\"). If you cannot run "
+                "it, do not record graph-refreshed; say in the summary that the "
+                "refresh is still due."
+            )
+    if record is not None and "error" in record:
+        record = dict(record)
+        note += f"\nNote: {record.pop('error')}"
+    state["graph"] = record
+    return note
 
 
 def _record_commits(issue_number: int, state: dict, shas: list[str]) -> str:
@@ -1174,7 +1311,9 @@ async def sdlc_iterate(issue_number: int, resume: bool = False) -> str:
     A refusal is returned as a string beginning `Cannot start an iterate
     run for #<N>:` or `Cannot resume the iterate run for #<N>:`; a fresh
     start over an existing state file returns `An iterate run for #<N>
-    already exists at <path> (status: …). Pass resume=True …`.
+    already exists at <path> (status: …). Pass resume=True …`. A resumed
+    run's reply may carry `Note:` lines when the graph config or the
+    iterate ledger could not be written.
 
     Args:
         issue_number: The GitHub issue to iterate on.
@@ -1186,7 +1325,7 @@ async def sdlc_iterate(issue_number: int, resume: bool = False) -> str:
     """
     path = iterate_state.state_path(issue_number)
     try:
-        caps = _iterate_caps()
+        caps = _config_section("iterate")
     except ValueError as exc:
         if resume:
             return f"Cannot resume the iterate run for #{issue_number}: {exc}"
@@ -1259,8 +1398,8 @@ async def sdlc_iterate_gate(
     to record a change the user approved: pass only what changed, and every
     other argument is kept. Returns `Gate recorded at <path>.` and the
     rendered state, or a refusal beginning `Gate not recorded:`. A reply
-    may end with `Note: the iterate ledger was not written: …`; the run's
-    state is saved either way.
+    may end with `Note:` lines when the graph config or the iterate ledger
+    could not be written; the run's state is saved either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1282,7 +1421,7 @@ async def sdlc_iterate_gate(
     """
     path = iterate_state.state_path(issue_number)
     try:
-        caps = _iterate_caps()
+        caps = _config_section("iterate")
         if path.is_file():
             state = iterate_state.amend_gate(
                 iterate_state.load(path),
@@ -1329,8 +1468,9 @@ async def sdlc_iterate_freeze(issue_number: int, refreeze: bool = False) -> str:
     committed tree, so commit before freezing. Returns `Frozen at <rev>: …`,
     `Already frozen at <rev>; pass refreeze=True to replace it.` when a
     manifest exists and `refreeze` is not set, or a refusal beginning
-    `Not frozen:`. A reply may end with `Note: the iterate ledger was not
-    written: …`; the run's state is saved either way.
+    `Not frozen:`. A reply may end with `Note:` lines when the graph config
+    or the iterate ledger could not be written; the run's state is saved
+    either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1390,8 +1530,9 @@ async def sdlc_iterate_check(issue_number: int, commit: str = "HEAD") -> str:
     state can be read, so nothing was recorded. A `PASS` records the
     commit's `Remediates:` findings in the review's ledger, and may end with
     `Note: the iterate ledger's commit map was not written: …`. A reply may
-    end with `Note: the iterate ledger was not written: …`; the run's state
-    is saved either way.
+    end with `Note:` lines when the graph config or the iterate ledger could
+    not be written, and with a `Graph refresh due:` request when it ended
+    the run; the run's state is saved either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1465,26 +1606,29 @@ async def sdlc_iterate_round(
     one verdict: `continue` (remediate the gating findings), `confirm`
     (nothing gates; run the batched confirmation now), `clean` (finalize), or
     `stop: <condition>` — `budget`, `max-rounds`, `regression-trip`,
-    `displaced-problem` (inactive until findings record a nature),
-    `max-attempts-per-finding` or `stall-rounds` — which this call records
-    as an escalation. Below it, on a `continue` verdict: a `Revert: <sha> —
-    <guard>` line per remediation the round's new regressions call for
-    (carry them out with `sdlc_iterate_revert`); any other verdict notes
-    them as not reverted, since the loop does not continue. Then a
-    `Recall:` line naming the round's new `latent` findings, a
-    review-quality metric no stop condition reads. The round is also
-    written to the review's ledger, `.sdlc/reviews/issue-#<N>/iterate-<#>.json`.
-    The verdict's line ends with ` — next: <step>`, the loop step it leads
-    to. Before folding the round in it checks every commit since the freeze that
-    `sdlc_iterate_check` has not, and returns `ESCALATE` — recorded, the
-    round not folded in — when one trips the check. A round after the
-    first is refused until `sdlc_iterate_freeze` has run. Calling it
-    again with the round recorded last changes nothing and repeats that
-    round's verdict, so a retried call is safe. A refusal, recording
-    nothing, returns `Not a review round document: <path>` or `Round not
-    recorded: <why>`. A reply may end with `Note: the iterate ledger was not
-    written: …` or `Note: the iterate ledger's commit map was not written:
-    …`; the run's state is saved either way.
+    `displaced-problem` (a regression of its remediated finding's nature at
+    a new reference), `max-attempts-per-finding` or `stall-rounds` — which
+    this call records as an escalation. Below it, on a `continue` verdict:
+    a `Revert: <sha> — <guard>` line per remediation the round's new
+    regressions call for (carry them out with `sdlc_iterate_revert`); any
+    other verdict notes them as not reverted, since the loop does not
+    continue. Then a `Recall:` line naming the round's new `latent`
+    findings, a review-quality metric no stop condition reads, and a
+    `Note:` naming any new regression whose nature is unassigned, which the
+    displaced-problem check skips. The round is also written to the
+    review's ledger, `.sdlc/reviews/issue-#<N>/iterate-<#>.json`. The
+    verdict's line ends with ` — next: <step>`, the loop step it leads to.
+    Before folding the round in it checks every commit since the freeze
+    that `sdlc_iterate_check` has not, and returns `ESCALATE` — recorded,
+    the round not folded in — when one trips the check. A round after the
+    first is refused until `sdlc_iterate_freeze` has run. Calling it again
+    with the round recorded last changes nothing and repeats that round's
+    verdict, so a retried call is safe. A refusal, recording nothing,
+    returns `Not a review round document: <path>` or `Round not recorded:
+    <why>`. A reply that saves state may end with the `Graph refresh due:`
+    request and with `Note:` lines when the graph config, the iterate
+    ledger or its commit map could not be written; the run's state is saved
+    either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1566,7 +1710,9 @@ async def sdlc_iterate_round(
 @mcp.tool()
 async def sdlc_iterate_record(
     issue_number: int,
-    event: Literal["stage", "escalate", "confirm", "finish", "hypothesis", "finalize"],
+    event: Literal[
+        "stage", "escalate", "confirm", "finish", "hypothesis", "finalize", "graph-refreshed"
+    ],
     stage: str | None = None,
     passed: bool | None = None,
     reason: str | None = None,
@@ -1603,22 +1749,29 @@ async def sdlc_iterate_record(
       `base`, the merge-base it rebased onto. Maps each recorded remediation
       sha to the commit it was folded into, so the finding → sha map
       survives.
+    * `graph-refreshed` — after refreshing the knowledge graph once, when a
+      reply carried `Graph refresh due:`. Records that the refresh was done;
+      refused when none is due, or when the graph does not read current at
+      HEAD (`Event not recorded: the graph is <status> (<why>).`). Allowed
+      after the run has ended.
 
     Returns, per event: `stage` → `ok`, `retry` or `escalate`; `escalate` →
     `escalated`; `confirm` → `clean`, or `continue` when an answer declined
-    a removal; `finish` → `finished`; `hypothesis` and `finalize` →
-    `recorded`. A refused event returns `Event not recorded: <why>`; one
-    missing its arguments returns `A stage event needs stage and passed.`,
-    `An escalate event needs reason and resume_step.`, `A finish event needs
-    condition.`, `A hypothesis event needs finding and hypothesis.` or `A
-    finalize event needs base.` A recorded event's reply may end with
-    `Note: the iterate ledger was not written: …`; the run's state is saved
-    either way.
+    a removal; `finish` → `finished`; `hypothesis`, `finalize` and
+    `graph-refreshed` → `recorded`. A refused event returns `Event not
+    recorded: <why>`; one missing its arguments returns `A stage event
+    needs stage and passed.`, `An escalate event needs reason and
+    resume_step.`, `A finish event needs condition.`, `A hypothesis event
+    needs finding and hypothesis.` or `A finalize event needs base.` A reply
+    that saves state may end with the `Graph refresh due:` request, when a
+    restore makes a refresh due, and with `Note:` lines when the graph
+    config or the iterate ledger could not be written; the run's state is
+    saved either way.
 
     Args:
         issue_number: The issue being iterated on.
-        event: `stage`, `escalate`, `confirm`, `finish`, `hypothesis` or
-            `finalize`.
+        event: `stage`, `escalate`, `confirm`, `finish`, `hypothesis`,
+            `finalize` or `graph-refreshed`.
         stage: The stage attempted (`implement`, `test`, `commit`, `pr`);
             `stage` events only.
         passed: Whether the stage attempt completed; `stage` events only.
@@ -1641,6 +1794,20 @@ async def sdlc_iterate_record(
     path = iterate_state.state_path(issue_number)
     try:
         state = iterate_state.load(path)
+        if event == "graph-refreshed":
+            record = state.get("graph") or {}
+            if record.get("refresh") != "due":
+                return "Event not recorded: no knowledge-graph refresh is due."
+            top = _repo_top()
+            try:
+                head = attribution.git(top, "rev-parse", "HEAD").strip() or None
+            except (OSError, ValueError):
+                head = None
+            graph = facets.load_graph(top, head)
+            if graph.status != facets.GRAPH_CURRENT:
+                return f"Event not recorded: the graph is {graph.status} ({graph.reason})."
+            state["graph"] = {**record, "refresh": "done"}
+            return "recorded" + _save(path, state, issue_number)
         if event in ("hypothesis", "finalize"):
             return _record_ledger_event(
                 issue_number, state, event, finding=finding, hypothesis=hypothesis, base=base
@@ -1783,8 +1950,10 @@ async def sdlc_iterate_churn(issue_number: int, finding: str) -> str:
       and stop.
     * `Churn not checked: <why>` — a refusal; treat it as an escalation.
 
-    An `ADMIT` or `ESCALATE` reply may end with `Note: the iterate ledger was
-    not written: …`; the run's state is saved either way.
+    An `ADMIT` or `ESCALATE` reply may end with `Note:` lines when the graph
+    config or the iterate ledger could not be written, and an `ESCALATE`
+    reply with a `Graph refresh due:` request, since it ended the run; the
+    run's state is saved either way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1860,8 +2029,10 @@ async def sdlc_iterate_revert(issue_number: int) -> str:
     another option. Returns `Reverted …`, `Nothing to revert.`,
     `ESCALATE (revert-failed): …` when a revert conflicts (aborted,
     recorded), or `Revert not run: <why>` when the state or a planned commit
-    cannot be read. A reply may end with `Note: the iterate ledger was not
-    written: …`; the run's state is saved either way.
+    cannot be read. A reply may end with `Note:` lines when the graph config
+    or the iterate ledger could not be written, and with a `Graph refresh
+    due:` request when it ended the run; the run's state is saved either
+    way.
 
     Args:
         issue_number: The issue being iterated on.
@@ -1992,7 +2163,7 @@ async def agents_md() -> str:
 @mcp.resource("sdlc://knowledge-graph")
 async def knowledge_graph() -> str:
     """Codebase knowledge graph (if available)."""
-    kg_path = Path.cwd() / ".understand-anything" / "knowledge-graph.json"
+    kg_path = _repo_top() / facets.GRAPH_PATH
     if kg_path.exists():
         return _read_file(kg_path)
     return "No knowledge graph found. Run /understand to generate one."

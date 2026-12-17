@@ -291,6 +291,9 @@ def new_state(
         "pending_reverts": [],
         "reverts": [],
         "churn": [],
+        # The graph tool's auto-update record (`facets.suppress_auto_update`),
+        # filled in when the state is first saved.
+        "graph": None,
         "escalation": None,
         "ended": None,
         "history": [{"at": timestamp(moment), "event": "gate"}],
@@ -945,6 +948,10 @@ def record_round(
     summary["regressions"] = [i for i in new if kinds[i] == "regression"]
     summary["latent"] = [i for i in new if kinds[i] == "latent"]
     summary["unrecorded"] = [i for i in new if kinds[i] == "unrecorded"]
+    summary["unassigned_natures"] = [
+        i for i in summary["regressions"]
+        if summary["open"][i].get("nature", pr_state.NATURE_UNASSIGNED) == pr_state.NATURE_UNASSIGNED
+    ]
     # A release is a property of the finding: once released it stays released
     # for as long as it is open, so it neither gates nor counts attempts.
     released_before = set(previous.get("released", [])) if previous is not None else set()
@@ -1026,6 +1033,13 @@ def record_round(
             f"{', '.join(summary['unrecorded'])} carr{'ies' if len(summary['unrecorded']) == 1 else 'y'} "
             "no recorded origin: regression attribution did not run for "
             f"{'it' if len(summary['unrecorded']) == 1 else 'them'}."
+        )
+    if summary["unassigned_natures"]:
+        unassigned = summary["unassigned_natures"]
+        notes.append(
+            f"{', '.join(unassigned)} carr{'ies' if len(unassigned) == 1 else 'y'} "
+            "no taxonomy nature (missing or misspelled): the displaced-problem "
+            f"check skipped {'it' if len(unassigned) == 1 else 'them'}."
         )
     reverts = attribution.plan_reverts(previous, summary) if previous is not None else []
     if not gating:
@@ -1422,9 +1436,8 @@ def _summarise(document: pr_state.ReviewFindings, advisory_gates: bool) -> dict:
                 "title": f.title,
                 "reference": f.reference,
                 "origin": f.origin,
-                # The facets data model (#43) records a finding's nature;
-                # until it does, the displaced-problem check has none to read.
-                "nature": None,
+                "nature": f.nature,
+                "subsystem": f.subsystem,
             }
             for f in document.findings
         },

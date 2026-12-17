@@ -24,8 +24,19 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = PACKAGE_DIR / "config.json"
 
 KINDS = ("test", "style", "role")
-ALLOWED_TOP_LEVEL_KEYS = {"guides-dir", "guide-map", "iterate"}
+ALLOWED_TOP_LEVEL_KEYS = {"guides-dir", "guide-map", "iterate", "subsystems"}
 CAMEL_CASE_HINTS = {"guidesDir": "guides-dir", "guideMap": "guide-map"}
+
+# The subsystem name a finding whose reference names no file is given; the
+# `subsystems` map may not use it.
+RESERVED_SUBSYSTEM = "unresolved"
+# How the reserved value is written and read: the bare word, or the word
+# followed by a parenthetical reason, `unresolved (<why>)`. The validator
+# and the round-document parser share it, so a configured name can never
+# read back as the reserved value.
+RESERVED_SUBSYSTEM_VALUE = re.compile(
+    rf"{re.escape(RESERVED_SUBSYSTEM)}(\s*\(.*\))?", re.IGNORECASE
+)
 
 # The `iterate` section's positive-integer keys. `regression-budget` (a
 # non-negative number) and `churn-share` (a share in (0, 1]) are validated
@@ -107,7 +118,8 @@ def merge_configs(default: dict, user: dict | None) -> dict:
     pattern key replaces the default's same-pattern entry while disjoint keys
     coexist. ``iterate``: key by key — a user key replaces the default's, and
     ``iterate.budget`` merges the same way one level down, so a user who sets
-    only ``tokens`` keeps the default ``wall-clock``.
+    only ``tokens`` keeps the default ``wall-clock``. ``subsystems``: pattern
+    keys merged shallowly, as inside a ``guide-map`` namespace.
     """
     merged = copy.deepcopy(default)
     if user is None:
@@ -118,6 +130,8 @@ def merge_configs(default: dict, user: dict | None) -> dict:
         merged_map = merged.setdefault("guide-map", {})
         for kind, user_patterns in user["guide-map"].items():
             merged_map.setdefault(kind, {}).update(user_patterns)
+    if "subsystems" in user:
+        merged.setdefault("subsystems", {}).update(user["subsystems"])
     if "iterate" in user:
         merged_iterate = merged.setdefault("iterate", {})
         for key, value in user["iterate"].items():
@@ -376,6 +390,25 @@ def _validate_schema(data: object, path: Path) -> None:
                     )
     if "iterate" in data:
         _validate_iterate(data["iterate"], path)
+    if "subsystems" in data:
+        _validate_subsystems(data["subsystems"], path)
+
+
+def _validate_subsystems(section: object, path: Path) -> None:
+    """Validate the ``subsystems`` glob map: each pattern names one subsystem."""
+    if not isinstance(section, dict):
+        raise ValueError(f"{path}: 'subsystems' must be an object")
+    for pattern, name in section.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"{path}: 'subsystems[{pattern!r}]' must be a non-empty string"
+            )
+        if RESERVED_SUBSYSTEM_VALUE.fullmatch(name.strip()):
+            raise ValueError(
+                f"{path}: 'subsystems[{pattern!r}]' may not be "
+                f"{RESERVED_SUBSYSTEM!r} or {RESERVED_SUBSYSTEM + ' (<why>)'!r}, "
+                "which mark a finding with no file"
+            )
 
 
 def _positive_int(value: object) -> bool:

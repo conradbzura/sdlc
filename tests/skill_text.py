@@ -25,6 +25,17 @@ RATIONALE = Path(__file__).resolve().parents[1] / "src/sdlc/review-rationale.md"
 AGENTS = Path(__file__).resolve().parents[1] / "src/sdlc/AGENTS.md"
 
 
+TAXONOMY = Path(__file__).resolve().parents[1] / "src/sdlc/nature-taxonomy.md"
+
+
+def taxonomy_block() -> str:
+    """Return the nature taxonomy's marked block, markers included."""
+    text = TAXONOMY.read_text()
+    start = text.index("<!-- nature-taxonomy:begin -->")
+    end = text.index("<!-- nature-taxonomy:end -->") + len("<!-- nature-taxonomy:end -->")
+    return text[start:end]
+
+
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 

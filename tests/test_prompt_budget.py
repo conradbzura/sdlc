@@ -81,8 +81,20 @@ SERVER = ROOT / "src/sdlc/server.py"
 # failing output. Those are rules the closure-by-pin criterion needs, the
 # brief cannot be fenced, and the explanation already moved to §R16, so the
 # fresh prompt gains about 0.1 KB and the re-review skill about 1.4 KB.
-FRESH_PROMPT_BUDGET = 81_000
-REREVIEW_PROMPT_BUDGET = 106_000
+#
+# Raised with the finding facets: 83,000 (measured 82,841) and 106,500
+# (measured 106,290). Every round's consolidator writes a subsystem and a
+# nature on each finding, so step 8's facets bullet and the template's
+# field lines and Nature legend apply in every mode and cannot be fenced;
+# the legend is the closed taxonomy itself, which the consolidator must see
+# to assign from it.
+#
+# Raised to 83,500 (measured 83,382) and 107,000 (measured 106,831) when the
+# facets bullet said what to do on a `Facets not resolved:` refusal, with no
+# `Review metadata:` directive, and for a finding whose reference moved to
+# another file: rules for the facets every round writes, so unfenceable.
+FRESH_PROMPT_BUDGET = 83_500
+REREVIEW_PROMPT_BUDGET = 107_000
 
 # The rationale's own size. This REPLACES a combined skill-plus-rationale cap,
 # and the replacement is a real loosening, so here is the argument for it.
@@ -134,7 +146,20 @@ RATIONALE_BUDGET = 43_000
 # reverted finding is retried (the same step from the injected
 # `Reverted remediations:` directive, or after the next review restores a
 # balloon revert) and the caps list marked `displaced-problem` inactive.
-ITERATE_SKILL_BUDGET = 20_000
+#
+# Raised to 20,300 (measured 20,184) for the knowledge-graph refresh at the
+# run's exit: the graph tool's auto-update is suppressed during the run, and
+# the one refresh it owes at exit, with the event that records it, is
+# iterate-only text.
+#
+# Raised to 20,600 (measured 20,497) for the refresh's example action and
+# fallback, the summary line reporting it, and the escalation exception for a
+# refused `graph-refreshed`: iterate-only text the review of the facets asked for.
+#
+# Raised to 21,100 (measured 20,955) for the invariant setting aside a graph
+# update a hook asks for mid-loop, and step 10's rule that a metadata-only
+# update is not a refresh: iterate-only text.
+ITERATE_SKILL_BUDGET = 21_100
 
 # The review skill as an iterate round assembles it: the re-review protocol
 # plus every iterate span. Measured at 109,554 bytes when the loop first
@@ -154,7 +179,19 @@ ITERATE_SKILL_BUDGET = 20_000
 # Raised to 113,500 (measured 113,187) for the origin round trip's resend
 # rule, the quoted line a judged origin cites, the reverted option's lookup
 # and the `applied` tie rule, all inside iterate fences.
-ITERATE_REREVIEW_PROMPT_BUDGET = 113_500
+#
+# Raised to 114,000 (measured 113,714) for step 8's facets bullet, which every
+# mode carries (see REREVIEW_PROMPT_BUDGET), not for iterate text.
+#
+# Raised to 114,100 (measured 114,022) for the iterate-fenced rule fixing a
+# new finding's nature before its origin is attributed, and the facets
+# bullet's sentence giving a pre-facet carried finding its facets.
+#
+# Raised to 114,600 (measured 114,449) for the facets bullet's refusal,
+# absent-metadata and moved-reference sentences, which every mode carries;
+# the nature-before-origin rule moved into its own fenced bullet at no net
+# cost.
+ITERATE_REREVIEW_PROMPT_BUDGET = 114_600
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for

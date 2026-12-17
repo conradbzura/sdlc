@@ -645,7 +645,7 @@ def test_displaced_problem_should_stay_inactive_without_a_nature():
     """Test the check never fires while findings record no nature.
 
     Given:
-        A regression of B1 at a new reference, both natures None (until #43).
+        A regression of B1 at a new reference, both natures None (a summary written before facets).
     When:
         displaced_problem is called.
     Then:
@@ -689,6 +689,61 @@ def test_displaced_problem_should_ignore_another_nature_or_the_same_reference(be
     """
     # Act & assert
     assert attribution.displaced_problem(_displacement(before, after, reference)) is None
+
+
+@pytest.mark.parametrize("nature", ["none", "unassigned"])
+def test_displaced_problem_should_never_match_a_finding_outside_the_taxonomy(nature):
+    """Test `none` and `unassigned` are never the same problem as each other.
+
+    Given:
+        A regression of B1 at a new reference where both findings' nature
+        is `none` (no category fits) or `unassigned`.
+    When:
+        displaced_problem is called.
+    Then:
+        It should return None.
+    """
+    # Act
+    result = attribution.displaced_problem(_displacement(nature, nature))
+
+    # Assert
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    ("here", "there", "expected"),
+    [
+        # Both facets resolved: the facets are compared.
+        ({"subsystem": "skills", "reference": "`src/a/x.py:1`"}, {"subsystem": "server", "reference": "`src/a/y.py:1`"},
+         ("skills", "server")),
+        # One side has no facet: both fall back to the parent directory.
+        ({"subsystem": "skills", "reference": "`src/a/x.py:1`"}, {"reference": "`src/b/y.py:1`"},
+         ("src/a", "src/b")),
+        # An unresolved facet is not a name: both fall back.
+        ({"subsystem": "unresolved", "reference": "`src/a/x.py:1`"}, {"subsystem": "server", "reference": "`src/b/y.py:1`"},
+         ("src/a", "src/b")),
+        # A reference naming no file has no subsystem either way.
+        ({"subsystem": None, "reference": "issue acceptance criterion #1"}, {"subsystem": None, "reference": "`src/b/y.py:1`"},
+         ("", "src/b")),
+    ],
+)
+def test_subsystems_of_should_compare_on_one_scheme(here, there, expected):
+    """Test two entries are compared facet to facet, or directory to directory, never mixed.
+
+    Given:
+        Pairs of summary entries where both, one or neither records a
+        resolved subsystem facet.
+    When:
+        subsystems_of is called.
+    Then:
+        It should return both facets when both are resolved, else both
+        parent directories.
+    """
+    # Act
+    result = attribution.subsystems_of(here, there)
+
+    # Assert
+    assert result == expected
 
 
 # ---------------------------------------------------------------------------
@@ -849,3 +904,53 @@ def test_plan_reverts_should_plan_one_revert_per_commit():
 
     # Assert
     assert [(p["commit"], p["regressions"]) for p in plans] == [("abc1234", ["B2", "B3"])]
+
+
+def _faceted(reference, subsystem, origin=None):
+    return {**_open(reference, origin=origin), "subsystem": subsystem}
+
+
+@pytest.mark.parametrize(
+    ("regression_subsystem", "regression_reference", "expected"),
+    [
+        # Same directory, different facets: a cross-subsystem effect.
+        ("server", "`src/a/w.py:2`", ["balloon"]),
+        # Different directories, same facet: not one.
+        ("skills", "`src/b/w.py:2`", []),
+    ],
+)
+def test_plan_reverts_should_read_the_recorded_subsystems_for_the_balloon_guard(
+    regression_subsystem, regression_reference, expected
+):
+    """Test the balloon guard compares recorded subsystem facets over directories.
+
+    Given:
+        Three faceted findings open, then B1 and B3 closed while a blocking
+        regression B4 of B1's commit appears with a facet that differs from
+        B1's in the same directory, or matches it in another directory.
+    When:
+        plan_reverts is called.
+    Then:
+        It should plan a balloon revert only where the facets differ.
+    """
+    # Arrange
+    previous = _round(
+        {
+            "B1": _faceted("`src/a/x.py:1`", "skills"),
+            "B2": _faceted("`src/a/y.py:1`", "skills"),
+            "B3": _faceted("`src/a/z.py:1`", "skills"),
+        }
+    )
+    current = _round(
+        {
+            "B2": _faceted("`src/a/y.py:1`", "skills"),
+            "B4": _faceted(regression_reference, regression_subsystem, "regression of B1@1 (abc1234)"),
+        },
+        ["B4"],
+    )
+
+    # Act
+    plans = attribution.plan_reverts(previous, current)
+
+    # Assert
+    assert [p["guard"] for p in plans] == expected
