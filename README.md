@@ -53,7 +53,7 @@ cd sdlc
 pip install -e .
 ```
 
-You now have twelve tools available: the pipeline stages `sdlc_issue`, `sdlc_implement`, `sdlc_test`, `sdlc_commit`, `sdlc_pr`, and `sdlc_review`, plus the supporting tools `sdlc_review_findings`, `sdlc_understand_chat`, `sdlc_guides_for`, `sdlc_roles`, `sdlc_role_scope`, and `sdlc_role`.
+You now have eighteen tools available: the pipeline stages `sdlc_issue`, `sdlc_implement`, `sdlc_test`, `sdlc_commit`, `sdlc_pr`, and `sdlc_review`; the loop `sdlc_iterate`, with its state tools `sdlc_iterate_gate`, `sdlc_iterate_freeze`, `sdlc_iterate_check`, `sdlc_iterate_round`, and `sdlc_iterate_record`; plus the supporting tools `sdlc_review_findings`, `sdlc_understand_chat`, `sdlc_guides_for`, `sdlc_roles`, `sdlc_role_scope`, and `sdlc_role`.
 
 ### End-to-End Example
 
@@ -103,6 +103,10 @@ Each round also records the code it reviewed, in a small `review-<#>[.<k>].meta.
 
 Nothing is committed: the round files are the history. Each round says what it did to the finding set in its pass line and records why every closed finding closed in a **Closed this round** ledger, quoting the fix. Whether you track `.sdlc/reviews/` in git, and where, is up to you. While blocking findings remain, address them with `sdlc_implement <target> --review <#>` and run another pass. When you're satisfied, mark the PR ready for review and merge via GitHub.
 
+**8. Or Let It Iterate**
+
+Once you trust the gates, `sdlc_iterate 42` runs steps 2 to 7 for you. It asks once, up front: you approve the plan together with the files remediations may touch, a budget (wall clock, tokens, or both) and a push policy (`never`, the default, or `each-round`). Then it implements, tests, commits, opens the draft PR and loops `sdlc_implement --review` → commit → `sdlc_review --verify` in the main thread until no gating finding remains or a cap fires — `max-rounds`, `max-attempts-per-finding`, `stall-rounds`, the budget — configured in the `iterate` section of `.sdlc/config.json`. Every remediation is its own commit with a `Remediates: <id>` trailer, and a remediation that edits a guide, a role, the config, the acceptance criteria or a pre-existing test, skips a test, weakens an assertion, adds a `noqa`, strays outside the approved files, changes a public signature or grows past `max-remediation-lines` stops the run. A stop is an escalation, not a prompt: the run writes a summary naming what stopped it, keeps its state in `.sdlc/iterate/issue-#42/state.json`, and `sdlc_iterate 42 --resume` continues it. On a clean ending it asks you to confirm, in one batch, every gated finding that was closed, rejected or re-tiered without a passing pin, and every escalated finding, then folds the fixups, runs the suite and summarises. It never merges.
+
 ## Project Structure
 
 ```
@@ -116,6 +120,7 @@ sdlc/
         ├── __main__.py             # python -m sdlc support
         ├── server.py               # FastMCP server, tool & resource registrations
         ├── pr_state.py             # gh wrappers and PR-state dispatch for sdlc_implement
+        ├── iterate.py              # sdlc_iterate state, frozen judge, scope check, stop conditions
         ├── AGENTS.md               # Technical reference for agent implementations
         ├── skills/                 # Canonical skill definitions (read by server)
         │   ├── issue.md
@@ -126,6 +131,7 @@ sdlc/
         │   ├── commit.md
         │   ├── pr.md
         │   ├── review.md
+        │   ├── iterate.md
         │   ├── role.md
         │   └── understand-chat.md
         ├── role-template.md        # Bundled role-document template
@@ -150,6 +156,12 @@ sdlc/
 | `sdlc_commit` | Stage and commit changes with atomic commits |
 | `sdlc_pr` | Review changes and create a draft pull request |
 | `sdlc_review` | Review an open PR (diff) or a set of local file paths/globs, writing a consolidated local review document under `.sdlc/reviews/`; `--verify <review #>` instead runs a further round of an existing review, seeded from its latest round and written beside it as a new file |
+| `sdlc_iterate` | Drive an issue through the pipeline and then repeated review and remediation rounds, in the main thread, after one up-front approval, until it terminates clean or escalates; `--resume` continues an escalated run |
+| `sdlc_iterate_gate` | Record the up-front gate: the approved file set, the budget and the push policy |
+| `sdlc_iterate_freeze` | Freeze the judge at round 1: hash the guides, roles, config, acceptance criteria and pre-existing tests |
+| `sdlc_iterate_check` | Run the frozen-judge and scope checks on one remediation commit |
+| `sdlc_iterate_round` | Fold a review round into the run and return the loop's verdict, enforcing the caps |
+| `sdlc_iterate_record` | Record a stage attempt, an escalation, the batched confirmation or the run's end |
 | `sdlc_review_findings` | Return the full text of named findings from a review document — the endpoints inject the document as an outline with every finding body elided, and this fetches the ones you act on |
 | `sdlc_understand_chat` | Query the codebase knowledge graph |
 | `sdlc_roles` | List the available review roles |
@@ -183,6 +195,7 @@ The pipeline enforces disciplined commits — atomic, well-structured, with conv
 - **[src/sdlc/skills/commit.md](./src/sdlc/skills/commit.md)** — Commit skill
 - **[src/sdlc/skills/pr.md](./src/sdlc/skills/pr.md)** — Pull request skill
 - **[src/sdlc/skills/review.md](./src/sdlc/skills/review.md)** — Code review skill
+- **[src/sdlc/skills/iterate.md](./src/sdlc/skills/iterate.md)** — Iterate-until-clean loop skill
 - **[src/sdlc/skills/role.md](./src/sdlc/skills/role.md)** — Review-role authoring skill
 - **[src/sdlc/test-guides/python.md](./src/sdlc/test-guides/python.md)** — Python testing conventions
 - **[src/sdlc/style-guides/markdown.md](./src/sdlc/style-guides/markdown.md)** — Markdown style conventions
@@ -193,4 +206,4 @@ The pipeline enforces disciplined commits — atomic, well-structured, with conv
 issue → implement → [test] → commit → pr → [review [→ implement → ...]]
 ```
 
-The optional steps are in brackets. The `implement`, `test`, and `commit` steps are iterative — you can cycle through them as many times as needed before the PR goes out.
+The optional steps are in brackets. The `implement`, `test`, and `commit` steps are iterative — you can cycle through them as many times as needed before the PR goes out. `sdlc_iterate` runs the whole line, review loop included, after one approval.
