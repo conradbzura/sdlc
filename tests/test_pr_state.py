@@ -1328,7 +1328,7 @@ class TestReviewFindings:
             _review_document(
                 blocking=_faceted_finding(
                     "**Subsystem:** server",
-                    "**Nature:** contract",
+                    "**Nature:** maintainability",
                     "**Anchor:** `function:src/sdlc/server.py:run` @ `abc1234`",
                 )
             ),
@@ -1339,7 +1339,7 @@ class TestReviewFindings:
 
         # Assert
         assert "Subsystem: server" in rendered
-        assert "Nature: contract" in rendered
+        assert "Nature: maintainability" in rendered
         assert "Anchor: function:src/sdlc/server.py:run @ abc1234" in rendered
 
     def test_format_should_render_no_facets_for_a_legacy_finding(self, tmp_path):
@@ -3783,7 +3783,7 @@ def _review_documents(draw):
                 st.sampled_from(
                     [
                         "",
-                        "**Nature:** contract\n",
+                        "**Nature:** maintainability\n",
                         "**Nature:** none — no category fits\n",
                         "**Nature:** bug\n",
                     ]
@@ -5337,12 +5337,10 @@ def _faceted_finding(*lines, finding_id="B1"):
     return _based_finding("**Basis:** defect — `x`", "\n".join(lines), finding_id=finding_id)
 
 
-ISSUE_NATURES = (
+KEPT_NATURES = (
     "correctness",
-    "contract",
     "error-handling",
     "test-gap",
-    "intent-mismatch",
     "docs-drift",
     "security",
     "performance",
@@ -5351,23 +5349,45 @@ ISSUE_NATURES = (
 )
 
 
-def test_natures_should_be_the_issues_closed_taxonomy():
-    """Test the parser's vocabulary is the ten values the issue names, in order.
+def test_natures_should_be_the_taxonomy_the_agreement_check_kept():
+    """Test the parser's vocabulary is the taxonomy the agreement check kept, in order.
 
     Given:
         pr_state.NATURES, parsed from nature-taxonomy.md at import.
     When:
         It is read.
     Then:
-        It should be the ten taxonomy values, without `none` or `unassigned`.
+        It should be the eight taxonomy values, without `none` or `unassigned`.
     """
     # Act
     natures = pr_state.NATURES
 
     # Assert
-    assert natures == ISSUE_NATURES
+    assert natures == KEPT_NATURES
     assert pr_state.NATURE_NONE not in natures
     assert pr_state.NATURE_UNASSIGNED not in natures
+
+
+def test_nature_values_should_read_a_candidate_taxonomy_file_without_none(tmp_path):
+    """Test the vocabulary parser reads any taxonomy file, in order, leaving out `none`.
+
+    Given:
+        A candidate taxonomy listing `alpha`, `none` and `beta`, and a line
+        that is not a legend entry.
+    When:
+        nature_values is called with its path.
+    Then:
+        It should return alpha and beta, in that order.
+    """
+    # Arrange
+    path = tmp_path / "taxonomy.md"
+    path.write_text("Intro.\n\n- `alpha` — the first.\n- `none` — nothing fits.\n- `beta` — the second.\n- plain bullet\n")
+
+    # Act
+    values = pr_state.nature_values(path)
+
+    # Assert
+    assert values == ("alpha", "beta")
 
 
 def test_natures_should_list_every_value_the_block_defines():
@@ -5392,7 +5412,7 @@ def test_natures_should_list_every_value_the_block_defines():
     ("value", "expected"),
     [
         ("correctness", "correctness"),
-        ("`contract`", "contract"),
+        ("`maintainability`", "maintainability"),
         ("Docs-Drift — the skill disagrees", "docs-drift"),
         ("none — the finding is a question, not a problem", "none"),
         ("`none` — no category fits", "none"),
@@ -5422,6 +5442,26 @@ def test_parse_nature_should_read_the_first_word(value, expected):
     assert result == expected
 
 
+@pytest.mark.parametrize("value", ["contract", "intent-mismatch", "`contract` — breaks the schema"])
+def test_parse_nature_should_read_a_retired_value_as_unassigned(value):
+    """Test a value the agreement check retired is not mapped onto a kept one.
+
+    Given:
+        `contract` or `intent-mismatch`, values the taxonomy no longer holds,
+        bare or with a reason.
+    When:
+        parse_nature is called.
+    Then:
+        It should return `unassigned`, not `correctness`: nobody assigned
+        the finding a kept value.
+    """
+    # Act
+    result = pr_state.parse_nature(value)
+
+    # Assert
+    assert result == pr_state.NATURE_UNASSIGNED
+
+
 @settings(max_examples=200)
 @given(st.text(max_size=40))
 def test_parse_nature_should_return_a_known_value_for_any_text(value):
@@ -5442,7 +5482,7 @@ def test_parse_nature_should_return_a_known_value_for_any_text(value):
 
 
 @settings(max_examples=100)
-@given(st.sampled_from(ISSUE_NATURES), st.sampled_from(["", " — why", "`", " (x)"]))
+@given(st.sampled_from(KEPT_NATURES), st.sampled_from(["", " — why", "`", " (x)"]))
 def test_parse_nature_should_round_trip_every_taxonomy_value(nature, suffix):
     """Test a written taxonomy value always reads back as itself.
 
@@ -5716,7 +5756,7 @@ def test_render_outline_should_round_trip_the_facets(tmp_path):
     path.write_text(
         _review_document(
             blocking=_faceted_finding(
-                "**Subsystem:** server", "**Nature:** contract", "**Anchor:** `file:a.py` @ `abc1234`"
+                "**Subsystem:** server", "**Nature:** maintainability", "**Anchor:** `file:a.py` @ `abc1234`"
             )
         )
     )

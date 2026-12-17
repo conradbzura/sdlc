@@ -3111,17 +3111,17 @@ def test_record_round_should_keep_each_findings_nature_and_subsystem():
         The summary's open entry should carry both.
     """
     # Arrange
-    finding = _faceted("B1", "`src/a.py:1`", "contract", "core", origin="baseline")
+    finding = _faceted("B1", "`src/a.py:1`", "correctness", "core", origin="baseline")
 
     # Act
     state, _ = _round(_state(), finding)
 
     # Assert
     entry = state["rounds"][-1]["open"]["B1"]
-    assert (entry["nature"], entry["subsystem"]) == ("contract", "core")
+    assert (entry["nature"], entry["subsystem"]) == ("correctness", "core")
 
 
-@pytest.mark.parametrize(("nature", "stops"), [("contract", True), ("none", False)])
+@pytest.mark.parametrize(("nature", "stops"), [("correctness", True), ("none", False)])
 def test_record_round_should_stop_on_a_displaced_problem(nature, stops):
     """Test the displaced-problem cap fires end to end from recorded natures.
 
@@ -3154,7 +3154,7 @@ def test_record_round_should_note_a_regression_with_no_taxonomy_nature(raw, note
     """Test a regression whose nature is missing or misspelled is named, not silently skipped.
 
     Given:
-        Round 1 with B1 of nature `contract`, then round 2 adding regression
+        Round 1 with B1 of nature `correctness`, then round 2 adding regression
         B2 of B1 whose Nature line is absent, misspelled (`doc-drift`), or
         `none — <why>`.
     When:
@@ -3165,7 +3165,7 @@ def test_record_round_should_note_a_regression_with_no_taxonomy_nature(raw, note
         displaced-problem check skipped it; for `none` neither.
     """
     # Arrange
-    b1 = _faceted("B1", "`src/a.py:1`", "contract", "src", origin="baseline")
+    b1 = _faceted("B1", "`src/a.py:1`", "correctness", "src", origin="baseline")
     state, _ = _round(_state(), b1)
     b2 = _faceted("B2", "`src/b.py:3`", pr_state.parse_nature(raw), "src", origin="regression of B1@1 (abc1234)")
 

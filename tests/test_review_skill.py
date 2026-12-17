@@ -3105,6 +3105,27 @@ def test_step8_should_keep_a_carried_findings_facets_and_fill_missing_ones():
     assert re.search(r"no `\*\*Subsystem:\*\*` or `\*\*Nature:\*\*` line is given them now", bullet)
 
 
+def test_step8_should_give_a_carried_finding_a_current_nature_for_one_outside_the_legend():
+    """Test a carried finding written with a retired nature is given a current one.
+
+    Given:
+        Step 8 of the review skill, and its iterate-fenced nature rule.
+    When:
+        The facets bullet and the nature rule are read.
+    Then:
+        The facets bullet should give a carried finding whose Nature is not
+        a value of the legend a current one, and the nature rule's "do not
+        revise it afterwards" should except a value not in the legend.
+    """
+    # Act
+    bullet = _line(_step8(), "- **Record the facets**")
+    rule = _line(_iterate_spans(), "- **(iterate)** Assign every new finding's `**Nature:**` now")
+
+    # Assert
+    assert re.search(r"whose Nature is not a value of the legend is given a current one", bullet)
+    assert re.search(r"do not revise it afterwards[^.]*unless its value is not in the legend", rule)
+
+
 def test_the_nature_rule_should_fix_a_new_findings_nature_before_its_origin():
     """Test the iterate-only order: nature from the finding's own text, before attribution.
 
