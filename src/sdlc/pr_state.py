@@ -7,7 +7,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 
 class GhUnavailable(Exception):
@@ -75,10 +75,38 @@ class Findings:
 # than dismissed.
 _Severity = Literal["blocking", "advisory", "incidental"]
 
+# What a finding rests on, stated as the repair question: would fixing it
+# require changing code or an acceptance criterion? ``defect`` names a runnable
+# artifact, ``criterion`` quotes an acceptance criterion verbatim, ``rule``
+# quotes a guide rule verbatim and names the guide, ``judgement`` is everything
+# else. ``unrecorded`` is not a basis a writer chooses: it is what a document
+# written before the field existed — or a PR-URL conversion — parses as.
+_Basis = Literal["defect", "criterion", "rule", "judgement", "unrecorded"]
+# The bases a writer may choose, derived from the alias so the vocabulary has
+# one source of truth.
+BASES: tuple[str, ...] = tuple(b for b in get_args(_Basis) if b != "unrecorded")
+
+# The bases on which an advisory finding gates in iterate mode. ``rule`` is
+# absent because a Tier 2 rule finding is one its role's Blocking policy
+# placed below blocking; ``unrecorded`` because an advisory never gated.
+_ADVISORY_GATING_BASES = ("defect", "criterion")
+
 
 @dataclass(frozen=True)
 class ReviewFinding:
-    """A single finding parsed from a local ``.sdlc/reviews`` review document."""
+    """A single finding parsed from a local ``.sdlc/reviews`` review document.
+
+    Evidence fields:
+
+    * ``basis`` — the finding's evidence kind, one of `BASES`, or
+      ``unrecorded`` for a finding with no recognised kind: what a legacy
+      document or a PR-URL conversion parses as. An ``unrecorded`` finding
+      keeps the severity its tier gives it.
+    * ``basis_evidence`` — the text after the kind; when the kind is not
+      recognised, the whole value of the ``**Basis:**`` line.
+    * ``escalated`` — the ``**Escalated:**`` reason, or ``None`` unless the
+      consolidator escalated the finding. An escalated finding keeps its tier.
+    """
 
     id: str
     title: str
@@ -87,6 +115,40 @@ class ReviewFinding:
     issue: str
     remediation: str
     touched_commit: str | None
+    # Defaulted so a document without the field, and every existing
+    # constructor, keeps working: a legacy finding is `unrecorded` and keeps
+    # the severity its tier gives it.
+    basis: _Basis = "unrecorded"
+    # Everything after the kind on the `**Basis:**` line — the artifact, the
+    # quoted criterion or rule — or the whole value when the kind is not one
+    # of `BASES`, so a malformed line is reported rather than lost.
+    basis_evidence: str = ""
+    # The `**Escalated:**` reason, when the consolidator escalated the finding
+    # to the user. Escalation never moves a finding between tiers.
+    escalated: str | None = None
+
+
+def basis_may_gate(basis: str, *, iterate: bool, rule_gates: bool = True) -> bool:
+    """Return whether a finding resting on ``basis`` may hold a review open.
+
+    Gating is decided by basis, not by the role that raised the finding:
+
+    * ``defect`` and ``criterion`` may always gate, whichever role raised them.
+    * ``rule`` follows the raising role's Blocking policy; pass ``rule_gates``
+      False for a role whose policy declares rule findings advisory-only.
+    * ``judgement`` never gates in iterate mode. Outside it, a blocking
+      judgement finding still gates — it is escalated, never demoted.
+    * ``unrecorded`` (a legacy or converted document) gates as a BLOCKING
+      finding always did. An advisory never gated, and `may_report_clean`
+      does not consult this function for one: an advisory gates only on
+      ``defect`` or ``criterion``, because a Tier 2 ``rule`` finding is one
+      its role's Blocking policy already placed below blocking.
+    """
+    if basis == "rule":
+        return rule_gates
+    if basis == "judgement":
+        return not iterate
+    return True
 
 
 def _by_severity(findings: list[ReviewFinding]) -> list[ReviewFinding]:
@@ -116,6 +178,12 @@ def _render_finding(index: int, finding: ReviewFinding) -> list[str]:
     ]
     if finding.issue:
         lines.append(f"     Issue: {finding.issue}")
+    basis = finding.basis
+    if finding.basis_evidence:
+        basis = f"{basis} — {finding.basis_evidence}"
+    lines.append(f"     Basis: {basis}")
+    if finding.escalated is not None:
+        lines.append(f"     Escalated: {finding.escalated}")
     lines.append("     Remediation:")
     lines.extend(f"       {line}" for line in finding.remediation.splitlines())
     if finding.touched_commit is not None:
@@ -163,7 +231,12 @@ def _render_enumeration(
 
 @dataclass(frozen=True)
 class ReviewFindings:
-    """A parsed local review document: its provenance and its findings."""
+    """A parsed local review document: its provenance and its findings.
+
+    ``pending_confirmation`` lists the ids in the document's
+    ``## Pending confirmation`` ledger, in order; empty when the ledger is
+    absent. While it is non-empty, `may_report_clean` returns False.
+    """
 
     issue_number: int
     iteration: int
@@ -181,6 +254,11 @@ class ReviewFindings:
     # rather than rewriting the last one, so the round is a fact about the
     # FILE and is read from its name, never from the pass line inside it.
     round: int = 1
+    # Ids listed in the document's `## Pending confirmation` ledger: gated
+    # removals that lacked a pin or corroboration, and escalations, each
+    # waiting for the batched user confirmation at the end of an iterate run.
+    # A run cannot report clean while any remain — see `may_report_clean`.
+    pending_confirmation: list[str] = field(default_factory=list)
 
     def format(self, label: str = "Review document") -> str:
         """Render the review document as a human-readable feedback block.
@@ -196,8 +274,8 @@ class ReviewFindings:
         Findings are emitted blocking first, then advisory, then
         incidental — the order in which a consumer spends attention,
         since only the first gates and only the last is a deferral. Each
-        is numbered with its id, severity, reference, title, issue, and
-        pre-selected remediation block.
+        is numbered with its id, severity, reference, title, basis,
+        escalation, issue, and pre-selected remediation block.
         """
         lines = [f"{label}: {self.path}"]
         if self.issue_number:
@@ -224,7 +302,7 @@ class ReviewFindings:
         `format` regardless of size. The **enumeration stays inline** — every
         id, severity, reference and title is present, so nothing can be lost
         to the disclosure. And the block stops being **lossy**: role
-        attribution, untruncated titles, `Tests to add`, both ledgers and the
+        attribution, untruncated titles, `Tests to add`, the ledgers and the
         cross-cutting sections arrive verbatim, where `format` drops all of
         them and leaves a consumer to read them back off disk before it
         rewrites the document over them.
@@ -386,6 +464,11 @@ _BLOCKING_MARKER = "**(BLOCKING)**"
 _TIER_BLOCKING = re.compile(r"^##\s+Tier\s+1\b.*Blocking", re.IGNORECASE)
 _TIER_ADVISORY = re.compile(r"^##\s+Tier\s+2\b.*Advisory", re.IGNORECASE)
 _TIER_INCIDENTAL = re.compile(r"^##\s+Tier\s+3\b.*Incidental", re.IGNORECASE)
+
+# The iterate-mode ledger of removals and escalations awaiting the batched user
+# confirmation, and one entry in it: a list item opening with a backticked id.
+_PENDING_SECTION = re.compile(r"^##\s+Pending confirmation\b", re.IGNORECASE)
+_PENDING_ENTRY = re.compile(r"^\s*[-*]\s+`(?P<id>[^`\s]+)`")
 
 # Fenced code blocks inside a finding's prose hold Markdown samples, and this
 # project's own documents quote review structure: `style-guides/markdown.md`
@@ -616,6 +699,8 @@ def _parse_finding_block(
 
     reference = _extract_field(body, "Reference") or ""
     touched_commit = _extract_field(body, "Touched commit")
+    basis, basis_evidence = _parse_basis(_extract_field(body, "Basis"))
+    escalated = _extract_field(body, "Escalated")
 
     # The issue text is the labelled `**Issue:**` paragraph for blocking
     # findings; advisory findings carry a bare paragraph between the Reference
@@ -631,7 +716,38 @@ def _parse_finding_block(
         issue=issue,
         remediation=remediation,
         touched_commit=touched_commit,
+        basis=basis,
+        basis_evidence=basis_evidence,
+        escalated=escalated or None,
     )
+
+
+# The kind ends at a boundary that is neither a hyphen nor a word character,
+# so `rule-based approach` and `rule_x` are not read as `rule`; an underscore
+# is allowed only as closing emphasis, so `_rule_` is.
+_BASIS_VALUE = re.compile(
+    r"^[`*_]*(?P<kind>[A-Za-z]+)(?![A-Za-z0-9-]|_[A-Za-z0-9])[`*_]*\s*[:—–-]*\s*(?P<rest>.*)$"
+)
+
+
+def _parse_basis(value: str | None) -> tuple[_Basis, str]:
+    """Split a ``**Basis:**`` value into its kind and its evidence.
+
+    The kind is the first word, matched case-insensitively and with any
+    backticks dropped, so ``defect — `tests/x.py::test_y``` and
+    ```defect`: …`` both read as ``defect``. A missing value is
+    ``unrecorded`` with no evidence. A value whose first word is not one of
+    `BASES` is ALSO ``unrecorded``, but keeps the whole value as evidence: a
+    basis the consolidator cannot classify is not a valid basis, and turning
+    it into one silently would hide exactly what escalation exists to show.
+    """
+    if not value:
+        return "unrecorded", ""
+    match = _BASIS_VALUE.match(value)
+    if match is None or match.group("kind").lower() not in BASES:
+        return "unrecorded", value.strip()
+    kind: _Basis = match.group("kind").lower()  # type: ignore[assignment]
+    return kind, match.group("rest").strip()
 
 
 def _extract_issue(body: str) -> str:
@@ -673,6 +789,10 @@ def _extract_issue(body: str) -> str:
         if not in_fence:
             if line.lstrip().startswith("- ["):
                 break
+            if line.startswith(_PRECURSOR_LABELS) and not any(bare):
+                # A single-line field between the Reference and the paragraph
+                # precedes the text rather than ending it.
+                continue
             if line.startswith(_FIELD_LABELS):
                 break
         bare.append(line.rstrip() if in_fence else line.strip())
@@ -798,6 +918,13 @@ def parse_review_document(
     A document carrying only the first two tiers parses exactly as it did
     before the third existed: ``_TIER_INCIDENTAL`` simply never matches, so no
     migration is required of a chain already in flight.
+
+    Each finding's ``**Basis:**`` and ``**Escalated:**`` lines are read the
+    same way; a finding without a basis line — every finding of a document
+    written before the field, or of a PR-URL conversion — parses as
+    ``basis: unrecorded`` with its severity unchanged. The ids listed under a
+    ``## Pending confirmation`` section are collected into
+    ``pending_confirmation``.
     """
     text = Path(path).read_text()
     lines = text.splitlines()
@@ -834,6 +961,8 @@ def parse_review_document(
     # disposition while earlier rounds cite an ambiguous id.
     seen_ids: dict[str, int] = {}
     orphaned_ids: list[str] = []
+    pending_confirmation: list[str] = []
+    in_pending = False
 
     def enter_tier(severity: _Severity, line: str) -> None:
         nonlocal current_severity
@@ -931,6 +1060,10 @@ def parse_review_document(
                 # ends the findings region.
                 flush()
                 current_severity = None
+                in_pending = _PENDING_SECTION.match(line) is not None
+                continue
+            if in_pending and (entry := _PENDING_ENTRY.match(line)) is not None:
+                pending_confirmation.append(entry.group("id"))
                 continue
         if pending is not None:
             body_lines.append(line)
@@ -943,7 +1076,57 @@ def parse_review_document(
         findings=findings,
         orphaned_ids=orphaned_ids,
         round=_round_of(path),
+        pending_confirmation=pending_confirmation,
     )
+
+
+def may_report_clean(document: ReviewFindings, *, iterate: bool) -> bool:
+    """Return whether a review round may be reported clean.
+
+    Clean means no gating finding is open AND nothing is waiting for the user.
+    Incidental findings never gate.
+
+    An open blocking finding gates. In iterate mode one whose basis does not
+    gate (``judgement``, by `basis_may_gate`) is the exception, released only
+    when it carries an ``**Escalated:**`` line: removing it from the predicate
+    unescalated is the silent demotion the escalation rule forbids, and an
+    escalated one is held by the pending ledger instead.
+
+    An open advisory gates in iterate mode only, and only when its basis is
+    ``defect`` or ``criterion``. Role policy is not visible here, but it does
+    not need to be: the Blocking/Advisory split of a ``rule`` finding IS the
+    raising role's Blocking policy applied at consolidation, so a Tier 2
+    ``rule`` finding is one that policy placed below blocking, and an
+    ``unrecorded`` advisory never gated.
+
+    The ``## Pending confirmation`` ledger is the other half. A gated removal
+    that had neither a pin (for a ``defect`` close) nor two independently
+    dispatched reviewers agreeing is recorded there instead of being applied
+    on one reviewer's say-so, and so is every escalation. Each entry is a
+    question only the user can answer, so a run cannot report clean until the
+    batched confirmation at loop end has emptied it. Precondition: the ledger
+    lists every escalation. The skill's step-8 iterate rule guarantees it, and
+    the release of an escalated blocking finding relies on it.
+    """
+    if document.pending_confirmation:
+        return False
+    for finding in document.findings:
+        if finding.severity == "blocking":
+            # Outside iterate mode every blocking finding gates. In it, a
+            # blocking finding whose basis does not gate is released only by
+            # an escalation, which the pending ledger checked above holds
+            # until the batched confirmation.
+            if basis_may_gate(finding.basis, iterate=iterate):
+                return False
+            if not finding.escalated:
+                return False
+        elif (
+            iterate
+            and finding.severity == "advisory"
+            and finding.basis in _ADVISORY_GATING_BASES
+        ):
+            return False
+    return True
 
 
 # Single-line labelled fields kept in an outline. Each is one line — this
@@ -959,6 +1142,8 @@ def parse_review_document(
 # fetch still cannot return them; `ReviewFinding` would have to grow first.
 _OUTLINE_KEEP = (
     "**Reference:**",
+    "**Basis:**",
+    "**Escalated:**",
     "**Touched commit:**",
     "**Tests to add:**",
     "**Corroboration:**",
@@ -981,6 +1166,8 @@ _OUTLINE_KEEP = (
 _FIELD_LABELS = (
     "**Issue:**",
     "**Reference:**",
+    "**Basis:**",
+    "**Escalated:**",
     "**Remediation:**",
     "**Tests to add:**",
     "**Touched commit:**",
@@ -989,6 +1176,11 @@ _FIELD_LABELS = (
     "**Severity dissent:**",
     "**Elided:**",
 )
+
+# The single-line fields that may sit between `**Reference:**` and a bare
+# advisory paragraph. Only these are skipped while looking for the paragraph;
+# every other label ends it, so Remediation prose is never read as the issue.
+_PRECURSOR_LABELS = ("**Basis:**", "**Escalated:**")
 
 _ELIDED = "**Elided:** _(body elided — fetch with `sdlc_review_findings`)_"
 
@@ -1017,7 +1209,7 @@ def render_outline(path: str | Path) -> str:
     The outline keeps each ``### <id> — <title>`` heading and the single-line
     labelled fields beneath it, and replaces each finding's ``**Issue:**``
     paragraph and ``**Remediation:**`` checklist with one ``_ELIDED`` marker.
-    Everything outside a finding block — the header, both ledgers, the
+    Everything outside a finding block — the header, the ledgers, the
     cross-cutting sections and the fixup mapping — passes through byte for
     byte.
 

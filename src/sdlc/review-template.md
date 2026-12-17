@@ -24,6 +24,8 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 
 **Severity legend** — the tiers are defined by what a finding **is**, not by what it does to approval. **Blocking**: a correctness defect, or an *incorrect intent* finding — the implementation does something other than what the originating issue asked for. Gates termination. **Advisory**: on-issue work that adds to technical debt if it is not addressed now. Does not gate. **Incidental**: the finding does not pertain to the originating issue — a legitimate observation about a file the PR happens to touch, not about the work the issue specified. Does not gate, is not remediated in this PR, and is carried as a candidate for a future issue. An incidental finding is a **deferral, not a dismissal**: it stays here with its id and evidence intact, so the chain records the observation without the observation holding the chain open. The raising role's blocking policy decides whether an ON-ISSUE defect is Blocking or Advisory — a MUST / SHALL violation is the common Blocking case and a SHOULD / MAY observation the common Advisory one, but a policy need not be phrased in those terms — while relevance to the originating issue is what separates Incidental from both, and relevance is **not role-relative**: two roles disagreeing about it are disagreeing about the issue, not about their lenses. *(PR mode only. Paths mode has no originating issue, so there is nothing to test relevance against and this tier is unavailable there.)*
 
+**Basis legend** — every finding records what it rests on, settled by where the smallest repair lands. `defect`: a runnable artifact, a test path or a command, that fails. `criterion`: an acceptance criterion quoted verbatim, with the observable violation. `rule`: a MUST / SHALL / SHOULD rule quoted verbatim from a supplied guide, with the guide's URI, or its repository path for a project file such as `AGENTS.md`. `judgement`: everything else. `defect` and `criterion` may gate whichever role raised them; `rule` follows the raising role's Blocking policy. A blocking finding whose basis is `judgement`, missing, or failed its check carries an `**Escalated:**` line and is not re-tiered. A finding with no `**Basis:**` line predates the field and reads as `unrecorded`.
+
 **Branch commit map (for fixup mapping):**
 - `<sha>` — `<conventional-commit subject>` (`<touched files>`)
 - `<sha>` — `<conventional-commit subject>` (`<touched files>`)
@@ -35,6 +37,8 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 
 ### B1 — <one-line finding title> **(BLOCKING)** — <role(s) / reviewer agreement>
 **Reference:** `<file>:<line>` — use `file:line` when a single changed line applies; otherwise a file-level reference (`<file>`) or an issue-level one (`(cross-cutting — no single line)` / `issue acceptance criterion #<n>`) for omissions and diff-spanning concerns that have no single line.
+**Basis:** <defect — `<test path or command>` — <failing output> | criterion — "<verbatim criterion>" — <observable violation> | rule — "<verbatim rule>" (`<guide URI or path>`) | judgement — <what it rests on>>
+**Escalated:** <Only when escalated — the reason: `judgement basis`, `no basis`, `quote does not match its source`, `artifact not found`, `no failing output`, or (iterate) `unconfirmed — <artifact> passed at <sha>` / `unconfirmed — <artifact> errored (exit <n>) at <sha>`, output quoted.>
 
 **Issue:** <What is wrong and why it matters. State the evidence concretely — quote the offending text or name the exact symbol — and tie it to the guide rule, correctness property, or role lens it violates. If roles disagreed on severity, say so here and explain the dissent.>
 
@@ -51,6 +55,7 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 
 ### B2 — <one-line finding title> **(BLOCKING)** — <role(s) / reviewer agreement>
 **Reference:** `<file>:<line>` *(or `<file>` / `(cross-cutting — no single line)` / `issue acceptance criterion #<n>` for a line-less finding)*
+**Basis:** <kind> — <evidence>
 
 **Issue:** <…>
 
@@ -67,6 +72,7 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 
 ### A1 — <one-line finding title> — <role(s) / reviewer agreement>
 **Reference:** `<file>:<line>` *(or `<file>` / `(cross-cutting — no single line)` / `issue acceptance criterion #<n>` for a line-less finding)*
+**Basis:** <kind> — <evidence>
 
 <Concise statement of the advisory observation and the lens it comes from.>
 - [x] <Recommended fix.> *(Recommended — <rationale>.)*
@@ -82,6 +88,7 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 
 ### I1 — <one-line finding title> — <role(s) / reviewer agreement>
 **Reference:** `<file>:<line>` *(or `<file>` / `(cross-cutting — no single line)` for a line-less finding — an `issue acceptance criterion #<n>` reference cannot apply here, since a finding that traces to a criterion is by definition on-issue)*
+**Basis:** <kind> — <evidence>
 
 <Concise statement of the observation, the lens it comes from, and — the part that puts it in this tier rather than Tier 2 — what shows it is off-issue: the code predates this PR, or no acceptance criterion covers it. Evidence is required here exactly as in the tiers above; deferring a finding is not a lower standard of proof.>
 - [x] <Recommended fix, for whoever picks this up later.> *(Recommended — <rationale>.)*
@@ -96,6 +103,13 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 <One line per finding THIS round closed — id, title, reference, and the reason, quoting the remediating text from the current file. This is the only record of why a finding closed: nothing is committed, and the finding's body lives on only in the earlier round's file. Per round, not cumulative — do not copy the seeded round's entries forward; `Retired ids` is the cumulative record. Omit the section on a fresh round and on a round that closed nothing.>
 
 - `<id>` — <title> (`<reference>`) — closed: <reason>, quoting `<remediating text>` at `<file:line>`
+- `<id>` — <title> (`<reference>`) — closed by pin: `<pin>` fails at tree `<raised tree>` (`<failing output, quoted>`), passes at `<HEAD sha>`; pin exercises: <one line> *(a `defect` finding)*
+
+## Pending confirmation
+
+<Iterate mode only — omit otherwise. Cumulative: copy it forward every round. One line per escalation and per gated removal that had neither a verified pin nor two reviewers agreeing, each waiting for the batched user confirmation at loop end. A pending removal has left the tiers provisionally; a declined one is restored. The run cannot report clean while this section holds an entry.>
+
+- `<id>` — <close | reject | re-tier | escalated> — <evidence>
 
 ## Rejected in earlier passes
 

@@ -125,7 +125,7 @@ The findings are recorded in the document under up to three severity tiers and A
 - **Tier 2 — Advisory** — on-issue work that adds to technical debt if it is not addressed now; the user elects which to fix.
 - **Tier 3 — Incidental** — a real observation about a file this PR happens to touch, not about the work the issue specified. Recorded as a deferral, carried as a candidate for a future issue, and not remediated here. Absent from documents written before this tier existed, and from paths-mode documents, which have no originating issue.
 
-Each finding carries a stable id, a `Reference` (a `file:line` citation, a whole-file path, or an issue-level reference for line-less findings), an `Issue` section with evidence, and a `Remediation` checklist whose pre-selected `[x]` option is the consolidator's recommendation. The rendered block carries the ids, references and titles; the `Issue` and `Remediation` are fetched per finding in step 7. Use this enumeration to confirm the block names every finding the document holds — if the two disagree, the document is the source of truth and the disagreement is worth saying out loud before you walk anything.
+Each finding carries a stable id, a `Basis` (`defect`, `criterion`, `rule` or `judgement`, or `unrecorded` on a document that predates the field), a `Reference` (a `file:line` citation, a whole-file path, or an issue-level reference for line-less findings), an `Issue` section with evidence, and a `Remediation` checklist whose pre-selected `[x]` option is the consolidator's recommendation. The rendered block carries the ids, references and titles; the `Issue` and `Remediation` are fetched per finding in step 7. Use this enumeration to confirm the block names every finding the document holds — if the two disagree, the document is the source of truth and the disagreement is worth saying out loud before you walk anything.
 
 ### 4. Order findings by severity
 
@@ -164,7 +164,7 @@ For each finding, in severity order:
 2. **Evaluate correctness/relevance.** The consolidated review can be wrong or out of date. Read the code at the cited reference (or, for an issue-level reference, the relevant region). State whether the finding is valid, partially valid, or stale, and explain why.
 3. **Present the document's pre-selected remediation** as the recommended option. The `[x]`-marked option in the finding's `Remediation` checklist is the consolidator's recommendation; surface it as such, list any `[ ]` alternatives and the `Other:` slot, and call out which you would pick grounded in the PR's objectives. For a document converted from a `--review <pr-url>`, the pre-selected remediation is a generic "address the reviewer's comment" — restate the underlying GitHub comment and propose a concrete fix for the user to confirm.
 4. **Wait for explicit user approval** before editing. Allow the user to push back, ask clarifying questions, or pick a different option (including `Other:`). The agent MUST NOT edit any file before approval is given.
-5. **Implement the approved option.** Edit only the files in scope of the approved option.
+5. **Implement the approved option.** Edit only the files in scope of the approved option. For a finding whose `**Basis:**` is `defect`, the remediation MUST leave a **pin**: add a test that fails before your fix and passes after it — run it both ways — or make the finding's own artifact pass. Name the pin when you report the remediation, and record it in the step-8 commit command as a `Pin: <id> — files: <paths>; command: <command>` line (both relative to the repository top), so the next re-review can read it from `git log` before the fixups are folded: it closes a `defect` finding by running the pin (an unverifiable pin goes to the user), and reviewer agreement does not substitute.
 6. **Mark the todo complete** after the user confirms the remediation looks right (or after step 8's fixup-command block has been emitted, whichever the user prefers).
 
 **After the walk — report the deferrals.** When the document carries a Tier 3 section, list those findings once, together, after the walk: id, title and `Reference` each. The injected block already carries all three, so report them **without fetching** — a deferral is never acted on here, so it never has to be paid for. Say that they are **not remediated in this PR** — each is a deferral the review already recorded, with its evidence intact, against a file this PR happens to touch rather than against the work the issue specified. Do not create a todo for them, do not propose a remediation, and do not open an approval gate: a deferral walked like a finding is the scope creep the tier exists to prevent, and the pre-selected `[x]` option on an incidental finding is advice for whoever picks it up later, not a proposal for now. If the user wants one addressed anyway, that is their call to make against a document they can see — not a default of this walk.
@@ -184,6 +184,8 @@ git add path/to/touched/file.py
 git commit --fixup=<sha>      # <commit subject as appears in git log>
 ```
 
+For a `defect` finding, add its pin to that commit's message — `git commit --fixup=<sha> -m "Pin: <id> — files: <paths>; command: <command>"` — which `git` appends below the `fixup!` subject.
+
 **Fixup vs new commit:** Prefer `git commit --fixup=<sha>` when the remediation touches code that already belongs to an existing commit on the branch. An autosquash rebase later folds these in cleanly. Net-new commits are warranted ONLY when the remediation introduces an entirely new subsystem, feature, or concept. If the remediation *replaces* something already in a prior commit, fixup that prior commit instead.
 
 **A finding whose `Touched commit` reads `(no commit — omission)`** reports a change that was never made, so no commit on the branch owns the surface and `git log ... -- <file>` returns nothing. Emit an ordinary `git commit` with a conventional subject for it, not a `--fixup` against a sha you had to invent — the mapping is only useful if the user can paste it. Where the review grouped the finding under an existing commit instead (the criterion's related work has an owner), fixup that one as usual.
@@ -194,7 +196,7 @@ The agent MUST NOT execute these commands. The user reviews and runs them.
 
 Once all findings have been remediated (or the user chooses to stop early), do NOT auto-commit. Prompt the user with the next pipeline step:
 
-> Ready to commit the remediations? Run the `commit` skill (`sdlc_commit`) to stage and commit the changes; an autosquash rebase against `main` will fold the fixups into their owning commits. Then re-run `sdlc_pr` to update the PR description.
+> Ready to commit the remediations? Run the `commit` skill (`sdlc_commit`) to stage and commit the changes; an autosquash rebase against `main` will fold the fixups into their owning commits. When any remediated finding is a `defect`, run the re-review (`sdlc_review --verify <#>`) before the autosquash: its `Pin:` lines live in the fixup commits, so the fold follows the review that closes them. Then re-run `sdlc_pr` to update the PR description.
 
 DO NOT proceed on your own.
 

@@ -11,7 +11,9 @@ working directory that is not the repository top.
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,7 @@ from skill_text import (
     _field,
     _metadata_script,
     _overwrite_guard_script,
+    _pin_script,
 )
 
 # Every test here shells out to real `git` or runs a skill command block
@@ -419,3 +422,350 @@ def test_overwrite_guard_should_stop_when_the_document_exists(tmp_path):
     assert "PROCEED" not in result.stdout
     assert "refusing to overwrite" in result.stderr
     assert document.read_text() == "# an earlier round\n"
+
+
+# --- The defect-close pin block --------------------------------------------
+#
+# A `defect` finding closes only on a pin that fails at the tree the finding
+# was raised against and passes at HEAD. That tree is the `tree` the step-2
+# metadata block recorded, which may include uncommitted work and is not
+# reachable from any ref; step 8's block materializes it with `git archive`.
+
+
+# The block's closing line. It reports a close candidate for the consolidator
+# to confirm, not a verification: the block checks only exit statuses.
+CANDIDATE = "pin failed at the raised tree and passed at HEAD"
+
+
+def _raise_at(repo: Path) -> str:
+    """Record a round at the repo's current state and return its tree."""
+    result, meta = _record(repo)
+    assert result.returncode == 0, result.stderr
+    return meta["tree"]
+
+
+def _fix_with_pin(repo: Path) -> None:
+    """Commit a remediation and the pin test that checks it."""
+    (repo / "app.py").write_text("value = 3\n")
+    (repo / "pin.sh").write_text("grep -qx 'value = 3' app.py\n")
+    _git(repo, "add", "app.py", "pin.sh")
+    _git(repo, "commit", "-m", "Fix app and pin it")
+
+
+def _snapshot(repo: Path) -> tuple[str, str, str, bytes]:
+    return (
+        _git(repo, "for-each-ref"),
+        _git(repo, "worktree", "list", "--porcelain"),
+        _git(repo, "status", "--porcelain", "--untracked-files=all"),
+        (repo / ".git" / "index").read_bytes(),
+    )
+
+
+def test_pin_block_should_materialize_the_raised_tree(published_repo):
+    """Test the block runs the pin against the files as they stood when raised.
+
+    Given:
+        A finding raised against a working tree with uncommitted work, whose
+        tree the metadata block recorded, and a later committed remediation.
+    When:
+        Step 8's pin block is run with a pin that prints the file it checks.
+    Then:
+        The raised run's printed output should show the uncommitted value
+        rather than HEAD's, and the close should be a candidate.
+    """
+    # Arrange
+    (published_repo / "app.py").write_text("value = 5\n")
+    raised = _raise_at(published_repo)
+    _fix_with_pin(published_repo)
+
+    # Act
+    result = _run(
+        _pin_script(raised, pin_command="cat app.py >&2; bash pin.sh"),
+        published_repo,
+    )
+
+    # Assert
+    assert result.returncode == 0, result.stderr
+    assert "value = 5" in result.stdout
+    assert CANDIDATE in result.stdout
+
+
+def test_pin_block_should_verify_a_pin_that_fails_at_the_raised_tree_and_passes_at_head(
+    published_repo,
+):
+    """Test a real pin distinguishes the raised tree from HEAD.
+
+    Given:
+        A finding raised at a commit where the defect stood, and a
+        remediation that adds a pin.
+    When:
+        The pin block is run.
+    Then:
+        It should overlay the pin, see it fail at the raised tree and pass at
+        HEAD, report the close as a candidate for the consolidator to
+        confirm, and remove its directory.
+    """
+    # Arrange
+    raised = _raise_at(published_repo)
+    _fix_with_pin(published_repo)
+
+    # Act
+    result = _run(
+        _pin_script(raised, pin_command="pwd >&2; bash pin.sh"), published_repo
+    )
+
+    # Assert
+    assert result.returncode == 0, result.stderr
+    assert CANDIDATE in result.stdout
+    extracted = Path(result.stderr.splitlines()[0])
+    assert extracted != published_repo
+    assert not extracted.exists()
+
+
+def test_pin_block_should_refuse_a_pin_that_passes_at_the_raised_tree(
+    published_repo,
+):
+    """Test a pin that cannot tell the trees apart does not close a finding.
+
+    Given:
+        A raised tree and a remediation whose pin also passes before the fix.
+    When:
+        The pin block is run.
+    Then:
+        It should exit non-zero saying the pin passes at the raised tree, and
+        report nothing verified.
+    """
+    # Arrange
+    raised = _raise_at(published_repo)
+    _fix_with_pin(published_repo)
+
+    # Act
+    result = _run(_pin_script(raised, pin_command="test -f app.py"), published_repo)
+
+    # Assert
+    assert result.returncode != 0
+    assert "pin passes at the raised tree" in result.stderr
+    assert CANDIDATE not in result.stdout
+
+
+def test_pin_block_should_route_a_pin_that_errors_at_the_raised_tree(
+    published_repo,
+):
+    """Test a pin that cannot even run at the raised tree does not close.
+
+    Given:
+        A raised tree, and a remediation whose pin test imports a helper the
+        fix introduced, so pytest cannot collect it at the raised tree and
+        exits 2.
+    When:
+        The pin block is run.
+    Then:
+        It should print the raised-tree output, exit non-zero saying the pin
+        errored there and the close goes to the user, and report no
+        candidate.
+    """
+    # Arrange
+    raised = _raise_at(published_repo)
+    (published_repo / "helper.py").write_text("VALUE = 3\n")
+    (published_repo / "test_pin.py").write_text(
+        "from helper import VALUE\n\n\ndef test_value():\n    assert VALUE == 3\n"
+    )
+    _git(published_repo, "add", "helper.py", "test_pin.py")
+    _git(published_repo, "commit", "-m", "Fix with a helper and pin it")
+    command = f"{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider test_pin.py"
+
+    # Act
+    result = _run(_pin_script(raised, "test_pin.py", command), published_repo)
+
+    # Assert
+    assert result.returncode != 0
+    assert "pin errored at the raised tree (exit 2)" in result.stderr
+    assert "route this close to the user" in result.stderr
+    assert "helper" in result.stdout
+    assert CANDIDATE not in result.stdout
+
+
+def test_pin_block_should_verify_a_command_pin_with_no_pin_files(published_repo):
+    """Test a command artifact closes without overlaying the whole of HEAD.
+
+    Given:
+        A raised tree and a committed fix, and the finding's own command as
+        the pin, with no pin files.
+    When:
+        The pin block is run with an empty pin-file list.
+    Then:
+        The command should fail at the raised tree and pass at HEAD, and the
+        close should be a candidate.
+    """
+    # Arrange
+    raised = _raise_at(published_repo)
+    (published_repo / "app.py").write_text("value = 3\n")
+    _git(published_repo, "add", "app.py")
+    _git(published_repo, "commit", "-m", "Fix app")
+
+    # Act
+    result = _run(
+        _pin_script(raised, "", "grep -qx 'value = 3' app.py"), published_repo
+    )
+
+    # Assert
+    assert result.returncode == 0, result.stderr
+    assert "(exit 1)" in result.stdout
+    assert CANDIDATE in result.stdout
+
+
+def test_pin_block_should_refuse_a_pin_that_fails_at_head(published_repo):
+    """Test a remediation that does not satisfy its own pin does not close.
+
+    Given:
+        A raised tree and a pin that fails both there and at HEAD.
+    When:
+        The pin block is run.
+    Then:
+        It should exit non-zero saying the pin fails at HEAD.
+    """
+    # Arrange
+    raised = _raise_at(published_repo)
+    _fix_with_pin(published_repo)
+
+    # Act
+    result = _run(_pin_script(raised, pin_command="false"), published_repo)
+
+    # Assert
+    assert result.returncode != 0
+    assert "pin fails at HEAD" in result.stderr
+    assert CANDIDATE not in result.stdout
+
+
+def test_pin_block_should_write_no_ref_worktree_or_index_change(published_repo):
+    """Test verifying a pin leaves the user's repository alone.
+
+    Given:
+        A repository with a recorded raised tree and a later remediation.
+    When:
+        The pin block is run.
+    Then:
+        Refs, worktrees, the index and the working-tree status should be
+        exactly as they were.
+    """
+    # Arrange
+    raised = _raise_at(published_repo)
+    _fix_with_pin(published_repo)
+    before = _snapshot(published_repo)
+
+    # Act
+    result = _run(_pin_script(raised), published_repo)
+
+    # Assert
+    assert result.returncode == 0, result.stderr
+    assert _snapshot(published_repo) == before
+
+
+def test_pin_block_should_fail_when_the_raised_tree_is_unknown(published_repo):
+    """Test a raised tree that is gone stops the block instead of passing empty.
+
+    Given:
+        A tree id the repository does not hold — the state after `git gc`
+        prunes the unreferenced tree object.
+    When:
+        The pin block is run with it.
+    Then:
+        It should exit non-zero and say the close goes to the user. An empty
+        extraction would let any pin "fail at the raised tree" and close the
+        finding on no evidence.
+    """
+    # Arrange
+    missing = "0123456789abcdef0123456789abcdef01234567"
+
+    # Act
+    result = _run(_pin_script(missing), published_repo)
+
+    # Assert
+    assert result.returncode != 0
+    assert "gone" in result.stderr
+    assert CANDIDATE not in result.stdout
+
+
+def test_pin_block_should_refuse_a_pin_that_is_not_committed(published_repo):
+    """Test an uncommitted pin beside an uncommitted fix does not close.
+
+    Given:
+        A raised tree, then a fix and its pin written to the working tree
+        but not committed — the state `sdlc_implement` leaves.
+    When:
+        The pin block is run.
+    Then:
+        It should exit non-zero saying the pin file is not committed at
+        HEAD, rather than counting the missing file as a failure at the
+        raised tree and the working tree as a pass at HEAD.
+    """
+    # Arrange
+    raised = _raise_at(published_repo)
+    (published_repo / "app.py").write_text("value = 3\n")
+    (published_repo / "pin.sh").write_text("grep -qx 'value = 3' app.py\n")
+
+    # Act
+    result = _run(_pin_script(raised), published_repo)
+
+    # Assert
+    assert result.returncode != 0
+    assert "pin file pin.sh is not committed at HEAD" in result.stderr
+    assert CANDIDATE not in result.stdout
+
+
+def test_pin_block_should_run_the_head_half_against_committed_state(
+    published_repo,
+):
+    """Test a fix that exists only in the working tree does not pass the pin.
+
+    Given:
+        A raised tree, a committed pin, and a fix left uncommitted.
+    When:
+        The pin block is run.
+    Then:
+        It should exit non-zero saying the pin fails at HEAD, because HEAD
+        is extracted rather than read from the dirty working tree.
+    """
+    # Arrange
+    raised = _raise_at(published_repo)
+    (published_repo / "pin.sh").write_text("grep -qx 'value = 3' app.py\n")
+    _git(published_repo, "add", "pin.sh")
+    _git(published_repo, "commit", "-m", "Pin the fix")
+    (published_repo / "app.py").write_text("value = 3\n")
+
+    # Act
+    result = _run(_pin_script(raised), published_repo)
+
+    # Assert
+    assert result.returncode != 0
+    assert "pin fails at HEAD" in result.stderr
+    assert CANDIDATE not in result.stdout
+
+
+def test_pin_block_should_verify_from_a_subdirectory(published_repo):
+    """Test the block extracts whole trees when run below the repository top.
+
+    Given:
+        A raised tree, a committed remediation and pin at the top level, and
+        a subdirectory of the repository as the working directory.
+    When:
+        The pin block is run from that subdirectory with repository-relative
+        pin files and command.
+    Then:
+        It should verify the close, as it does from the top.
+    """
+    # Arrange
+    sub = published_repo / "sub"
+    sub.mkdir()
+    (sub / "x.txt").write_text("x\n")
+    _git(published_repo, "add", "sub/x.txt")
+    _git(published_repo, "commit", "-m", "Add a subdirectory")
+    raised = _raise_at(published_repo)
+    _fix_with_pin(published_repo)
+
+    # Act
+    result = _run(_pin_script(raised), sub)
+
+    # Assert
+    assert result.returncode == 0, result.stderr
+    assert CANDIDATE in result.stdout

@@ -87,7 +87,7 @@ Interview the user for the reviewing perspective this role embodies: what it eva
 
 ### 3. Define the blocking policy
 
-Determine, with the user, which classes of finding this role treats as blocking versus advisory for this project. The default convention is that violations of MUST / SHALL guide rules are blocking and SHOULD / MAY observations are advisory; adapt it to the role and project.
+Determine, with the user, which classes of finding this role treats as blocking versus advisory for this project. The default convention is that violations of MUST / SHALL guide rules are blocking and SHOULD / MAY observations are advisory; adapt it to the role and project. The policy decides the tier of findings whose basis is `rule` or `judgement`: decide with the user whether this role's `rule` findings may block or are advisory-only. It cannot keep a `defect` or `criterion` finding out of Tier 1, whichever role raises it. The role document MUST NOT restate how a finding's basis affects gating: its body is sent verbatim to phase-1 reviewers, who are kept blind to that.
 
 ### 4. Define the focus globs
 

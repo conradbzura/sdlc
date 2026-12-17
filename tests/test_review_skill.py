@@ -22,13 +22,18 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
+from sdlc.server import review_skill
 from skill_text import (
     AGENTS,
     RATIONALE,
+    ITERATE_BEGIN,
+    ITERATE_END,
     SKILL,
     _bash_blocks,
     _invariants,
+    _iterate_depths,
     _line,
+    _pin_block,
     _scope_section,
     _section,
     _skill_text,
@@ -1730,3 +1735,1040 @@ def test_closed_findings_should_be_recorded_in_the_round_ledger():
     assert "one entry per `<c>`" in step10
     assert "## Closed this round" in template
 
+
+
+# --- Basis, gating by basis and closure by pin -----------------------------
+
+ROLE_TEMPLATE = Path(__file__).resolve().parents[1] / "src/sdlc/role-template.md"
+
+
+ROLE_SKILL = Path(__file__).resolve().parents[1] / "src/sdlc/skills/role.md"
+
+
+def _reviewer_brief() -> str:
+    """The phase-1 brief, from its introduction to its closing bullet."""
+    lines = _skill_text().splitlines()
+    start = next(
+        i
+        for i, line in enumerate(lines)
+        if "Each reviewer's brief MUST include:" in line
+    )
+    end = next(
+        i
+        for i, line in enumerate(lines)
+        if "return your raw findings to the orchestrator" in line
+    )
+    return "\n".join(lines[start + 1 : end + 1])
+
+
+def _basis_bullet() -> str:
+    return _line(_reviewer_brief(), "> - **Record each finding's basis**")
+
+
+def _iterate_spans() -> str:
+    """Every line inside an iterate fence, in order."""
+    return "\n".join(
+        line
+        for line, depth in _iterate_depths(_skill_text())
+        if depth and line.strip() not in (ITERATE_BEGIN, ITERATE_END)
+    )
+
+
+def test_the_reviewer_brief_should_ask_for_a_basis_of_each_kind():
+    """Test a reviewer is asked what each finding rests on.
+
+    Given:
+        The phase-1 reviewer brief.
+    When:
+        Its basis bullet and its return format are read.
+    Then:
+        It should name all four kinds, require the criterion and rule to be
+        quoted verbatim, ask for the guide's URI and a runnable artifact,
+        mark `criterion` as PR mode, and list the basis among the fields
+        each returned finding carries.
+    """
+    # Arrange
+    bullet = _basis_bullet()
+    returned = _line(_reviewer_brief(), "> - Return **structured findings only**")
+
+    # Act & assert
+    for kind in ("**`defect`**", "**`criterion`**", "**`rule`**", "**`judgement`**"):
+        assert kind in bullet, kind
+    assert bullet.count("**verbatim**") == 2
+    assert "runnable artifact" in bullet
+    assert "URI" in bullet
+    assert "**`criterion`** *(PR mode)*" in bullet
+    assert "a basis" in returned
+
+
+def test_the_reviewer_brief_should_carry_no_gating_or_iterate_information():
+    """Test phase-1 reviewers stay blind to what a basis does.
+
+    Given:
+        A reviewer that knows a finding will not gate unless it is blocking
+        has a reason to inflate tiers just to be heard.
+    When:
+        The phase-1 brief is read.
+    Then:
+        It should name no iterate mode, gating, escalation, pin, pending
+        ledger, advisory window or unrecorded basis, and its basis bullet
+        should say nothing about blocking or the round.
+    """
+    # Arrange
+    brief = _reviewer_brief()
+    bullet = _basis_bullet()
+
+    # Act & assert
+    for word in (
+        r"\biterat",
+        r"\bgating\b",
+        r"\bescalat",
+        r"\bpin\b",
+        r"Pending confirmation",
+        r"advisory window",
+        r"\bunrecorded\b",
+        r"\btermination\b",
+    ):
+        assert not re.search(word, brief, flags=re.IGNORECASE), word
+    for word in (r"\bblock", r"\bgate", r"\bround\b", r"\bpolicy\b"):
+        assert not re.search(word, bullet, flags=re.IGNORECASE), word
+
+
+def _verify_basis_rule() -> str:
+    return _line(_step8(), "- **Verify each basis, then gate by it**")
+
+
+def test_step8_should_verify_every_criterion_and_rule_quote():
+    """Test the consolidator checks each quote against its source.
+
+    Given:
+        Step 8's basis rule.
+    When:
+        It is read.
+    Then:
+        It should require every finding to carry a Basis line, check each
+        criterion quote verbatim against the issue and each rule quote
+        verbatim against a guide supplied at step 4, and make a quote that
+        does not check a judgement basis.
+    """
+    # Arrange
+    rule = _verify_basis_rule()
+
+    # Act & assert
+    assert "every finding MUST carry a `**Basis:**` line" in rule
+    assert "`criterion` quote verbatim against the originating issue" in rule
+    assert "`rule` quote verbatim against the guide it names" in rule
+    assert "supplied at step 4" in rule
+    assert "makes the basis `judgement`" in rule
+
+
+def test_step8_should_gate_by_basis_rather_than_role():
+    """Test which findings may gate is decided by evidence, not by lens.
+
+    Given:
+        Step 8's basis rule.
+    When:
+        It is read.
+    Then:
+        Defect and criterion findings should be allowed in Tier 1 whichever
+        role raised them, QA and docs included; rule findings should follow
+        the raising role's Blocking policy, which may declare them
+        advisory-only.
+    """
+    # Arrange
+    rule = _verify_basis_rule()
+
+    # Act & assert
+    assert "follows basis, not role" in rule
+    assert re.search(r"`defect` and `criterion` findings MAY sit in Tier 1", rule)
+    assert "QA and docs" in rule
+    assert "`rule` findings follow the raising role's **Blocking policy**" in rule
+    assert "advisory-only" in rule
+
+
+def test_step8_should_escalate_rather_than_demote_a_blocking_finding_without_a_valid_basis():
+    """Test a weak basis never removes a finding from the predicate silently.
+
+    Given:
+        A blocking finding whose basis is judgement, missing, or failed its
+        quote check.
+    When:
+        Step 8's basis rule is read.
+    Then:
+        It should escalate the finding with an Escalated line, leave it in
+        Tier 1, and forbid demoting it silently.
+    """
+    # Arrange
+    rule = _verify_basis_rule()
+
+    # Act & assert
+    assert "`judgement`, missing or failed its check MUST be **escalated**" in rule
+    assert "`**Escalated:** <reason>` line, the finding left in Tier 1" in rule
+    assert "never demoted silently" in rule
+
+
+def test_step8_should_keep_a_carried_unrecorded_finding_in_its_tier():
+    """Test findings that predate the basis are not escalated retroactively.
+
+    Given:
+        A carried finding written before the Basis field existed.
+    When:
+        Step 8's basis rule is read.
+    Then:
+        It should treat the finding as `unrecorded` and keep its tier.
+    """
+    # Arrange
+    rule = _verify_basis_rule()
+
+    # Act & assert
+    assert "`unrecorded`" in rule
+    assert "keeps its tier" in rule
+
+
+def test_criterion_should_be_unavailable_in_paths_mode():
+    """Test a basis with nothing to quote is not offered in paths mode.
+
+    Given:
+        Paths mode has no originating issue.
+    When:
+        Step 8's basis rule and the reviewer brief are read.
+    Then:
+        Step 8 should state `criterion` is unavailable in paths mode and the
+        brief should mark it as PR mode only.
+    """
+    # Act & assert
+    assert "**(paths mode)** `criterion` is unavailable" in _verify_basis_rule()
+    assert "**`criterion`** *(PR mode)*" in _basis_bullet()
+
+
+def test_a_defect_close_should_require_a_pin_in_the_invariants_and_step8():
+    """Test a defect finding closes by machine, not by agreement.
+
+    Given:
+        Two copies of the same model agreeing is weak evidence, and a test
+        result is not.
+    When:
+        The invariants' blocking-removal rule and step 8's pin rule are read.
+    Then:
+        Both should require a pin that fails at the tree where the finding
+        was raised and passes at HEAD, state reviewer agreement is neither
+        needed nor sufficient, locate the raised tree in the round metadata,
+        and refuse a close with no pin, a pin that passes at the raised tree,
+        or a raised tree that no longer exists.
+    """
+    # Arrange
+    invariant = next(
+        line
+        for line in _invariants().splitlines()
+        if "MUST NOT apply a `reject` to a **blocking** finding" in line
+    )
+    pin = _line(_step8(), "- **A `defect` close is verified by machine**")
+    gate = _line(_step8(), "- **A blocking finding leaves the termination predicate")
+    tail = _step8()[_step8().index(pin) :]
+
+    # Act & assert
+    assert "closes **by machine**" in invariant
+    assert "fails at the tree where it was raised and passes at HEAD" in invariant
+    assert "neither needed nor sufficient" in invariant
+    assert "MUST fail at the tree where the finding was raised" in pin
+    assert "and pass at HEAD" in pin
+    assert "`tree` in the `.meta.json`" in pin
+    assert "earliest round whose tiers carry the id" in pin
+    assert "two reviewers agreeing do not settle it" in gate
+    assert "no pin, a pin that passes at the raised tree, a tree that no longer exists" in tail
+
+
+def test_a_defect_close_should_quote_the_pin_failure_and_refuse_unrelated_ones():
+    """Test a pin that fails for an unrelated reason does not close a finding.
+
+    Given:
+        The raised tree is materialized into a bare directory, where an
+        import error or a missing tool also makes a pin "fail".
+    When:
+        Step 8's pin rule is read.
+    Then:
+        It should require the pin's failing output at the raised tree to be
+        quoted in the Closed this round entry, and state that a failure which
+        is not the defect does not verify the close but routes to the user.
+    """
+    # Arrange
+    pin = _line(_step8(), "- **A `defect` close is verified by machine**")
+    tail = _step8()[_step8().index(pin) :]
+
+    # Act & assert
+    assert "the pin's failing output at the raised tree, quoted" in tail
+    assert "A failure that is not the defect the finding describes" in tail
+    assert "an import error, a missing tool, environment or generated file" in tail
+    assert "route it to the user at step 9" in tail
+
+
+def test_the_pin_block_should_run_the_pin_at_both_trees():
+    """Test the pin block carries the whole check, not just the extraction.
+
+    Given:
+        The check that decides a machine close.
+    When:
+        Step 8's pin command block is read.
+    Then:
+        It should overlay the pin files from HEAD, refuse a pin that passes
+        at the raised tree or fails at HEAD, and remove its directory.
+    """
+    # Arrange
+    block = _pin_block()
+
+    # Act & assert
+    assert "git archive HEAD -- <pin files>" in block
+    assert "pin passes at the raised tree" in block
+    assert "pin fails at HEAD" in block
+    assert "trap 'rm -rf \"$raised\" \"$head\"' EXIT" in block
+
+
+def test_the_pin_block_should_read_committed_state_from_the_repository_top():
+    """Test both halves of the pin check read committed trees.
+
+    Given:
+        An uncommitted pin is missing at the raised tree and "fails" there,
+        and a working-tree HEAD run passes beside an uncommitted fix; a
+        block run below the top extracts only a subtree.
+    When:
+        Step 8's pin command block and its bullet are read.
+    Then:
+        The block should change to the repository top, refuse a pin file
+        not committed at HEAD, and run the HEAD half in an extraction; the
+        bullet should require repository-relative, committed pins.
+    """
+    # Arrange
+    block = _pin_block()
+    pin = _line(_step8(), "- **A `defect` close is verified by machine**")
+
+    # Act & assert
+    assert block.lstrip().startswith('cd "$(git rev-parse --show-toplevel)"')
+    assert 'git cat-file -e "HEAD:$f"' in block
+    assert "is not committed at HEAD" in block
+    assert 'git archive HEAD | tar -x -C "$head"' in block
+    assert '(cd "$head" && <pin command>)' in block
+    assert "repository-relative, and the pin MUST be committed" in pin
+
+
+def test_the_removal_gate_should_name_pending_confirmation_only_in_iterate_mode():
+    """Test the invariant and step 10 say what iterate mode does with the gate.
+
+    Given:
+        The invariant and step 10 say an uncorroborated blocking removal
+        stops at step 9, which iterate mode replaces with the Pending
+        confirmation ledger.
+    When:
+        The re-review assembly is built with and without iterate mode.
+    Then:
+        The iterate assembly's invariant and step 10 should name Pending
+        confirmation; the non-iterate assembly's should not.
+    """
+    # Arrange
+    heading = "### 10. Write the review document"
+    gate = "- MUST write the document autonomously as the final step"
+
+    # Act
+    iterate = review_skill(rereview=True, iterate=True)
+    plain = review_skill(rereview=True)
+
+    # Assert
+    for text, expected in ((iterate, True), (plain, False)):
+        step10 = _section(text, heading)
+        invariant = text[text.index(gate) : text.index("\n- MUST NOT overwrite")]
+        assert ("**Pending confirmation**" in step10) is expected
+        assert ("**Pending confirmation**" in invariant) is expected
+
+
+def test_the_pin_block_should_refuse_a_raised_tree_that_is_gone():
+    """Test the pin block stops rather than archiving nothing.
+
+    Given:
+        `git archive` of a missing tree prints an error but the pipeline
+        exits with `tar`'s status, leaving an empty directory in which any
+        pin "fails at the raised tree".
+    When:
+        Step 8's pin command block is read.
+    Then:
+        It should check the raised tree exists before archiving it, and
+        exit non-zero naming the user as where the close goes.
+    """
+    # Arrange
+    block = _pin_block()
+
+    # Act & assert
+    assert block.index('git cat-file -e "<raised tree>^{tree}"') < block.index(
+        "git archive"
+    )
+    assert "exit 1" in block
+    assert "to the user" in block
+
+
+def test_the_pin_block_should_count_only_exit_one_as_a_failure_at_the_raised_tree():
+    """Test the block, not the prose after it, tells a failure from an error.
+
+    Given:
+        The block overlays HEAD's pin files onto the raised tree, so a pin
+        that imports what the fix introduced errors there rather than fails.
+    When:
+        Step 8's pin block is read.
+    Then:
+        The block should capture and print the raised-tree output, treat
+        only exit 1 as failing, and route any other non-zero status to the
+        user.
+    """
+    # Arrange
+    block = _pin_block()
+
+    # Act & assert
+    assert 'rc=$?' in block
+    assert 'printf \'%s\\n\' "$out"' in block
+    assert '[ "$rc" -eq 1 ]' in block
+    assert "route this close to the user" in block
+
+
+def test_the_pin_block_should_end_with_a_candidate_rather_than_a_verification():
+    """Test the block's last line asks for confirmation.
+
+    Given:
+        The block checks exit statuses only, not what failed.
+    When:
+        Step 8's pin block is read.
+    Then:
+        It should not announce a verification, and should ask for the
+        quoted failure to be confirmed as the defect.
+    """
+    # Arrange
+    block = _pin_block()
+
+    # Act & assert
+    assert "pin verified" not in block
+    assert "confirm the quoted failure is the defect" in block
+
+
+def test_the_pin_bullet_should_require_exit_one_and_state_the_defect_rule():
+    """Test the bullet holds the pin command to the block's status rule.
+
+    Given:
+        Only exit 1 counts as a failure at the raised tree.
+    When:
+        Step 8's pin bullet is read.
+    Then:
+        It should require the command to exit 1 on an assertion failure and
+        put the not-the-defect rule immediately above the block.
+    """
+    # Arrange
+    pin = _line(_step8(), "- **A `defect` close is verified by machine**")
+
+    # Act & assert
+    assert "MUST exit 1 on an assertion failure" in pin
+    assert pin.endswith("MUST NOT verify the close:")
+
+
+def test_the_pin_block_should_skip_the_overlay_for_a_command_pin():
+    """Test a command artifact with no files can still close by machine.
+
+    Given:
+        `git archive HEAD --` with no paths archives the whole of HEAD.
+    When:
+        Step 8's pin bullet and block are read.
+    Then:
+        The block should guard the overlay on an empty pin-file list, and the
+        bullet should say a command artifact has no pin files.
+    """
+    # Arrange
+    block = _pin_block()
+    pin = _line(_step8(), "- **A `defect` close is verified by machine**")
+
+    # Act & assert
+    assert '[ -z "<pin files>" ] || git archive HEAD -- <pin files>' in block
+    assert "a command artifact has no pin files" in pin
+
+
+def test_the_pin_command_should_resolve_its_environment_from_the_extracted_tree():
+    """Test an editable install cannot make both halves run the live checkout.
+
+    Given:
+        In a src-layout project installed editable, `cd` into an extracted
+        tree does not change what `import` resolves.
+    When:
+        Step 8's pin bullet, the text after its block and §R16 are read.
+    Then:
+        The bullet should forbid importing an installed or editable copy,
+        the text should name a both-trees pass from that cause as a wrong
+        command, and §R16 should no longer claim both halves read committed
+        state.
+    """
+    # Arrange
+    pin = _line(_step8(), "- **A `defect` close is verified by machine**")
+    tail = _step8()[_step8().index(pin) :]
+    rationale = RATIONALE.read_text()
+
+    # Act & assert
+    assert "build or resolve its environment from the directory it runs in" in pin
+    assert "never import an installed or editable copy of the project" in pin
+    assert "its environment imports the live checkout is a wrong command" in tail
+    assert "both halves read committed state" not in rationale
+    assert "What code a half runs is the command's, not the block's" in rationale
+
+
+def test_the_consolidator_should_confirm_the_pin_exercises_the_defect():
+    """Test a pin the implementer wrote is read before it closes a finding.
+
+    Given:
+        A pin asserting the remediation's own wording fails at the raised
+        tree and passes at HEAD whether or not the defect is fixed.
+    When:
+        The text after step 8's pin block is read.
+    Then:
+        It should require the consolidator to confirm the pin exercises the
+        behaviour the Issue describes, name a tautological pin as not
+        verifying, and record a `pin exercises` note, for which the
+        template's closed-by-pin line has a slot.
+    """
+    # Arrange
+    pin = _line(_step8(), "- **A `defect` close is verified by machine**")
+    tail = _step8()[_step8().index(pin) :]
+    closed = _line(TEMPLATE.read_text(), "- `<id>` — <title> (`<reference>`) — closed by pin")
+
+    # Act & assert
+    assert "confirm it exercises the behaviour the finding's Issue describes" in tail
+    assert "tautological pin" in tail
+    assert "`pin exercises: …` note" in tail
+    assert "pin exercises: <one line>" in closed
+
+
+def test_the_brief_should_label_each_guide_with_the_source_a_rule_basis_names():
+    """Test a reviewer is handed the label a rule basis must name.
+
+    Given:
+        `sdlc://agents-md` serves the sdlc package's own AGENTS.md, not the
+        reviewed project's, and step 8 checks a rule quote against the guide
+        it names.
+    When:
+        The brief's guide slot, its rule basis, step 8's check and the
+        template's basis shape are read.
+    Then:
+        The slot should label AGENTS.md by its repository path and never as
+        `sdlc://agents-md`, the rule basis should admit a path, step 8 should
+        check a path-labelled guide against the checkout, and the template's
+        rule shape should take a URI or a path.
+    """
+    # Arrange
+    brief = _reviewer_brief()
+    slot = _line(brief, "> - The project guides to review against")
+    basis_item = _line(brief, "> - **Record each finding's basis**")
+    check = _line(_step8(), "- **Verify each basis, then gate by it**")
+    basis = _line(TEMPLATE.read_text(), "**Basis:** <defect")
+
+    # Act & assert
+    assert "AGENTS.md by its repository path" in slot
+    assert "sdlc://agents-md" not in slot
+    assert "or its repository path for a project file that has no URI" in basis_item
+    assert "is checked against the checkout" in check
+    assert "(`<guide URI or path>`)" in basis
+
+
+def test_the_brief_should_state_the_defect_artifact_contract():
+    """Test a reviewer is told the contract its defect artifact is held to.
+
+    Given:
+        Step 8 and the loop run a defect artifact from the repository top,
+        under the pin command's environment and exit-status rules.
+    When:
+        The brief's basis item is read.
+    Then:
+        It should say the artifact runs from the repository top against
+        committed files, resolves its environment there, and exits 1 when
+        the defect is present.
+    """
+    # Arrange
+    basis_item = _line(_reviewer_brief(), "> - **Record each finding's basis**")
+
+    # Act & assert
+    assert "run from the repository top against committed files" in basis_item
+    assert "(`uv run …`)" in basis_item
+    assert "exiting 1 when the defect is present" in basis_item
+
+
+def test_a_defect_basis_should_be_run_by_the_reviewer_and_checked_by_the_consolidator():
+    """Test the strongest basis is not accepted on a reviewer's word.
+
+    Given:
+        Outside iterate mode nothing executes a `defect` artifact.
+    When:
+        The brief's basis bullet and step 8's basis rule are read.
+    Then:
+        The brief should ask the reviewer to run the artifact and quote its
+        failing output; step 8 should check, without running it, that the
+        artifact exists and the output is quoted, and make one that fails
+        the check a `judgement` basis with the reason.
+    """
+    # Arrange
+    bullet = _basis_bullet()
+    rule = _verify_basis_rule()
+
+    # Act & assert
+    assert "run it if you can and quote its failing output" in bullet
+    assert "Check each `defect` without running it" in rule
+    assert "exists in the checkout" in rule
+    assert "`artifact not found`" in rule
+    assert "`no failing output`" in rule
+
+
+def test_the_phase_two_message_should_return_a_pin_in_the_block_s_shape():
+    """Test a defect close carries the two values the pin block takes.
+
+    Given:
+        The pin block needs exact `<pin files>` and `<pin command>`, and the
+        re-review runs in a different session from the remediation.
+    When:
+        The phase-2 message is read.
+    Then:
+        It should ask for a `defect` close's pin as `pin files` and
+        `pin command`, read from the remediation commit's `Pin:` line.
+    """
+    # Arrange
+    step7 = _section(review_skill(rereview=True), "### 7. Dispatch reviewer subagents (N per role)")
+    line = _line(step7, "> - Ask two separate questions of each seeded finding")
+
+    # Act & assert
+    assert "`pin files: <paths>; pin command: <command>`" in line
+    assert "`Pin:` line in `git log`" in line
+
+
+def test_step9_should_route_an_unverified_defect_close_to_the_user():
+    """Test a defect close without a verified pin is not applied unaided.
+
+    Given:
+        Step 9's list of blocking closes needing confirmation.
+    When:
+        It is read.
+    Then:
+        It should list every blocking defect close whose pin was not
+        verified, whatever its reviewer count, and never list a verified pin.
+    """
+    # Arrange
+    entry = next(
+        line for line in _step9().splitlines() if "List every **blocking** `close`" in line
+    )
+
+    # Act & assert
+    assert "every blocking **`defect`** close whose pin step 8 did not verify" in entry
+    assert "whatever its reviewer count" in entry
+    assert "a verified pin is never listed" in entry
+
+
+def test_the_phase_two_message_should_ask_both_verification_questions():
+    """Test verification separates execution from strategy.
+
+    Given:
+        The phase-2 message and its disposition block.
+    When:
+        They are read.
+    Then:
+        The message should ask whether the remediation was applied and
+        whether the finding still holds, and the block should carry an
+        `applied` field with a value on every sample line.
+    """
+    # Arrange
+    step7 = _step7()
+    fields = next(line for line in step7.splitlines() if "`|`-separated fields" in line)
+    sample = [
+        line
+        for line in step7.splitlines()
+        if re.match(r">\s+[A-Z]\d+\s*\|", line)
+    ]
+
+    # Act & assert
+    assert "**was its stated remediation applied?**" in step7
+    assert "**does the finding still hold?**" in step7
+    assert fields.startswith(">   Five `|`-separated fields")
+    assert "whether its stated remediation was applied (`yes`, `no`, or `—`" in fields
+    assert sample, "no sample disposition lines"
+    for line in sample:
+        cells = [cell.strip() for cell in line.lstrip("> ").split("|")]
+        assert len(cells) == 5, line
+        assert cells[2] in ("yes", "no", "—"), line
+
+
+def test_step8_should_classify_each_carry_by_its_two_answers():
+    """Test a carried finding is attributed to execution or to strategy.
+
+    Given:
+        Step 8's carry classification.
+    When:
+        It is read.
+    Then:
+        A carry whose remediation was not applied should be an execution
+        failure, one whose remediation was applied a wrong strategy, recorded
+        per finding in the round's cross-cutting section.
+    """
+    # Arrange
+    rule = _line(_step8(), "- **Classify each carry by its two answers**")
+
+    # Act & assert
+    assert "not `applied` is an execution failure" in rule
+    assert "strategy was wrong" in rule
+    assert "cross-cutting section" in rule
+
+
+def test_the_iterate_rules_should_execute_defect_artifacts_and_escalate_unconfirmed_ones():
+    """Test the loop runs every defect artifact and never demotes on a pass.
+
+    Given:
+        The iterate-fenced rules.
+    When:
+        They are read.
+    Then:
+        They should execute every defect artifact against HEAD's committed
+        files, extracted as the pin block's HEAD half is, count only exit 1
+        as the defect's failure, and escalate, not demote, one that passes or
+        errors, naming which.
+    """
+    # Arrange
+    rules = _iterate_spans()
+
+    # Act & assert
+    assert "Execute every `defect` artifact against HEAD's committed files" in rules
+    assert 'out=$(cd "$head" && { <artifact>; } 2>&1); rc=$?' in rules
+    assert "Only exit 1 showing the defect confirms it" in rules
+    assert "`**Escalated:** unconfirmed — <artifact> passed at <sha>`" in rules
+    assert "`**Escalated:** unconfirmed — <artifact> errored (exit <n>) at <sha>`" in rules
+    assert "not demoted" in rules
+
+
+def test_the_template_should_carry_both_unconfirmed_reasons():
+    """Test the template's escalation reasons match the iterate execution.
+
+    Given:
+        The iterate execution escalates a passing and an erroring artifact
+        with different reasons.
+    When:
+        The template's Escalated line is read.
+    Then:
+        It should carry both reasons.
+    """
+    # Arrange
+    escalated = _line(TEMPLATE.read_text(), "**Escalated:** <Only when escalated")
+
+    # Act & assert
+    assert "`unconfirmed — <artifact> passed at <sha>`" in escalated
+    assert "`unconfirmed — <artifact> errored (exit <n>) at <sha>`" in escalated
+
+
+def test_the_iterate_execution_should_supersede_the_static_defect_check():
+    """Test an unrun defect artifact is run by the loop, not relabelled.
+
+    Given:
+        The brief lets a reviewer name a defect artifact it could not run,
+        and step 8's static check relabels one with no quoted output.
+    When:
+        The iterate-fenced rules are read.
+    Then:
+        They should say execution supersedes the static check and that the
+        artifact's output becomes the failing output.
+    """
+    # Arrange
+    rules = _iterate_spans()
+
+    # Act & assert
+    assert "Execution supersedes the static check above" in rules
+    assert "is run rather than relabelled" in rules
+
+
+def test_the_iterate_rules_should_gate_advisories_and_bar_judgement():
+    """Test the loop's predicate cannot be emptied by re-tiering.
+
+    Given:
+        The iterate-fenced rules.
+    When:
+        They are read.
+    Then:
+        Judgement findings should never gate, an unescalated blocking one
+        should still hold the run, advisory findings should gate only on a
+        defect or criterion basis, and every removal gate should apply to
+        them where the Pending confirmation ledger is defined.
+    """
+    # Arrange
+    rules = _iterate_spans()
+
+    # Act & assert
+    assert "`judgement` findings never gate" in rules
+    assert "one left unescalated still holds the run" in rules
+    assert "Advisory findings gate only on a `defect` or `criterion` basis" in rules
+    pending = _line(rules, "- **(iterate)** Nothing stops for the user mid-loop.")
+    assert "Every removal gate in this step and step 9 applies to a gating advisory" in pending
+
+
+def test_the_iterate_rules_should_record_removals_for_the_batched_confirmation():
+    """Test the loop defers every user question to one batch at loop end.
+
+    Given:
+        The iterate-fenced rules in steps 8 and 9.
+    When:
+        They are read.
+    Then:
+        They should record every escalation and every gated removal in a
+        cumulative Pending confirmation section in the shape the parser
+        reads, forbid reporting clean while it holds an entry, and replace
+        step 9's STOP with that record.
+    """
+    # Arrange
+    rules = _iterate_spans()
+
+    # Act & assert
+    assert "cumulative `## Pending confirmation` section" in rules
+    assert "`` - `<id>` — <close|reject|re-tier|escalated> — <evidence> ``" in rules
+    assert "MUST NOT report clean while the section holds an entry" in rules
+    assert "Do not STOP: record every entry of the three lists" in rules
+    assert "restored to its tier" in rules
+
+
+def test_the_iterate_step9_should_record_gating_advisory_removals():
+    """Test a gating advisory's removal reaches Pending confirmation.
+
+    Given:
+        Step 9's three lists name blocking findings only, and a sentence in
+        the re-review span says advisory dispositions never gate.
+    When:
+        Step 9 of the iterate and the ordinary re-review assemblies is read.
+    Then:
+        The iterate step 9 should name gating advisories among the entries it
+        records and except them from the never-gate sentence; the ordinary
+        one should carry neither.
+    """
+    # Arrange
+    def step9(text: str) -> str:
+        return _section(text, "### 9. Finalize the consolidated document")
+
+    iterate = step9(review_skill(True, iterate=True))
+    ordinary = step9(review_skill(True))
+
+    # Act & assert
+    assert "of the same three lists over every **gating advisory**" in iterate
+    assert "Except a gating advisory's removal, which takes the gates above" in iterate
+    assert "gating advisory" not in ordinary
+
+
+def test_the_iterate_rules_should_apply_an_uncorroborated_removal_provisionally():
+    """Test the iterate notes lift the carry default the invariant states.
+
+    Given:
+        The re-review invariant treats an uncorroborated removal as carry.
+    When:
+        The iterate-fenced rules are read.
+    Then:
+        The invariant's iterate note and step 9's should say the removal is
+        applied provisionally and recorded instead of treated as carry.
+    """
+    # Arrange
+    rules = _iterate_spans()
+
+    # Act & assert
+    assert "the removal is applied provisionally and recorded in **Pending confirmation** instead of treated as **carry**" in rules
+    assert "An uncorroborated removal is applied provisionally and recorded there, not treated as **carry**" in rules
+
+
+def test_the_iterate_rules_should_define_an_escalation_entrys_outcomes():
+    """Test the batched confirmation knows what answering an escalation does.
+
+    Given:
+        An escalated finding never left its tier, so "restored" does not
+        apply to it.
+    When:
+        The iterate Pending confirmation bullet is read.
+    Then:
+        It should say confirming an escalation keeps the finding non-gating
+        in its tier and declining one makes it gate again.
+    """
+    # Arrange
+    pending = _line(_iterate_spans(), "- **(iterate)** Nothing stops for the user mid-loop.")
+
+    # Act & assert
+    assert "Confirming an escalation accepts that the finding does not gate" in pending
+    assert "declining one makes it gate again" in pending
+
+
+def test_the_iterate_rules_should_freeze_gating_scope_inactively():
+    """Test the frozen gating scope is stated and stated inactive.
+
+    Given:
+        The origin facet that freezing depends on arrives in a later issue.
+    When:
+        The iterate-fenced rules are read.
+    Then:
+        From round 3 a new latent finding should gate only on a defect or
+        criterion basis, and the rule should say it is inactive until
+        findings record an origin.
+    """
+    # Arrange
+    rules = _iterate_spans()
+
+    # Act & assert
+    assert "From round 3 a new finding whose origin is `latent`" in rules
+    assert "gates only on a `defect` or `criterion` basis" in rules
+    assert "inactive until findings record an origin" in rules
+
+
+def test_step11_should_surface_every_escalation():
+    """Test an escalation reaches the user in every mode.
+
+    Given:
+        Escalation hands a basis question to the user instead of demoting.
+    When:
+        Step 11 is read.
+    Then:
+        It should list every escalated finding with its reason, in either
+        mode, outside the re-review fence.
+    """
+    # Arrange
+    step11 = _section(_skill_text(), "### 11. Prompt the user with next steps")
+    line = _line(step11, "Then, in either mode, list every finding carrying")
+
+    # Act & assert
+    assert "`**Escalated:**` line, with its reason" in line
+    assert line in review_skill(rereview=False)
+
+
+def test_the_template_should_carry_a_basis_on_every_finding_example():
+    """Test every finding shape in the template records its basis.
+
+    Given:
+        The review template's finding examples in all three tiers.
+    When:
+        Each finding block is read.
+    Then:
+        Each should carry a Basis line directly after its Reference line.
+    """
+    # Arrange
+    lines = TEMPLATE.read_text().splitlines()
+    references = [
+        i for i, line in enumerate(lines) if line.startswith("**Reference:**")
+    ]
+
+    # Act & assert
+    assert references
+    for index in references:
+        assert lines[index + 1].startswith("**Basis:**"), lines[index + 1]
+
+
+def test_the_template_should_carry_a_basis_legend_and_an_escalation_field():
+    """Test the document explains the basis and has a slot for escalation.
+
+    Given:
+        The review template.
+    When:
+        Its legend and first finding are read.
+    Then:
+        The legend should define the four kinds, the gating by basis, the
+        escalation and the `unrecorded` reading; the first finding should
+        carry an optional Escalated line.
+    """
+    # Arrange
+    template = TEMPLATE.read_text()
+    legend = _line(template, "**Basis legend**")
+
+    # Act & assert
+    for kind in ("`defect`", "`criterion`", "`rule`", "`judgement`"):
+        assert kind in legend, kind
+    assert "may gate whichever role raised them" in legend
+    assert "`**Escalated:**`" in legend
+    assert "`unrecorded`" in legend
+    assert "**Escalated:** <Only when escalated" in template
+
+
+def test_the_template_should_carry_a_pending_confirmation_ledger():
+    """Test the template has the ledger the parser reads.
+
+    Given:
+        The review template.
+    When:
+        Its sections are read.
+    Then:
+        It should carry a Pending confirmation section, marked iterate mode
+        only, whose entries open with a backticked id.
+    """
+    # Arrange
+    template = TEMPLATE.read_text()
+    section = template[template.index("## Pending confirmation") :]
+    section = section[: section.index("\n## ", 1)]
+
+    # Act & assert
+    assert "Iterate mode only" in section
+    assert "cannot report clean" in section
+    assert re.search(r"^- `<id>` — ", section, flags=re.MULTILINE)
+
+
+def test_the_role_template_should_leave_basis_gating_to_the_authoring_skill():
+    """Test how basis affects gating reaches the role author, not the reviewer.
+
+    Given:
+        A role document's body is interpolated into every phase-1 brief, and
+        phase-1 reviewers are kept blind to how basis affects gating.
+    When:
+        The role template and the role skill's blocking-policy step are read.
+    Then:
+        The template should say nothing about basis; the step should tell
+        the author the policy decides the tier of `rule` and `judgement`
+        findings but cannot keep a `defect` or `criterion` one out of Tier 1,
+        and forbid the role document from restating it.
+    """
+    # Arrange
+    template = ROLE_TEMPLATE.read_text()
+    step = _section(ROLE_SKILL.read_text(), "### 3. Define the blocking policy")
+
+    # Act & assert
+    assert not re.search(r"\bbasis\b|`defect`|`criterion`", template)
+    assert "decides the tier of findings whose basis is `rule` or `judgement`" in step
+    assert "advisory-only" in step
+    assert "cannot keep a `defect` or `criterion` finding out of Tier 1" in step
+    assert "MUST NOT restate how a finding's basis affects gating" in step
+
+
+def test_agents_md_should_describe_basis_and_the_iterate_fence():
+    """Test the canonical project document states the new behaviour.
+
+    Given:
+        AGENTS.md is the canonical statement of pipeline behaviour.
+    When:
+        It is read.
+    Then:
+        It should describe the Basis field and its four kinds, the iterate
+        fence and how it is stripped, and closure of defects by pin.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+
+    # Act & assert
+    assert "`**Basis:** <kind> — <evidence>`" in text
+    for kind in ("`defect`", "`criterion`", "`rule`", "`judgement`"):
+        assert kind in text, kind
+    assert "<!-- iterate:begin -->" in text
+    assert "review_skill(rereview, iterate=False)" in text
+    assert "## Pending confirmation" in text
+    assert "closes **by machine**, on a pin" in text
+    assert "fails at the tree where the finding was raised and passes at HEAD" in text
+
+
+def test_agents_md_should_not_claim_a_blindness_self_review_lacks():
+    """Test AGENTS.md scopes phase-1 blindness to the brief's instructions.
+
+    Given:
+        The brief interpolates the reviewed project's AGENTS.md, which in
+        this repository states the gating and iterate rules.
+    When:
+        AGENTS.md and §R16 are read.
+    Then:
+        AGENTS.md should claim the rules stay out of the brief's
+        instructions rather than out of every brief, and §R16 should record
+        the self-review limitation.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+    rationale = RATIONALE.read_text()
+
+    # Act & assert
+    assert "no phase-1 brief carries them" not in text
+    assert "phase-1 reviewers are not told" not in text
+    assert "out of the brief's instructions" in text
+    assert "known limit of self-review" in rationale

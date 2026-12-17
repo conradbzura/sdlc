@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from sdlc import pr_state, server
 from sdlc.pr_state import (
@@ -3184,3 +3186,216 @@ async def test_sdlc_review_should_reject_a_commit_branch_argument():
     with pytest.raises(TypeError):
         await sdlc_review(paths=["src/sdlc/server.py"], target="reviews")
 
+
+
+# --- Iterate fences ---------------------------------------------------------
+#
+# Iterate-only review rules sit behind `<!-- iterate:begin -->` /
+# `<!-- iterate:end -->` and are stripped by the same pass that strips the
+# re-review fences. These tests point `SKILLS_DIR` — the filesystem boundary
+# the skill is read across — at a synthetic skill, so nesting and malformed
+# fences can be exercised without editing the real one.
+
+_FENCE_MARKERS = {
+    "rereview": ("<!-- rereview:begin -->", "<!-- rereview:end -->"),
+    "iterate": ("<!-- iterate:begin -->", "<!-- iterate:end -->"),
+}
+
+
+def _synthetic_skill(monkeypatch, tmp_path, text):
+    (tmp_path / "review.md").write_text(text)
+    monkeypatch.setattr(server, "SKILLS_DIR", tmp_path)
+
+
+_NESTED_SKILL = (
+    "shared\n"
+    "<!-- rereview:begin -->\n"
+    "rereview only\n"
+    "<!-- iterate:begin -->\n"
+    "rereview and iterate\n"
+    "<!-- iterate:end -->\n"
+    "<!-- rereview:end -->\n"
+    "<!-- iterate:begin -->\n"
+    "iterate only\n"
+    "<!-- iterate:end -->\n"
+    "tail\n"
+)
+
+
+def test_review_skill_should_strip_iterate_spans_by_default(monkeypatch, tmp_path):
+    """Test an ordinary review pays nothing for the loop's rules.
+
+    Given:
+        A skill with an iterate span outside any re-review span.
+    When:
+        review_skill is called for a re-review without `iterate`.
+    Then:
+        It should drop the iterate span and every fence line, keeping the rest.
+    """
+    # Arrange
+    _synthetic_skill(monkeypatch, tmp_path, _NESTED_SKILL)
+
+    # Act
+    result = review_skill(rereview=True)
+
+    # Assert
+    assert result == "shared\nrereview only\ntail\n"
+
+
+def test_review_skill_should_keep_iterate_spans_when_iterate(monkeypatch, tmp_path):
+    """Test an iterate assembly carries the iterate rules without their fences.
+
+    Given:
+        A skill with an iterate span outside any re-review span.
+    When:
+        review_skill is called for a fresh round with `iterate=True`.
+    Then:
+        It should keep the iterate span's body, drop the re-review span, and
+        emit no fence line.
+    """
+    # Arrange
+    _synthetic_skill(monkeypatch, tmp_path, _NESTED_SKILL)
+
+    # Act
+    result = review_skill(rereview=False, iterate=True)
+
+    # Assert
+    assert result == "shared\niterate only\ntail\n"
+
+
+@pytest.mark.parametrize(
+    "rereview, iterate, kept",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, True),
+    ],
+)
+def test_review_skill_should_keep_an_iterate_span_nested_in_a_rereview_span_only_when_both_are_kept(
+    monkeypatch, tmp_path, rereview, iterate, kept
+):
+    """Test a nested span needs both of its modes.
+
+    Given:
+        An iterate span inside a re-review span.
+    When:
+        review_skill is called in each of the four mode combinations.
+    Then:
+        The nested line should survive only when both re-review and iterate
+        are kept, since each marker type keeps its own depth.
+    """
+    # Arrange
+    _synthetic_skill(monkeypatch, tmp_path, _NESTED_SKILL)
+
+    # Act
+    result = review_skill(rereview=rereview, iterate=iterate)
+
+    # Assert
+    assert ("rereview and iterate" in result) is kept
+    assert "<!--" not in result
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("a\n<!-- iterate:end -->\nb\n", "unbalanced iterate fence"),
+        ("a\n<!-- iterate:begin -->\nb\n", "iterate fence opened and never closed"),
+    ],
+)
+def test_review_skill_should_raise_on_an_unbalanced_iterate_fence(
+    monkeypatch, tmp_path, text, message
+):
+    """Test a malformed iterate fence is refused rather than truncating.
+
+    Given:
+        A skill whose iterate fence closes before it opens, or never closes.
+    When:
+        review_skill is called with `iterate=True`, so nothing would be
+        stripped silently either way.
+    Then:
+        It should raise ValueError naming the iterate fence. An unclosed
+        opener would otherwise delete the rest of the prompt in every
+        ordinary assembly.
+    """
+    # Arrange
+    _synthetic_skill(monkeypatch, tmp_path, text)
+
+    # Act & assert
+    with pytest.raises(ValueError, match=message):
+        review_skill(rereview=True, iterate=True)
+
+
+def _fenced_nodes():
+    """Draw a tree of plain lines and re-review / iterate spans."""
+    line = st.just(("line",))
+    return st.recursive(
+        line,
+        lambda children: st.tuples(
+            st.just("span"),
+            st.sampled_from(["rereview", "iterate"]),
+            st.lists(children, max_size=4),
+        ),
+        max_leaves=12,
+    )
+
+
+def _render_fenced(nodes):
+    """Render a node list to skill text and the mode set enclosing each line."""
+    lines, modes = [], []
+
+    def walk(items, enclosing):
+        for node in items:
+            if node[0] == "line":
+                lines.append(f"line {len(modes)}")
+                modes.append(enclosing)
+                continue
+            _, kind, children = node
+            begin, end = _FENCE_MARKERS[kind]
+            lines.append(begin)
+            walk(children, enclosing | {kind})
+            lines.append(end)
+
+    walk(nodes, frozenset())
+    return "".join(f"{line}\n" for line in lines), modes
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    nodes=st.lists(_fenced_nodes(), max_size=5),
+    rereview=st.booleans(),
+    iterate=st.booleans(),
+)
+def test_review_skill_should_keep_a_line_only_when_every_enclosing_span_is_kept(
+    nodes, rereview, iterate, tmp_path_factory
+):
+    """Test the single strip pass keeps exactly the lines its modes admit.
+
+    Given:
+        Any well-nested arrangement of re-review and iterate spans, nested in
+        either order and to any depth, and any combination of modes.
+    When:
+        review_skill assembles it.
+    Then:
+        A line should survive exactly when every span enclosing it belongs to
+        a kept mode, in its original order, and no fence line should survive.
+    """
+    # Arrange
+    text, modes = _render_fenced(nodes)
+    kept_modes = {"rereview"} if rereview else set()
+    if iterate:
+        kept_modes.add("iterate")
+    expected = "".join(
+        f"line {index}\n"
+        for index, enclosing in enumerate(modes)
+        if enclosing <= kept_modes
+    )
+    directory = tmp_path_factory.mktemp("skill")
+
+    # Act
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _synthetic_skill(monkeypatch, directory, text)
+        result = review_skill(rereview=rereview, iterate=iterate)
+
+    # Assert
+    assert result == expected

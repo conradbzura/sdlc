@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import ast
 import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 from sdlc.pr_state import parse_review_document
 from sdlc.server import review_skill, sdlc_review
+from skill_text import ITERATE_BEGIN, ITERATE_END, _iterate_depths
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "src/sdlc/skills"
@@ -71,8 +73,16 @@ SERVER = ROOT / "src/sdlc/server.py"
 # walk took the fresh prompt from 99,431 to 75,840 and the re-review skill
 # from 131,787 to 98,773. The budgets follow the measurement down rather than
 # keeping the headroom, so the next feature has to pay for itself.
-FRESH_PROMPT_BUDGET = 80_000
-REREVIEW_PROMPT_BUDGET = 104_000
+#
+# Raised with the finding basis. The defect-close pin block learned to tell a
+# failure from an error, to run a command artifact with no files, and to
+# require a command that imports the extracted tree rather than an editable
+# install; the brief labels each guide with its URI and asks for a defect's
+# failing output. Those are rules the closure-by-pin criterion needs, the
+# brief cannot be fenced, and the explanation already moved to §R16, so the
+# fresh prompt gains about 0.1 KB and the re-review skill about 1.4 KB.
+FRESH_PROMPT_BUDGET = 81_000
+REREVIEW_PROMPT_BUDGET = 106_000
 
 # The rationale's own size. This REPLACES a combined skill-plus-rationale cap,
 # and the replacement is a real loosening, so here is the argument for it.
@@ -92,7 +102,11 @@ REREVIEW_PROMPT_BUDGET = 104_000
 # against the rationale becoming a dumping ground — and that is covered by
 # `test_every_rationale_section_should_be_cited`, which already fails on a
 # section nothing points at.
-RATIONALE_BUDGET = 42_000
+#
+# Raised to 43,000 with the finding basis: §R16 took the pin block's
+# explanation (failure against error, the editable-install trap, the
+# tautological pin) so the skill would not have to.
+RATIONALE_BUDGET = 43_000
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for
@@ -333,6 +347,183 @@ def test_the_fresh_assembly_should_carry_no_rereview_protocol():
         assert not _OPENS_REREVIEW.match(line), (
             f"a re-review-only block reached the fresh assembly: {line[:120]!r}. "
             "A fence is enclosing the label rather than the material it governs."
+        )
+
+
+# Content belonging to iterate mode alone: the `sdlc_iterate` loop's rules,
+# which no ordinary `sdlc_review` — fresh or re-review — can act on, and which
+# must never reach a phase-1 brief built from an ordinary assembly. Each entry
+# is asserted PRESENT in an iterate assembly too, so the list cannot rot.
+ITERATE_ONLY = (
+    "Execute every `defect` artifact against HEAD's committed files",
+    "`judgement` findings never gate",
+    "Advisory findings gate only on a `defect` or `criterion` basis",
+    "origin is `latent`",
+    "Nothing stops for the user mid-loop",
+    "The run MUST NOT report clean while the section holds an entry",
+    "Do not STOP: record every entry of the three lists",
+    "(iterate)",
+)
+
+# Basis rules every review needs, iterate or not. A fence that swallowed one
+# would delete it from the ordinary assemblies, where no absence check sees it.
+BASIS_RULES_EVERY_MODE = (
+    "**Record each finding's basis**",
+    "**Verify each basis, then gate by it**",
+    "MUST be **escalated**",
+    "list every finding carrying an `**Escalated:**` line",
+)
+
+
+def test_the_iterate_fences_should_be_balanced():
+    """Test every iterate span closes, and closes after it opens.
+
+    Given:
+        The review skill, whose iterate-only spans are fenced with paired
+        HTML comments that may sit inside re-review spans.
+    When:
+        The iterate-fence depth is walked in document order.
+    Then:
+        The depth should never go negative and should end at zero, and the
+        skill should carry at least one iterate span. An unclosed opener
+        would silently delete the rest of every ordinary assembly.
+    """
+    # Arrange
+    text = SKILL.read_text()
+
+    # Act
+    pairs = _iterate_depths(text)
+    depths = [depth for _, depth in pairs]
+    spans = sum(1 for line, _ in pairs if line.strip() == ITERATE_BEGIN)
+
+    # Assert
+    assert min(depths) >= 0, "iterate fence closed before it opened"
+    assert depths[-1] == 0, "an iterate fence was opened and never closed"
+    assert spans > 0, "the skill carries no iterate span"
+
+
+@pytest.mark.parametrize("rereview", [False, True])
+def test_the_ordinary_assemblies_should_carry_no_iterate_rule(rereview):
+    """Test an ordinary review is not handed the loop's rules.
+
+    Given:
+        The fresh and re-review assemblies.
+    When:
+        They are searched for the iterate-only rules and the fence markers.
+    Then:
+        No iterate rule and no iterate fence marker should survive in either.
+    """
+    # Act
+    ordinary = review_skill(rereview=rereview)
+
+    # Assert
+    for rule in ITERATE_ONLY:
+        assert rule not in ordinary, rule
+    assert ITERATE_BEGIN not in ordinary
+    assert ITERATE_END not in ordinary
+
+
+@pytest.mark.parametrize(
+    ("rereview", "rule"),
+    [
+        (rereview, rule)
+        for rereview in (False, True)
+        for rule in ITERATE_ONLY
+        # Step 9's gate is itself re-review-only, so its iterate variant is
+        # nested inside a re-review span and absent from a fresh assembly.
+        if rereview or not rule.startswith("Do not STOP")
+    ],
+)
+def test_the_iterate_assemblies_should_carry_every_iterate_rule(rereview, rule):
+    """Test the iterate-only list tracks the skill, so its absence check bites.
+
+    Given:
+        An iterate-only rule, and the fresh or re-review iterate assembly
+        that should carry it.
+    When:
+        The assembly is built.
+    Then:
+        It should contain the rule and no fence marker. A rule missing from
+        both assemblies would make the ordinary-assembly check vacuous.
+    """
+    # Act
+    iterate = review_skill(rereview=rereview, iterate=True)
+
+    # Assert
+    assert rule in iterate, (
+        f"{rule!r} is not in the iterate assembly. Update the list to track "
+        "the skill."
+    )
+    assert ITERATE_BEGIN not in iterate
+
+
+@pytest.mark.parametrize(("rereview", "iterate"), [(False, False), (False, True), (True, False), (True, True)])
+def test_every_assembly_should_carry_the_basis_rules(rereview, iterate):
+    """Test no fence swallows a basis rule every review needs.
+
+    Given:
+        The four assemblies: fresh and re-review, each with and without
+        iterate mode.
+    When:
+        The assembly is built.
+    Then:
+        It should carry every basis rule.
+    """
+    # Act
+    text = review_skill(rereview=rereview, iterate=iterate)
+
+    # Assert
+    for rule in BASIS_RULES_EVERY_MODE:
+        assert rule in text, rule
+
+
+def _iterate_span_lines(text: str, rereview: bool) -> list[str]:
+    """The lines inside an iterate fence that survive the re-review strip."""
+    lines, rereview_depth = [], 0
+    for line, depth in _iterate_depths(text):
+        marker = line.strip()
+        if marker in (ITERATE_BEGIN, ITERATE_END):
+            continue
+        if marker == "<!-- rereview:begin -->":
+            rereview_depth += 1
+        elif marker == "<!-- rereview:end -->":
+            rereview_depth -= 1
+        elif depth and (rereview or not rereview_depth):
+            lines.append(line)
+    return lines
+
+
+@pytest.mark.parametrize("rereview", [False, True])
+def test_each_ordinary_assembly_should_be_its_iterate_assembly_minus_whole_spans(
+    rereview,
+):
+    """Test the iterate fences remove whole spans and nothing else.
+
+    Given:
+        An ordinary assembly, its iterate counterpart, and the lines the
+        source's iterate fences enclose in that mode.
+    When:
+        Their lines are compared.
+    Then:
+        The lines the iterate assembly has and the ordinary one lacks should
+        be exactly the enclosed lines, and every ordinary line should appear
+        in the iterate assembly in the same order.
+    """
+    # Arrange
+    spans = _iterate_span_lines(SKILL.read_text(), rereview=rereview)
+
+    # Act
+    ordinary = review_skill(rereview=rereview)
+    iterate = review_skill(rereview=rereview, iterate=True)
+
+    # Assert
+    assert spans
+    assert Counter(iterate.splitlines()) - Counter(ordinary.splitlines()) == Counter(spans)
+    remaining = iter(iterate.splitlines())
+    for line in ordinary.splitlines():
+        assert line in remaining, (
+            f"ordinary assembly line is not in the iterate assembly, in order: "
+            f"{line!r}"
         )
 
 

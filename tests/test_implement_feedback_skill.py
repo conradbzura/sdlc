@@ -151,3 +151,78 @@ def test_incidental_findings_should_need_no_fetch():
 
     # Act & assert
     assert "no fetch" in report.lower() or "without fetching" in report.lower()
+
+
+def test_implement_feedback_should_require_a_pin_for_a_defect_finding():
+    """Test remediating a defect finding leaves the evidence that closes it.
+
+    Given:
+        A defect finding closes on the next re-review only by running a pin.
+    When:
+        The implement step of the walk is read.
+    Then:
+        It should require a test that fails before the fix and passes after
+        it, run both ways, or the finding's own artifact made to pass,
+        require the pin to be named and recorded as a `Pin:` line in the
+        commit command, and say an unverifiable pin goes to the user.
+    """
+    # Arrange
+    step = next(
+        line
+        for line in _skill_text().splitlines()
+        if line.startswith("5. **Implement the approved option.**")
+    )
+
+    # Act & assert
+    assert "`**Basis:**` is `defect`" in step
+    assert "MUST leave a **pin**" in step
+    assert "fails before" in step
+    assert "passes after" in step
+    assert "both ways" in step
+    assert "Name the pin" in step
+    assert "`Pin: <id> — files: <paths>; command: <command>`" in step
+    assert "an unverifiable pin goes to the user" in step
+    assert '-m "Pin: <id> — files: <paths>; command: <command>"' in _skill_text()
+
+
+def test_implement_feedback_should_run_the_re_review_before_folding_a_pin():
+    """Test the next-step prompt keeps the Pin lines until the review reads them.
+
+    Given:
+        A defect remediation's `Pin:` line lives in a `fixup!` commit
+        message, which an autosquash discards.
+    When:
+        The step-9 next-step prompt is read.
+    Then:
+        It should say the re-review runs before the autosquash when any
+        remediated finding is a defect.
+    """
+    # Arrange
+    prompt = next(
+        line
+        for line in _skill_text().splitlines()
+        if line.startswith("> Ready to commit the remediations?")
+    )
+
+    # Act & assert
+    assert "When any remediated finding is a `defect`" in prompt
+    assert "run the re-review (`sdlc_review --verify <#>`) before the autosquash" in prompt
+
+
+def test_implement_feedback_should_name_the_basis_among_finding_fields():
+    """Test the walk knows every finding records a basis.
+
+    Given:
+        A review document records a Basis on every finding, or reads as
+        `unrecorded` when it predates the field.
+    When:
+        The skill's description of a finding is read.
+    Then:
+        It should name the Basis, all four kinds and `unrecorded`.
+    """
+    # Arrange
+    text = _skill_text()
+
+    # Act & assert
+    assert "a `Basis` (`defect`, `criterion`, `rule` or `judgement`" in text
+    assert "`unrecorded` on a document that predates the field" in text
