@@ -2470,8 +2470,167 @@ def test_iteration_of_should_name_the_review_a_round_document_belongs_to(name, e
     assert result == expected
 
 
-def test_iterations_should_be_empty_when_no_review_dir(tmp_path, monkeypatch):
-    """Test the iteration helper returns nothing when no review dir exists.
+def test_iterations_should_be_empty_when_the_directory_is_missing(tmp_path):
+    """Test a review directory that does not exist holds no review.
+
+    Given:
+        A path with no directory at it.
+    When:
+        iterations is called with that directory.
+    Then:
+        It should return an empty list.
+    """
+    # Act
+    found = pr_state.iterations(7, tmp_path / "absent")
+
+    # Assert
+    assert found == []
+
+
+def test_iterations_should_count_each_review_once_across_its_round_files(tmp_path):
+    """Test a review's later rounds contribute its number once, and other files nothing.
+
+    Given:
+        review-1.md, review-3.md, review-3.2.md and review-3.10.md, plus
+        review-x.md and notes.md.
+    When:
+        iterations is called with that directory.
+    Then:
+        It should return [1, 3].
+    """
+    # Arrange
+    for name in ["review-1.md", "review-3.md", "review-3.2.md", "review-3.10.md", "review-x.md", "notes.md"]:
+        (tmp_path / name).write_text("# Review\n")
+
+    # Act
+    found = pr_state.iterations(7, tmp_path)
+
+    # Assert
+    assert found == [1, 3]
+
+
+# Sets of (review, round) pairs; `_round_name` writes each as its round file.
+_review_rounds = st.sets(st.tuples(st.integers(1, 30), st.integers(1, 12)), max_size=12)
+
+
+def _round_name(review, round):
+    return f"review-{review}.md" if round == 1 else f"review-{review}.{round}.md"
+
+
+@given(_review_rounds)
+@settings(max_examples=100)
+def test_iterations_should_return_the_sorted_unique_reviews_of_any_round_files(pairs):
+    """Test the iteration numbers are exactly the reviews named, sorted, each once.
+
+    Given:
+        Any set of `review-<n>.md` and `review-<n>.<k>.md` names.
+    When:
+        iterations is called on a directory holding them.
+    Then:
+        It should return the sorted, distinct `<n>` of those names.
+    """
+    # Arrange
+    with tempfile.TemporaryDirectory() as raw:
+        directory = Path(raw)
+        for review, round in pairs:
+            (directory / _round_name(review, round)).write_text("# Review\n")
+
+        # Act
+        found = pr_state.iterations(7, directory)
+
+    # Assert
+    assert found == sorted({review for review, _ in pairs})
+
+
+def test_rounds_should_be_empty_when_the_directory_is_missing(tmp_path):
+    """Test a review directory that does not exist holds no round.
+
+    Given:
+        A path with no directory at it.
+    When:
+        rounds is called for review 1.
+    Then:
+        It should return an empty list.
+    """
+    # Act
+    found = pr_state.rounds(tmp_path / "absent", 1)
+
+    # Assert
+    assert found == []
+
+
+def test_rounds_should_list_round_one_only_from_the_plain_review_file(tmp_path):
+    """Test round 1 is review-N.md alone; review-N.1.md and other reviews' files are not rounds.
+
+    Given:
+        review-2.md, review-2.1.md, review-2.3.md, review-2.notes.md,
+        review-20.2.md and review-1.4.md.
+    When:
+        rounds is called for review 2.
+    Then:
+        It should return [1, 3].
+    """
+    # Arrange
+    for name in ["review-2.md", "review-2.1.md", "review-2.3.md", "review-2.notes.md", "review-20.2.md", "review-1.4.md"]:
+        (tmp_path / name).write_text("# Review\n")
+
+    # Act
+    found = pr_state.rounds(tmp_path, 2)
+
+    # Assert
+    assert found == [1, 3]
+
+
+def test_rounds_should_omit_round_one_when_the_plain_review_file_is_absent(tmp_path):
+    """Test a later round without review-N.md does not imply round 1.
+
+    Given:
+        review-2.2.md only.
+    When:
+        rounds is called for review 2.
+    Then:
+        It should return [2].
+    """
+    # Arrange
+    (tmp_path / "review-2.2.md").write_text("# Review\n")
+
+    # Act
+    found = pr_state.rounds(tmp_path, 2)
+
+    # Assert
+    assert found == [2]
+
+
+@given(_review_rounds, st.integers(1, 30))
+@settings(max_examples=100)
+def test_rounds_should_return_the_sorted_unique_rounds_of_one_review(pairs, review):
+    """Test the rounds are exactly that review's round files, sorted, each once.
+
+    Given:
+        Any set of (n, k) pairs, k from 1 to 12, each written as
+        `review-<n>.md` for k = 1 and `review-<n>.<k>.md` otherwise, and
+        any review number.
+    When:
+        rounds is called on a directory holding them.
+    Then:
+        It should return the sorted rounds of that review's names alone,
+        round 1 for `review-<review>.md`.
+    """
+    # Arrange
+    with tempfile.TemporaryDirectory() as raw:
+        directory = Path(raw)
+        for n, k in pairs:
+            (directory / _round_name(n, k)).write_text("# Review\n")
+
+        # Act
+        found = pr_state.rounds(directory, review)
+
+    # Assert
+    assert found == sorted(k for n, k in pairs if n == review)
+
+
+def test_load_review_findings_should_raise_when_no_review_dir(tmp_path, monkeypatch):
+    """Test loading findings fails clearly when no review dir exists.
 
     Given:
         A working directory with no .sdlc/reviews/issue-#7 directory.
