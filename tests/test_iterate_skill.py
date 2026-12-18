@@ -1669,3 +1669,169 @@ def test_iterate_skill_should_not_escalate_a_graph_refreshed_refusal():
 
     # Assert
     assert "a `graph-refreshed` refusal is not an escalation" in section
+
+
+# ---------------------------------------------------------------------------
+# Deferral of an unconfirmed defect
+# ---------------------------------------------------------------------------
+
+
+def test_iterate_skill_should_ask_whether_a_deferred_defect_is_real():
+    """Test step 8 presents a deferral as the question only the user can answer.
+
+    Given:
+        Step 8.
+    When:
+        It is read.
+    Then:
+        It should name an open deferral as a cause of confirm, put the
+        deferrals in a block of their own in the same one message, ask
+        whether the defect is real, show every run or the reason there was
+        no second, record yes as confirmed and no as declined, and route an
+        answered deferral to another round.
+    """
+    # Arrange
+    step = _section(_text(), "### 8. Batched confirmation")
+    opening = step.split("Present every", 1)[0]
+    block = step[step.index("block of their own") :]
+
+    # Act & assert
+    assert "deferral is open" in opening
+    assert "**one** message" in step
+    assert "same message" in step and "block of their own" in step
+    assert "separately" not in step
+    assert "`deferred`" in step
+    assert '**"Is this defect real?"**' in block
+    assert "every run" in block and "`no corrected artifact`" in block
+    assert block.index("`confirmed`") < block.index("`declined`")
+    assert "deferral answered" in step and "`continue`" in step
+
+
+def test_iterate_skill_should_summarise_deferrals_apart_from_debt():
+    """Test step 10 lists deferrals on their own with the user's answer.
+
+    Given:
+        Step 10.
+    When:
+        Its remaining-work bullet is read.
+    Then:
+        It should list each deferral after advisory debt and incidental
+        deferrals, sourced from the ledger rounds' deferred lists rather than
+        the round tool's Deferred line, with the user's answer.
+    """
+    # Arrange
+    bullet = _line(_section(_text(), "### 10. Summary"), "- gives the rounds run")
+    apart = bullet[bullet.index("apart") :]
+
+    # Act & assert
+    assert bullet.index("advisory debt") < bullet.index("incidental deferrals") < bullet.index("apart")
+    assert "ledger" in apart and "`deferred`" in apart
+    assert "`Deferred` line" not in apart
+    assert "answer" in apart and "unanswered" in apart
+
+
+def test_agents_md_should_describe_the_deferral_and_why_it_is_not_a_re_tier():
+    """Test AGENTS.md states the deferral and drops PR #52's restatement.
+
+    Given:
+        AGENTS.md.
+    When:
+        It is read.
+    Then:
+        It should describe the one repair attempt and the deferral, say why
+        it is not a re-tier to Tier 3, exclude a confirmed deferral from
+        churn's auto-admission, record deferrals in the ledger, and no
+        longer say confirming a defect escalation restates it as judgement.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+
+    # Act & assert
+    assert "**Deferral of an unconfirmed defect.**" in text
+    assert "**one repair attempt**" in text
+    assert "*Why a deferral and not a re-tier to Tier 3.*" in text
+    assert "**Incidental means off-issue**" in text
+    assert "**A re-tier to incidental is a gated removal**" in text
+    assert "`deferred`" in text and "schema 3" in text
+    assert "churn does not auto-admit it" in text
+    assert "as phase 2 does" in text
+    assert "restates its basis as `judgement`" not in text
+
+
+def test_readme_should_put_deferrals_in_the_batched_confirmation():
+    """Test the README's loop description names the deferral.
+
+    Given:
+        The README's sdlc_iterate section.
+    When:
+        It is read.
+    Then:
+        It should list deferrals among what the batched confirmation asks.
+    """
+    # Arrange
+    paragraph = _line(README.read_text(), "Once you trust the gates, `sdlc_iterate")
+
+    # Act & assert
+    assert "every deferral" in paragraph[paragraph.index("in one batch") :]
+
+
+def test_implement_feedback_skill_should_report_a_deferral_rather_than_remediate_it():
+    """Test the loop's remediator leaves a deferral to the user.
+
+    Given:
+        A deferral is never on the Gating line.
+    When:
+        implement-feedback's fenced Iterate mode section is read.
+    Then:
+        It should report a deferral as awaiting the user's confirmation among
+        the findings it does not walk.
+    """
+    # Arrange
+    span, _ = _waiver("implement-feedback")
+
+    # Act & assert
+    assert "deferred defect" in span and "after repair" in span
+    assert "awaiting the user's confirmation" in span
+
+
+def test_implement_feedback_skill_should_keep_the_tier_3_deferral_rules_off_a_confirmed_defect():
+    """Test the incidental-deferral report does not swallow a gating finding.
+
+    Given:
+        implement-feedback's report of the Tier 3 deferrals after the walk.
+    When:
+        The paragraph that follows it is read.
+    Then:
+        It should be iterate-fenced, limit those rules to Tier 3, and walk a
+        Confirmed by user finding like any gating one.
+    """
+    # Arrange
+    text = (SKILLS / "implement-feedback.md").read_text()
+    report = text.index("**After the walk — report the deferrals.**")
+
+    # Act
+    following = text[text.index("\n", report) + 1 :].splitlines()[:3]
+
+    # Assert
+    assert following[0] == "<!-- iterate:begin -->"
+    assert following[1].startswith("**(iterate)** These rules are for Tier 3 only.")
+    assert "Confirmed by user" in following[1]
+    assert "walked like any gating finding" in following[1]
+    assert following[2] == "<!-- iterate:end -->"
+
+
+def test_iterate_skill_should_exempt_a_confirmed_deferral_from_the_pin_line():
+    """Test the loop's commit rule agrees with implement-feedback's pin waiver.
+
+    Given:
+        Step 7's remediation item, which names the Pin line for a defect.
+    When:
+        It is read.
+    Then:
+        It should exempt a defect carrying a Confirmed by user line.
+    """
+    # Arrange
+    item = _line(_text(), "1. **Remediate.**")
+
+    # Act & assert
+    assert "for a `defect` not carrying `**Confirmed by user:**`, its `Pin:` line" in item

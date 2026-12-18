@@ -9,11 +9,12 @@ events, the frozen-input hashes, the budget spent, the stop condition, and
 a copy of the resume state ``--resume`` reads from the run's state file.
 Each round also records every open finding's facets — severity, basis,
 origin, subsystem, nature and anchor — the ids whose subsystem could not be
-resolved, and the knowledge-graph status its metadata recorded; the ledger
-records whether the run suppressed the graph tool's auto-update and whether
-the graph was refreshed at exit. Its baseline also records
-``reviewers_per_role`` from round 1's Composition line and flags
-``under_powered`` below two, when the ``latent`` counts are less reliable.
+resolved, the ids of its deferrals (``deferred``), and the knowledge-graph
+status its metadata recorded; the ledger records whether the run suppressed
+the graph tool's auto-update and whether the graph was refreshed at exit.
+Its baseline also records ``reviewers_per_role`` from round 1's Composition
+line and flags ``under_powered`` below two, when the ``latent`` counts are
+less reliable.
 
 Everything in it is derived except two fields recorded at the moment they
 are made (`RECORDED_FIELDS`): the remediator's hypotheses, which exist
@@ -41,7 +42,8 @@ from sdlc import attribution, guides, iterate, pr_state
 # 2: each round records its findings' facets, the subsystems left
 # unresolved and the knowledge-graph status; the ledger records the run's
 # graph auto-update suppression.
-SCHEMA_VERSION = 2
+# 3: each round records its deferrals (`deferred`).
+SCHEMA_VERSION = 3
 
 # The fields recorded at the moment they are made and carried over by every
 # rebuild, since neither the documents, git nor the run's state hold them.
@@ -221,6 +223,7 @@ def build(
                     for i in new
                     if origins[i].kind == "regression"
                 ],
+                "deferred": pr_state.deferrals(findings),
                 "closed": list(document.closed) if document is not None else [],
                 "dispositions": {
                     i: d for i, d in dispositions.items() if d.get("disposition") != "unexamined"

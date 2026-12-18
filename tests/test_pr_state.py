@@ -1,5 +1,6 @@
 """Tests for sdlc.pr_state — gh wrappers and PR-state dispatch."""
 
+import dataclasses
 import json
 import re
 import shutil
@@ -25,8 +26,10 @@ from sdlc.pr_state import (
     ReviewFinding,
     ReviewFindings,
     basis_may_gate,
+    deferrals,
     finding_gates,
     gates,
+    is_deferral,
     may_report_clean,
     parse_review_document,
     render_findings,
@@ -5399,6 +5402,249 @@ def test_basis_may_gate_should_let_unrecorded_gate_as_before(iterate):
     assert basis_may_gate("unrecorded", iterate=iterate) is True
 
 
+_AFTER_REPAIR = (
+    "unconfirmed after repair — pytest tests/test_x.py passed at abc1234",
+    "artifact not found after repair — tests/test_gone.py, then pytest -k x passed at abc1234",
+)
+
+
+@pytest.mark.parametrize(
+    "escalated, expected",
+    [
+        ("unconfirmed after repair — pytest x passed at abc1234", True),
+        ("artifact not found after repair — tests/x.py", True),
+        ("Unconfirmed After Repair — pytest x errored (exit 2) at abc1234", True),
+        ("`unconfirmed after repair` — pytest x passed at abc1234", True),
+        ("**artifact not found after repair** — tests/x.py", True),
+        ("unconfirmed — pytest x passed at abc1234", False),
+        ("unconfirmed — pytest x errored (exit 2) at abc1234", False),
+        ("artifact not found", False),
+        ("judgement basis", False),
+        ("no basis — unconfirmed after repair", False),
+        ("unconfirmed after repairs were made", False),
+        ("", False),
+        (None, False),
+        (True, False),
+        (False, False),
+    ],
+)
+def test_is_deferral_should_recognise_only_the_after_repair_reasons(escalated, expected):
+    """Test the deferral is read from the escalation's reason, and only there.
+
+    Given:
+        An Escalated reason: either after-repair reason (in any case, behind
+        leading backticks or emphasis), an unrepaired reason, another
+        escalation, a reason that only mentions the phrase later, or a bool,
+        which carries no reason.
+    When:
+        is_deferral is called.
+    Then:
+        It should be true exactly for a reason that opens with an after-repair
+        phrase.
+    """
+    # Act & assert
+    assert is_deferral(escalated, basis="defect") is expected
+
+
+@pytest.mark.parametrize("basis", ["criterion", "rule", "judgement", "unrecorded"])
+def test_is_deferral_should_require_a_defect_basis(basis):
+    """Test only a defect, which has an artifact to repair, is a deferral.
+
+    Given:
+        An after-repair reason on a finding whose basis is not defect.
+    When:
+        is_deferral is called.
+    Then:
+        It should be false.
+    """
+    # Act & assert
+    assert is_deferral(_AFTER_REPAIR[0], basis=basis) is False
+
+
+def test_is_deferral_should_yield_to_a_confirmed_by_user_line():
+    """Test the user's confirmation outranks a leftover after-repair line.
+
+    Given:
+        A defect carrying both an after-repair reason and a Confirmed by user
+        round.
+    When:
+        is_deferral is called.
+    Then:
+        It should be false.
+    """
+    # Act & assert
+    assert is_deferral(_AFTER_REPAIR[0], basis="defect", confirmed_by_user="2") is False
+
+
+_REASON_CASES = st.sampled_from([str.lower, str.upper, str.title, str.swapcase])
+_REASON_SUFFIXES = st.tuples(
+    st.sampled_from(["", " — ", ": ", ".", " (", "` — ", "** — "]),
+    st.text(alphabet=string.printable, max_size=30),
+).map(lambda parts: parts[0] + parts[1] if parts[0] else "")
+
+
+@settings(max_examples=200)
+@given(
+    lead=st.text(alphabet="`* ", max_size=5),
+    reason=st.sampled_from(["unconfirmed after repair", "artifact not found after repair"]),
+    case=_REASON_CASES,
+    suffix=_REASON_SUFFIXES,
+    basis=st.sampled_from(["defect", "criterion", "rule", "judgement", "unrecorded"]),
+    confirmed_by_user=st.one_of(st.none(), st.just(""), st.sampled_from(["1", "2", "applied"])),
+)
+def test_is_deferral_should_hold_for_any_after_repair_reason_on_an_unconfirmed_defect(
+    lead, reason, case, suffix, basis, confirmed_by_user
+):
+    """Test the deferral predicate over the reasons a consolidator may write.
+
+    Given:
+        Any run of backticks, asterisks and spaces, an after-repair reason in
+        any case, any suffix after a word boundary, any basis, and any
+        Confirmed by user value or none.
+    When:
+        is_deferral is called.
+    Then:
+        It should be true exactly when the basis is defect and no Confirmed
+        by user value is set.
+    """
+    # Arrange
+    escalated = lead + case(reason) + suffix
+
+    # Act
+    result = is_deferral(escalated, basis=basis, confirmed_by_user=confirmed_by_user)
+
+    # Assert
+    assert result is (basis == "defect" and not confirmed_by_user)
+
+
+def test_deferrals_should_list_only_the_deferred_findings_in_order():
+    """Test the one projection both the round summary and the ledger read.
+
+    Given:
+        A document holding a deferral, a confirmed deferral that kept its
+        after-repair line, a criterion finding with an after-repair reason,
+        and a second deferral.
+    When:
+        deferrals is called on its findings.
+    Then:
+        It should list the two deferrals, in document order.
+    """
+    # Arrange
+    findings = [
+        _finding(basis="defect", finding_id="B1", escalated=_AFTER_REPAIR[0]),
+        dataclasses.replace(
+            _finding(basis="defect", finding_id="B2", escalated=_AFTER_REPAIR[0]), confirmed_by_user="2"
+        ),
+        _finding(basis="criterion", finding_id="B3", escalated=_AFTER_REPAIR[0]),
+        _finding("advisory", "defect", "A1", _AFTER_REPAIR[1]),
+    ]
+
+    # Act
+    result = deferrals(findings)
+
+    # Assert
+    assert result == ["B1", "A1"]
+
+
+def test_gates_should_not_release_a_criterion_finding_on_an_after_repair_reason():
+    """Test the deferral release requires a defect basis.
+
+    Given:
+        A blocking criterion finding carrying an after-repair reason.
+    When:
+        gates is called in iterate mode.
+    Then:
+        It should gate.
+    """
+    # Act & assert
+    assert gates("blocking", "criterion", escalated=_AFTER_REPAIR[0], iterate=True) is True
+
+
+def test_gates_should_gate_a_confirmed_advisory_past_the_advisory_cap():
+    """Test the user's confirmation outranks the advisory-gates cap.
+
+    Given:
+        An advisory defect carrying a Confirmed by user round, with the
+        advisory-gates cap passed.
+    When:
+        gates is called in iterate mode.
+    Then:
+        It should gate.
+    """
+    # Act & assert
+    assert gates(
+        "advisory",
+        "defect",
+        escalated=None,
+        iterate=True,
+        advisory_gates=False,
+        confirmed_by_user="2",
+    ) is True
+
+
+def test_finding_gates_should_gate_a_confirmed_deferral_that_kept_its_escalated_line():
+    """Test the user's confirmation takes effect without the line edit.
+
+    Given:
+        A blocking defect carrying both an after-repair Escalated line and a
+        Confirmed by user round.
+    When:
+        finding_gates is called in iterate mode.
+    Then:
+        It should gate.
+    """
+    # Arrange
+    finding = dataclasses.replace(
+        _finding(basis="defect", escalated=_AFTER_REPAIR[0]), confirmed_by_user="2"
+    )
+
+    # Act & assert
+    assert finding_gates(finding, iterate=True) is True
+
+
+@pytest.mark.parametrize("severity", ["blocking", "advisory"])
+@pytest.mark.parametrize("escalated", _AFTER_REPAIR)
+def test_gates_should_release_a_deferral_only_in_iterate_mode(severity, escalated):
+    """Test gates reads the escalation's reason, not just its presence.
+
+    Given:
+        A blocking or advisory defect with either after-repair reason.
+    When:
+        gates is called in iterate mode, and for the blocking one outside it.
+    Then:
+        It should not gate in iterate mode, and a blocking one should gate
+        outside it.
+    """
+    # Act
+    in_loop = gates(severity, "defect", escalated=escalated, iterate=True)
+    outside = gates(severity, "defect", escalated=escalated, iterate=False)
+
+    # Assert
+    assert in_loop is False
+    assert outside is (severity == "blocking")
+
+
+@pytest.mark.parametrize("severity", ["blocking", "advisory"])
+@pytest.mark.parametrize(
+    "escalated",
+    [True, "unconfirmed — pytest x passed at abc1234", "artifact not found"],
+)
+def test_gates_should_keep_gating_an_unrepaired_or_legacy_defect_escalation(severity, escalated):
+    """Test an escalation without the failed repair still gates.
+
+    Given:
+        A blocking or advisory defect escalated as unconfirmed or artifact not
+        found, or recorded as a bare True by a state file written before the
+        reason was kept.
+    When:
+        gates is called in iterate mode.
+    Then:
+        It should gate.
+    """
+    # Act & assert
+    assert gates(severity, "defect", escalated=escalated, iterate=True) is True
+
+
 @pytest.mark.parametrize("iterate", [False, True])
 def test_may_report_clean_should_refuse_while_confirmation_is_pending(iterate):
     """Test a run cannot report clean on an unconfirmed removal.
@@ -5593,8 +5839,8 @@ def test_may_report_clean_should_hold_an_escalated_defect_finding(severity, esca
     When:
         may_report_clean is called.
     Then:
-        It should return False; only restating its basis as judgement, which
-        confirming the escalation does, releases it.
+        It should return False; an unrepaired escalation still gates, and
+        only the failed repair attempt makes it a deferral.
     """
     # Arrange
     document = _document(findings=[_finding(severity, "defect", escalated=escalated)])
@@ -5604,28 +5850,199 @@ def test_may_report_clean_should_hold_an_escalated_defect_finding(severity, esca
 
 
 @pytest.mark.parametrize("severity", ["blocking", "advisory"])
-def test_may_report_clean_should_release_a_confirmed_defect_escalation_restated_as_judgement(
-    severity,
-):
-    """Test confirming a defect escalation is what releases it.
+@pytest.mark.parametrize("escalated", _AFTER_REPAIR)
+def test_may_report_clean_should_release_a_deferral_in_either_tier(severity, escalated):
+    """Test a defect still unconfirmed after its repair stops gating in place.
 
     Given:
-        The same escalated defect finding after the batched confirmation
-        confirmed it: its basis restated as judgement, its Escalated line and
-        tier kept, and the ledger empty, in iterate mode.
+        An open blocking or advisory defect finding whose Escalated line reads
+        unconfirmed after repair or artifact not found after repair, in
+        iterate mode, with an empty ledger.
     When:
         may_report_clean is called.
     Then:
-        It should return True.
+        It should return True: a deferral does not gate in Tier 1 or Tier 2,
+        and only its pending ledger entry holds the round open.
     """
     # Arrange
-    finding = _finding(
-        severity, "judgement", escalated="unconfirmed — pytest tests/test_x.py passed at abc1234"
-    )
-    document = _document(findings=[finding])
+    document = _document(findings=[_finding(severity, "defect", escalated=escalated)])
 
     # Act & assert
     assert may_report_clean(document, iterate=True) is True
+
+
+def test_may_report_clean_should_hold_a_deferral_while_its_entry_is_pending():
+    """Test a deferral never reports clean while it waits for the user.
+
+    Given:
+        A blocking deferral with its deferred entry in the Pending
+        confirmation ledger, in iterate mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False.
+    """
+    # Arrange
+    finding = _finding("blocking", "defect", escalated=_AFTER_REPAIR[0])
+    document = _document(findings=[finding], pending=["B1"])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is False
+
+
+def test_may_report_clean_should_hold_a_blocking_deferral_outside_iterate_mode():
+    """Test the deferral release is iterate-only.
+
+    Given:
+        A blocking deferral and an empty ledger, outside iterate mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False: outside iterate mode every blocking finding
+        gates.
+    """
+    # Arrange
+    document = _document(findings=[_finding("blocking", "defect", escalated=_AFTER_REPAIR[0])])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=False) is False
+
+
+@pytest.mark.parametrize("severity", ["blocking", "advisory"])
+def test_may_report_clean_should_gate_a_deferral_the_user_confirmed(severity):
+    """Test a confirmed deferral gates again.
+
+    Given:
+        A blocking or advisory defect finding whose Escalated line the next
+        round replaced with Confirmed by user, with an empty ledger, in
+        iterate mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False; its basis stays defect, so it is not released
+        the way PR #52's judgement restatement was.
+    """
+    # Arrange
+    finding = dataclasses.replace(_finding(severity, "defect"), confirmed_by_user="3")
+    document = _document(findings=[finding])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is False
+
+
+def test_parse_review_document_should_read_a_confirmed_by_user_line(tmp_path):
+    """Test a confirmed deferral's answer is parsed off its finding.
+
+    Given:
+        A blocking defect finding carrying a Confirmed by user line and no
+        Escalated line.
+    When:
+        parse_review_document is called.
+    Then:
+        It should read the round into confirmed_by_user, leave escalated
+        unset, and keep the basis defect.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path,
+        _review_document(
+            blocking=_based_finding(
+                "**Basis:** defect — `tests/test_x.py::test_y`",
+                "**Confirmed by user:** 3",
+            )
+        ),
+    )
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.confirmed_by_user == "3"
+    assert finding.escalated is None
+    assert finding.basis == "defect"
+
+
+def test_parse_review_document_should_default_confirmed_by_user_to_none(tmp_path):
+    """Test a finding without the line has no confirmation.
+
+    Given:
+        A blocking finding with a deferral's Escalated line.
+    When:
+        parse_review_document is called.
+    Then:
+        confirmed_by_user should be None and the finding a deferral.
+    """
+    # Act
+    result = _parse_one(
+        tmp_path,
+        _review_document(
+            blocking=_based_finding(
+                "**Basis:** defect — `tests/test_x.py::test_y`",
+                f"**Escalated:** {_AFTER_REPAIR[0]}",
+            )
+        ),
+    )
+
+    # Assert
+    finding = result.findings[0]
+    assert finding.confirmed_by_user is None
+    assert is_deferral(finding.escalated, basis=finding.basis) is True
+
+
+def test_render_outline_should_keep_the_confirmed_by_user_line(tmp_path):
+    """Test the outline keeps what makes a confirmed deferral gate.
+
+    Given:
+        A blocking finding with a Confirmed by user line.
+    When:
+        render_outline is called and the outline parsed back.
+    Then:
+        The line should survive verbatim and parse to the same value, while
+        the body is elided.
+    """
+    # Arrange
+    path = tmp_path / "review-1.md"
+    confirmed = "**Confirmed by user:** 3"
+    path.write_text(
+        _review_document(blocking=_based_finding("**Basis:** defect — `tests/test_x.py::test_y`", confirmed))
+    )
+    outline_path = tmp_path / "outline.md"
+
+    # Act
+    outline = render_outline(path)
+    outline_path.write_text(outline)
+
+    # Assert
+    assert confirmed in outline
+    assert "**Issue:**" not in outline
+    echoed = parse_review_document(outline_path, issue_number=42, iteration=1)
+    assert echoed.findings[0].confirmed_by_user == "3"
+
+
+def test_render_findings_should_carry_the_confirmed_by_user_line(tmp_path, monkeypatch):
+    """Test a fetched confirmed deferral says it was confirmed.
+
+    Given:
+        A document whose blocking defect finding carries Confirmed by user.
+    When:
+        render_findings fetches it.
+    Then:
+        The rendering should carry the confirmation round.
+    """
+    # Arrange
+    monkeypatch.chdir(tmp_path)
+    path = _reviews_document(
+        tmp_path,
+        _review_document(
+            blocking=_based_finding(
+                "**Basis:** defect — `tests/test_x.py::test_y`", "**Confirmed by user:** 3"
+            )
+        ),
+    )
+
+    # Act
+    result = render_findings(path, ["B1"])
+
+    # Assert
+    assert "Confirmed by user: 3" in result
 
 
 @pytest.mark.parametrize("iterate", [False, True])
@@ -5648,7 +6065,15 @@ def test_may_report_clean_should_never_gate_an_incidental_finding(iterate):
 
 _SEVERITIES = st.sampled_from(["blocking", "advisory", "incidental"])
 _ALL_BASES = st.sampled_from(["defect", "criterion", "rule", "judgement", "unrecorded"])
-_ESCALATIONS = st.sampled_from([None, "judgement basis"])
+_ESCALATIONS = st.sampled_from(
+    [
+        None,
+        "judgement basis",
+        "unconfirmed — pytest x passed at abc1234",
+        "unconfirmed after repair — pytest x passed at abc1234",
+        "artifact not found after repair — tests/x.py",
+    ]
+)
 _FINDING_SETS = st.lists(
     st.tuples(_SEVERITIES, _ALL_BASES, _ESCALATIONS), max_size=6
 ).map(
@@ -5693,21 +6118,28 @@ def test_may_report_clean_should_match_the_gating_predicate(findings, iterate):
         may_report_clean is called.
     Then:
         It should be True exactly when no finding gates: outside iterate mode
-        no blocking finding is open; in iterate mode no blocking finding is
-        open other than an escalated judgement one, and no advisory finding
-        with a defect or criterion basis is open.
+        no blocking finding is open; in iterate mode no finding is open that
+        is neither a deferral (a defect escalated unconfirmed or artifact not
+        found after repair) nor, if blocking, an escalated judgement one, nor, if
+        advisory, one without a defect or criterion basis.
     """
     # Arrange
     # The oracle is the issue's table, stated without the unit's helper: in
-    # iterate mode a blocking finding gates unless it is an escalated
-    # judgement, and an advisory gates only on a defect or criterion basis.
+    # iterate mode a deferral (a defect only) never gates, a blocking finding gates unless it
+    # is an escalated judgement, and an advisory gates only on a defect or
+    # criterion basis.
+    def deferral(f):
+        return f.basis == "defect" and bool(f.escalated) and f.escalated.startswith(
+            ("unconfirmed after repair", "artifact not found after repair")
+        )
+
     if iterate:
         gating = any(
-            (
-                f.severity == "blocking"
-                and not (f.basis == "judgement" and f.escalated)
+            not deferral(f)
+            and (
+                (f.severity == "blocking" and not (f.basis == "judgement" and f.escalated))
+                or (f.severity == "advisory" and f.basis in ("defect", "criterion"))
             )
-            or (f.severity == "advisory" and f.basis in ("defect", "criterion"))
             for f in findings
         )
     else:
@@ -5830,7 +6262,8 @@ def test_gates_should_agree_with_finding_gates(finding, iterate, advisory_gates)
     Given:
         Any open finding, either mode, and advisories gating or not.
     When:
-        gates is called with the finding's severity, basis and escalation.
+        gates is called with the finding's severity, basis and escalation
+        reason.
     Then:
         It should return what finding_gates returns for that finding.
     """
@@ -5838,7 +6271,7 @@ def test_gates_should_agree_with_finding_gates(finding, iterate, advisory_gates)
     core = gates(
         finding.severity,
         finding.basis,
-        escalated=bool(finding.escalated),
+        escalated=finding.escalated,
         iterate=iterate,
         advisory_gates=advisory_gates,
     )

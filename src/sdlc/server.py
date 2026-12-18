@@ -1063,6 +1063,7 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
             + (", ".join(f"`{i}`" for i in answers["confirmed"]) or "none")
             + "; declined "
             + (", ".join(f"`{i}`" for i in answers["declined"]) or "none")
+            + _deferral_answers_clause(state, answers)
         )
     reverted = iterate_state.reverted_since_last_round(state) if rereview and state else []
     if reverted:
@@ -1076,6 +1077,18 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
             )
         )
     return "\n".join(lines)
+
+
+def _deferral_answers_clause(state: dict, answers: dict) -> str:
+    """Return the ``; deferrals: …`` clause naming the answered ids that were deferrals.
+
+    A deferral's answers invert the removal rule — confirmed makes it gate
+    again, declined rejects it — so the consolidator is told which ids they
+    are rather than reconstructing it from the pending ledger. Empty when
+    none of the answered ids was a deferral in the last round.
+    """
+    ids = iterate_state.answered_deferrals(state, answers["confirmed"], answers["declined"])
+    return "; deferrals: " + ", ".join(f"`{i}`" for i in ids) if ids else ""
 
 
 def _load_seeded(issue_number: int, verify: int, directory: Path) -> pr_state.ReviewFindings:
@@ -1974,6 +1987,11 @@ async def sdlc_iterate_round(
         )
     if verdict.debt:
         lines.append(f"Remaining debt (advisories no longer gate): {', '.join(verdict.debt)}")
+    if verdict.deferred:
+        lines.append(
+            f"Deferred (not gating, for the batched confirmation): "
+            f"{', '.join(verdict.deferred)}"
+        )
     for item in verdict.confirm:
         lines.append(f"Confirm: `{item['id']}` — {item['how']} ({item['source']})")
     if verdict.repeat:
@@ -2196,6 +2214,7 @@ async def sdlc_iterate_churn(issue_number: int, finding: str) -> str:
         finding_record is not None
         and finding_record.basis == "defect"
         and finding_record.escalated is None
+        and finding_record.confirmed_by_user is None
     )
     state = iterate_state.record_churn(state, finding, entries, admitted=admitted)
     if admitted:

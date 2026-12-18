@@ -212,7 +212,15 @@ RATIONALE_BUDGET = 43_700
 # is told apart by its title, since the review now returns one phase of
 # three: iterate-only text that replaces the argument-refusal shapes it
 # listed before.
-ITERATE_SKILL_BUDGET = 21_700
+#
+# Raised to 22,000 (measured 21,878) when step 8 put the deferral question
+# (show both artifact runs; confirmed gates again, declined is rejected; an
+# answered deferral continues) and step 10 listed deferrals apart from
+# advisory debt and incidental deferrals: iterate-only text, so unfenceable.
+# Raised to 22,200 (measured 22,128) when step 8 kept the deferrals in the one
+# message and named an open deferral as a cause of confirm, and step 10 named
+# the ledger as the deferrals' source.
+ITERATE_SKILL_BUDGET = 22_200
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for
@@ -488,7 +496,7 @@ def test_the_fresh_assembly_should_carry_no_rereview_protocol():
 # must never reach a phase-1 brief built from an ordinary assembly. Each entry
 # is asserted PRESENT in an iterate assembly too, so the list cannot rot.
 ITERATE_ONLY = (
-    "Execute every `defect` artifact against HEAD's committed files",
+    "Execute every other `defect` artifact against HEAD's committed files",
     "`judgement` findings never gate",
     "Advisory findings gate only on a `defect` or `criterion` basis",
     "origin is `latent`",

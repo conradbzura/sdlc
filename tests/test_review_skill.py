@@ -2460,7 +2460,7 @@ def test_the_iterate_rules_should_execute_defect_artifacts_and_escalate_unconfir
     rules = _iterate_spans()
 
     # Act & assert
-    assert "Execute every `defect` artifact against HEAD's committed files" in rules
+    assert "Execute every other `defect` artifact against HEAD's committed files" in rules
     assert 'out=$(cd "$head" && { <artifact>; } 2>&1); rc=$?' in rules
     assert 'echo "review: artifact output at HEAD (exit $rc):"' in rules
     assert 'cd "$(git rev-parse --show-toplevel)"; head=$(mktemp -d); trap \'rm -rf "$head"\' EXIT' in rules
@@ -2551,7 +2551,7 @@ def test_the_iterate_rules_should_record_removals_for_the_batched_confirmation()
 
     # Act & assert
     assert "cumulative `## Pending confirmation` section" in rules
-    assert "`` - `<id>` — <close|reject|re-tier|escalated> — <evidence> ``" in rules
+    assert "`` - `<id>` — <close|reject|re-tier|escalated|deferred> — <evidence> ``" in rules
     assert "MUST NOT report clean while the section holds an entry" in rules
     assert "Do not STOP: record every entry of the three lists" in rules
     assert "restored to its tier" in rules
@@ -2612,19 +2612,19 @@ def test_the_iterate_rules_should_define_an_escalation_entrys_outcomes():
         The iterate Pending confirmation bullet is read.
     Then:
         It should say confirming a judgement escalation keeps the finding
-        non-gating in its tier, confirming a defect one restates its basis as
-        judgement, and declining one makes it gate again.
+        non-gating, declining one makes it gate again, and a deferred entry
+        confirmed gates again under a Confirmed by user line while one
+        declined is rejected.
     """
     # Arrange
     pending = _line(_iterate_spans(), "- **(iterate)** Nothing stops for the user mid-loop.")
 
     # Act & assert
     assert "Confirming a `judgement` escalation accepts that it does not gate" in pending
-    assert (
-        "confirming a `defect` one (`unconfirmed`, `artifact not found`) restates "
-        "its basis as `judgement`, which `may_report_clean` releases"
-    ) in pending
+    assert "restates its basis as `judgement`" not in pending
     assert "declining one makes it gate again" in pending
+    assert "with `**Confirmed by user:** <round>` and it gates again" in pending
+    assert "**declined** moves it to `Rejected in earlier passes`" in pending
 
 
 def test_the_iterate_rules_should_freeze_gating_scope():
@@ -3465,3 +3465,518 @@ def test_review_phase_should_ask_the_brief_for_every_field_the_consolidation_con
     if mode == "pr":
         assert "acceptance criterion" in contract
         assert "acceptance criterion" in shape
+
+
+# ---------------------------------------------------------------------------
+# Deferral of an unconfirmed defect (iterate)
+# ---------------------------------------------------------------------------
+
+
+def _execution_rule() -> str:
+    return _line(_iterate_spans(), "- **(iterate)** Execute every other `defect` artifact against HEAD")
+
+
+def _skip_rule() -> str:
+    return _line(_iterate_spans(), "- **(iterate)** **Skip** two `defect` findings")
+
+
+def _repair_rule(text: str | None = None) -> str:
+    """The repair bullet with its quoted template and continuation paragraph."""
+    lines = (text if text is not None else _iterate_spans()).splitlines()
+    start = next(n for n, line in enumerate(lines) if line.startswith("- **(iterate)** Then make **one repair attempt**"))
+    end = next(n for n in range(start + 1, len(lines)) if lines[n].startswith("- "))
+    return "\n".join(lines[start:end])
+
+
+def test_the_iterate_rules_should_state_the_skips_before_the_execution():
+    """Test the two exemptions precede the instruction they narrow.
+
+    Given:
+        The iterate rules, where a confirmed deferral and a carried deferral
+        are exempt from execution and repair.
+    When:
+        The skip bullet and the execution bullet are located.
+    Then:
+        The skip bullet should come first and name both exemptions.
+    """
+    # Arrange
+    rules = _iterate_spans()
+
+    # Act
+    skip = _skip_rule()
+
+    # Assert
+    assert rules.index(skip) < rules.index(_execution_rule())
+    assert "Confirmed by user" in skip
+    assert "after repair" in skip
+    assert "batched confirmation" in skip
+
+
+def test_the_iterate_rules_should_make_one_repair_attempt_for_an_unconfirmed_defect():
+    """Test an unconfirmed defect gets one corrected artifact before it is deferred.
+
+    Given:
+        The iterate execution rule escalates a defect whose artifact did not
+        fail at HEAD, or was missing.
+    When:
+        The repair bullet is read.
+    Then:
+        It should follow the escalation, address the raising reviewers or,
+        for a carried finding, the phase-2 reviewers, continue the same
+        agent with SendMessage, and run the corrected artifact once.
+    """
+    # Arrange
+    rules = _iterate_spans()
+
+    # Act
+    repair = _repair_rule()
+
+    # Assert
+    assert "**one repair attempt**" in repair
+    assert rules.index(_execution_rule()) < rules.index(repair)
+    assert "raised the finding this round" in repair
+    assert "carried finding" in repair and "phase 2" in repair
+    assert "SendMessage" in repair
+    assert "consolidation contract" in repair
+
+
+def test_the_repair_request_should_carry_the_run_rules_and_a_reply_shape():
+    """Test the repair message is a template with a parseable reply.
+
+    Given:
+        The repair bullet.
+    When:
+        Its quoted message is read.
+    Then:
+        It should carry the id, the first run's exit status and output, the
+        run rules, and a one-line Artifact or No artifact reply.
+    """
+    # Arrange
+    repair = _repair_rule()
+
+    # Act
+    message = next(line for line in repair.splitlines() if line.strip().startswith("> Repair request for"))
+
+    # Assert
+    for token in ("`<id>`", "`<n>`", "`<output>`", "git archive HEAD", "exit 1", "may add no file"):
+        assert token in message
+    assert "`Artifact: <command>`" in message
+    assert "`No artifact: <reason>`" in message
+
+
+def test_the_iterate_rules_should_drop_the_escalation_when_the_repair_confirms():
+    """Test a corrected artifact that fails confirms the defect.
+
+    Given:
+        The repair bullet.
+    When:
+        Its repair outcome is read.
+    Then:
+        A run that exits 1 showing the defect should confirm it, dropping the
+        Escalated line and the escalated Pending confirmation entry, and quote
+        the new output in the basis evidence.
+    """
+    # Arrange
+    repair = _repair_rule()
+
+    # Act
+    confirming = repair[repair.index("confirms it") :].split(". Otherwise", 1)[0]
+
+    # Assert
+    assert "exits 1" in repair[: repair.index("confirms it")]
+    assert "`**Escalated:**`" in confirming
+    assert "`escalated` Pending confirmation entry" in confirming
+    assert "basis evidence" in confirming
+
+
+def test_the_iterate_rules_should_write_the_after_repair_reasons():
+    """Test a failed repair is recorded as a deferral with what was run.
+
+    Given:
+        The repair bullet.
+    When:
+        Its failed-repair outcome is read.
+    Then:
+        It should write the after-repair reasons quoting every run, a
+        no-corrected-artifact reason quoting the one run when there was no
+        second, and make the finding a non-gating deferral.
+    """
+    # Arrange
+    repair = _repair_rule()
+
+    # Act & assert
+    assert "`**Escalated:** unconfirmed after repair — <artifact> <passed|errored (exit <n>)|not found> at <sha>`" in repair
+    assert "`artifact not found after repair — …`" in repair
+    assert "quoting every run" in repair
+    assert "no corrected artifact" in repair
+    assert "quoting the one run" in repair
+    assert "That finding is a **deferral**" in repair
+    assert "does not gate" in repair
+
+
+def test_the_iterate_rules_should_limit_the_unmessageable_repair_to_the_harness():
+    """Test a skipped repair is only the harness's and is visible.
+
+    Given:
+        The repair bullet.
+    When:
+        Its no-second-run case is read.
+    Then:
+        It should close the no-second-run list on a harness that cannot
+        continue an agent, and write the reason on the Escalated line.
+    """
+    # Arrange
+    repair = _repair_rule()
+
+    # Act
+    cases = repair[repair.index("With no second run") :].split("write", 1)[0]
+
+    # Assert
+    assert "harness" in cases and "only those" in cases
+    assert "reviewer could not be messaged" in repair
+
+
+def test_the_iterate_rules_should_replace_the_escalated_entry_with_the_deferred_one():
+    """Test a deferral holds one pending entry.
+
+    Given:
+        The repair bullet.
+    When:
+        Its deferral sentence is read.
+    Then:
+        It should say the deferred entry replaces the escalated one.
+    """
+    # Arrange
+    repair = _repair_rule()
+
+    # Act & assert
+    assert "reads `deferred`" in repair
+    assert "replaces the `escalated` entry" in repair
+    assert "never sits beside it" in repair
+
+
+def test_the_iterate_rules_should_keep_a_defect_basis_through_the_static_check():
+    """Test the iterate rules keep a defect's basis that the static check would relabel.
+
+    Given:
+        The general static check, which relabels a missing artifact or one
+        with no failing output as judgement.
+    When:
+        The iterate skip and execution bullets are read.
+    Then:
+        A missing artifact should keep basis defect and be escalated and
+        repaired, and both skipped classes should be exempt from the static
+        check.
+    """
+    # Arrange
+    execution = _execution_rule()
+    skip = _skip_rule()
+
+    # Act
+    supersedes = execution[execution.index("Execution supersedes the static check") :].split(". Only", 1)[0]
+
+    # Assert
+    assert "basis stays `defect`" in supersedes
+    assert "missing" in supersedes and "`artifact not found`" in supersedes and "repaired" in supersedes
+    assert "exempt from the static check" in skip and "basis `defect`" in skip
+
+
+def test_the_execution_rule_should_refuse_a_tautological_confirmation():
+    """Test an artifact that only asserts wording cannot confirm a defect.
+
+    Given:
+        The iterate execution bullet, whose confirmation the repair reuses.
+    When:
+        Its confirmation sentence is read.
+    Then:
+        It should cite the pin block's tautology rule.
+    """
+    # Arrange
+    execution = _execution_rule()
+
+    # Act
+    confirming = execution[execution.index("Only exit 1 showing the defect confirms it") :].split(". Otherwise", 1)[0]
+
+    # Assert
+    assert "tautology" in confirming
+    assert "symbol" in confirming
+
+
+def test_the_repair_rule_should_combine_several_replies_and_name_the_unrouted_case():
+    """Test several raising reviewers and an unrouted finding each have an outcome.
+
+    Given:
+        The repair bullet, addressed to one or more reviewers.
+    When:
+        Its run and no-second-run rules are read.
+    Then:
+        Each returned artifact should run once with any confirming run
+        deciding, a No artifact reply should count only when none returned
+        one, and a finding no reviewer was dispatched should be a no-second-run
+        case.
+    """
+    # Arrange
+    repair = _repair_rule()
+
+    # Act
+    cases = repair[repair.index("With no second run") :].split("only those", 1)[0]
+
+    # Assert
+    assert "Run each returned artifact once" in repair
+    assert "Any run that exits 1" in repair
+    assert "counts only when no reviewer returned an artifact" in repair
+    assert "no reviewer dispatched it this round" in cases
+
+
+def test_the_repair_request_should_cover_a_missing_artifact():
+    """Test the one repair template also serves the not-found case.
+
+    Given:
+        The repair bullet's quoted message.
+    When:
+        It is read.
+    Then:
+        It should carry a not-found alternative beside the run outcome.
+    """
+    # Arrange
+    repair = _repair_rule()
+
+    # Act
+    message = next(line for line in repair.splitlines() if line.strip().startswith("> Repair request for"))
+
+    # Assert
+    assert "was not found at `<sha>`" in message
+    assert "`<what was missing>`" in message
+    assert "did not show the defect" in message
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["**Claude Code:** Spawn each reviewer", "**Claude Code:** spawn a **`general-purpose`** subagent"],
+    ids=["fresh", "rereview"],
+)
+def test_the_claude_code_spawn_should_name_the_agent_by_its_registered_name(prefix):
+    """Test the repair's address is bound when the reviewer is spawned.
+
+    Given:
+        The Claude Code spawn paragraph of the fresh dispatch or of the
+        re-review dispatch protocol.
+    When:
+        It is read.
+    Then:
+        It should name the agent by its registered stem-n.
+    """
+    # Act
+    paragraph = _line(_skill_text(), prefix)
+
+    # Assert
+    assert "registered `<stem>-<n>`" in paragraph
+
+
+_REVIEWER_FOLLOW_UP = "> - **(iterate)** One follow-up may ask for a corrected `defect` artifact"
+
+
+def test_the_fresh_iterate_brief_should_tell_the_reviewer_about_the_repair():
+    """Test the repair ask is inside the brief and only in iterate mode.
+
+    Given:
+        The dispatch phase assembled for a fresh round, with and without
+        iterate mode.
+    When:
+        The brief's follow-up bullet is looked for.
+    Then:
+        It should sit in the quoted brief in iterate mode only.
+    """
+    # Act
+    in_loop = review_phase("dispatch", rereview=False, iterate=True)
+    outside = review_phase("dispatch", rereview=False, iterate=False)
+
+    # Assert
+    assert _REVIEWER_FOLLOW_UP in in_loop
+    assert _REVIEWER_FOLLOW_UP not in outside
+    assert "stay available after replying" not in in_loop
+
+
+def test_the_fresh_iterate_consolidate_should_name_the_repair_channel():
+    """Test the repair step names its channel in text a fresh round keeps.
+
+    Given:
+        The consolidate phase assembled for a fresh iterate round, with the
+        re-review spans stripped.
+    When:
+        The repair bullet is read.
+    Then:
+        It should continue the same reviewer agent with SendMessage as phase
+        2 does, without claiming a brief kept it available.
+    """
+    # Arrange
+    text = review_phase("consolidate", rereview=False, iterate=True)
+
+    # Act
+    repair = _repair_rule(text)
+
+    # Assert
+    assert "`SendMessage`, as phase 2 does" in repair
+    assert "kept it available" not in repair
+
+
+def test_the_consolidation_contract_should_keep_each_reviewer_name():
+    """Test the repair's addressee survives the dispatch boundary.
+
+    Given:
+        The consolidation contract.
+    When:
+        It is read.
+    Then:
+        It should keep each reviewer's name.
+    """
+    # Arrange
+    contract = _line(_skill_text(), "**The consolidation contract.**")
+
+    # Act & assert
+    assert "its role and name (`<stem>-<n>`)" in contract
+
+
+def test_the_pending_rule_should_name_the_deferrals_clause():
+    """Test the consolidator is told which answered ids were deferrals.
+
+    Given:
+        The iterate Pending confirmation rule.
+    When:
+        Its Confirmation answers sentence is read.
+    Then:
+        It should name the directive's trailing deferrals clause.
+    """
+    # Arrange
+    rule = _line(_iterate_spans(), "- **(iterate)** Nothing stops for the user mid-loop.")
+
+    # Act
+    clause = rule[rule.index("`Confirmation answers:`") :].split(".", 1)[0]
+
+    # Assert
+    assert "`deferrals:`" in clause and "answered ids" in clause
+
+
+def test_the_review_skill_should_not_restate_a_confirmed_defect_as_judgement():
+    """Test PR #52's restatement rule is gone from the whole skill.
+
+    Given:
+        The deferral supersedes confirming a defect escalation by restating
+        its basis as judgement.
+    When:
+        review.md is read.
+    Then:
+        It should state the restatement nowhere, and the deferral should
+        never be re-tiered to incidental.
+    """
+    # Arrange
+    text = _skill_text()
+    pending = _line(_iterate_spans(), "- **(iterate)** Nothing stops for the user mid-loop.")
+
+    # Act & assert
+    assert "restates its basis as `judgement`" not in text
+    assert "A deferral is never re-tiered to incidental" in pending
+
+
+def test_the_template_should_carry_the_after_repair_reasons_and_the_deferred_kind():
+    """Test the template names what a deferral looks like.
+
+    Given:
+        The review template.
+    When:
+        Its Escalated line and Pending confirmation entry are read.
+    Then:
+        The Escalated line should carry both after-repair reasons as a
+        non-gating deferral, and the pending entry should offer deferred.
+    """
+    # Arrange
+    template = TEMPLATE.read_text()
+    escalated = _line(template, "**Escalated:** <Only when escalated")
+
+    # Act & assert
+    assert "`unconfirmed after repair — <artifact> <passed|errored (exit <n>)|not found> at <sha>`" in escalated
+    assert "`artifact not found after repair — …`" in escalated
+    assert "both runs quoted" in escalated
+    assert "no corrected artifact" in escalated
+    assert "a deferral, which does not gate" in escalated
+    assert "- `<id>` — <close | reject | re-tier | escalated | deferred> — <evidence>" in template
+
+
+def test_the_template_should_fence_the_confirmed_by_user_line():
+    """Test the Confirmed by user line reaches only iterate documents.
+
+    Given:
+        The review template.
+    When:
+        Its Confirmed by user line is located.
+    Then:
+        It should sit inside an iterate fence and say it gates again.
+    """
+    # Arrange
+    pairs = _iterate_depths(TEMPLATE.read_text())
+
+    # Act
+    line, depth = next(pair for pair in pairs if pair[0].startswith("**Confirmed by user:**"))
+
+    # Assert
+    assert depth > 0
+    assert "It gates again" in line
+
+
+@pytest.mark.parametrize(
+    ("section", "sentence"),
+    [
+        (_step8, "**(iterate)** A finding carrying `**Confirmed by user:**` is not pin-verified"),
+        (_step9, "**(iterate)** A finding carrying `**Confirmed by user:**` is excepted from the `defect` clause"),
+    ],
+    ids=["step-8-pin", "step-9-list"],
+)
+def test_the_close_steps_should_except_a_confirmed_deferral_from_the_pin(section, sentence):
+    """Test the confirmed-deferral close rule is stated where closes are applied.
+
+    Given:
+        The step-8 pin bullet and the step-9 list of closes routed to the
+        user.
+    When:
+        Each step is read.
+    Then:
+        Each should name the Confirmed by user exception inside an iterate
+        fence.
+    """
+    # Arrange
+    iterate_lines = _iterate_spans()
+
+    # Act
+    text = section()
+
+    # Assert
+    assert sentence in text
+    assert sentence in iterate_lines
+
+
+def test_the_blocking_defect_close_rule_should_name_the_confirmed_deferral_exception():
+    """Test the by-machine close rule names its one exception.
+
+    Given:
+        The invariant that a blocking defect closes only by its pin or the
+        user, and the iterate rule that a confirmed deferral leaves the
+        predicate by corroboration.
+    When:
+        Both are read.
+    Then:
+        The invariant should except a finding carrying Confirmed by user, and
+        the iterate rule should say record_round still asks about its
+        closure.
+    """
+    # Arrange
+    invariant = next(
+        line
+        for line in _invariants().splitlines()
+        if "MUST NOT apply a `reject` to a **blocking** finding" in line
+    )
+    pending = _line(_iterate_spans(), "- **(iterate)** Nothing stops for the user mid-loop.")
+
+    # Act & assert
+    assert "Confirmed by user" in invariant
+    assert "its own artifact cannot pin" in invariant
+    assert "`record_round` still adds its closure to the batched confirmation" in pending

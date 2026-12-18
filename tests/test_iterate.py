@@ -3155,3 +3155,758 @@ def test_record_round_should_note_a_regression_with_no_taxonomy_nature(raw, note
     # Assert
     assert state["rounds"][-1]["unassigned_natures"] == (["B2"] if noted else [])
     assert any("B2" in note and "displaced-problem check skipped" in note for note in verdict.notes) is noted
+
+
+# ---------------------------------------------------------------------------
+# Deferrals: a defect its artifact did not confirm, even after one repair
+# ---------------------------------------------------------------------------
+
+_UNREPAIRED = "unconfirmed — pytest tests/test_x.py passed at abc1234"
+_AFTER_REPAIR = "unconfirmed after repair — pytest tests/test_x.py passed at abc1234"
+
+
+def _escalated(finding_id, escalated, *, severity="blocking", origin=None, confirmed_by_user=None):
+    return ReviewFinding(
+        id=finding_id,
+        title=f"Finding {finding_id}",
+        severity=severity,
+        reference="`src/mod.py:1`",
+        issue="",
+        remediation="",
+        touched_commit=None,
+        basis="defect",
+        escalated=escalated,
+        confirmed_by_user=confirmed_by_user,
+        origin=origin,
+    )
+
+
+def _deferral(finding_id="B1", **kwargs):
+    return _escalated(finding_id, _AFTER_REPAIR, **kwargs)
+
+
+def _confirmed(finding_id="B1", round="1"):
+    return _escalated(finding_id, None, confirmed_by_user=round)
+
+
+def test_record_round_should_send_a_sole_deferral_to_the_batched_confirmation():
+    """Test a run whose only remaining finding is a deferral reaches the confirmation.
+
+    Given:
+        A run with max-attempts-per-finding 1 and stall-rounds 1 whose round 1
+        escalated defect B1 unconfirmed, so it gated, and whose round 2 holds
+        B1 as a deferral after the failed repair, with nothing closed and no
+        ledger entry.
+    When:
+        record_round folds round 2 in.
+    Then:
+        It should return confirm, not clean or a stop, with B1 off the gating
+        list, listed as deferred and in the confirm list, and charged no
+        attempt.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"max-attempts-per-finding": 1, "stall-rounds": 1}))
+    state, first = _round(state, _escalated("B1", _UNREPAIRED))
+
+    # Act
+    state, verdict = _round(state, _deferral())
+
+    # Assert
+    assert first.gating == ["B1"]
+    assert verdict.verdict == "confirm"
+    assert verdict.gating == []
+    assert verdict.deferred == ["B1"]
+    assert verdict.confirm == [{"id": "B1", "how": "deferred", "source": "deferral"}]
+    assert state["attempts"].get("B1", 0) == 0
+    assert state["to_confirm"] == []
+    assert state["outstanding"] == ["B1"]
+
+
+def test_record_round_should_ask_about_a_deferral_dropped_without_an_answer():
+    """Test a deferral the consolidator removed unanswered still reaches the user.
+
+    Given:
+        Round 1 holding deferral B1 beside gating B2, and round 2 closing both
+        with no batched confirmation between them.
+    When:
+        record_round folds round 2 in.
+    Then:
+        Its verdict should be confirm, not clean, with B1 asked about as a
+        closed removal.
+    """
+    # Arrange
+    state, first = _round(_state(), _deferral(), _escalated("B2", None))
+
+    # Act
+    state, verdict = _round(state, closed=["B1", "B2"])
+
+    # Assert
+    assert first.verdict == "continue"
+    assert verdict.verdict == "confirm"
+    assert [(c["id"], c["how"], c["source"]) for c in verdict.confirm] == [("B1", "closed", "removal")]
+
+
+def test_record_round_should_not_re_ask_about_an_answered_deferral_it_rejected():
+    """Test a declined deferral the next round rejects is not asked about again.
+
+    Given:
+        A confirm round whose only item is deferral B1, the user declining
+        it, and the next round rejecting B1.
+    When:
+        record_round folds that round in.
+    Then:
+        It should return clean with nothing to confirm.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, _ = iterate.record_confirmation(state, confirmed=[], declined=["B1"])
+
+    # Act
+    state, verdict = _round(state, rejected=["B1"])
+
+    # Assert
+    assert verdict.verdict == "clean"
+    assert verdict.confirm == []
+    assert state["to_confirm"] == []
+
+
+def test_record_round_should_gate_a_confirmed_deferral_that_kept_its_escalated_line():
+    """Test the user's confirmation takes effect without the consolidator's line edit.
+
+    Given:
+        A confirm round whose only item is deferral B1, the user confirming
+        it, and the next round holding B1 with both its after-repair line
+        and a Confirmed by user line.
+    When:
+        record_round folds that round in.
+    Then:
+        B1 should gate and not be listed as deferred.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, _ = iterate.record_confirmation(state, confirmed=["B1"], declined=[])
+
+    # Act
+    _, verdict = _round(state, _deferral(confirmed_by_user="1"))
+
+    # Assert
+    assert verdict.gating == ["B1"]
+    assert verdict.deferred == []
+
+
+def test_record_round_should_ask_about_a_confirmed_deferral_the_next_round_closed():
+    """Test a confirmed answer does not excuse the deferral's removal.
+
+    Given:
+        A confirm round whose only item is deferral B1, the user confirming
+        it, and the next round closing B1 with no pending entry.
+    When:
+        record_round folds that round in.
+    Then:
+        Its verdict should be confirm with B1 asked about as a closed
+        removal.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, _ = iterate.record_confirmation(state, confirmed=["B1"], declined=[])
+
+    # Act
+    state, verdict = _round(state, closed=["B1"])
+
+    # Assert
+    assert verdict.verdict == "confirm"
+    assert [(c["id"], c["how"]) for c in state["to_confirm"]] == [("B1", "closed")]
+
+
+def test_record_round_should_not_ask_about_a_deferral_left_open_at_its_tier():
+    """Test a deferral that stays open at its severity is not reported as re-tiered.
+
+    Given:
+        advisory-gates-for-rounds 1, round 1 holding advisory deferral A1, and
+        round 2 holding A1 at the same severity with its after-repair line
+        dropped, so it no longer gates.
+    When:
+        record_round folds round 2 in.
+    Then:
+        A1 should not join the confirmation and should be reported as debt.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"advisory-gates-for-rounds": 1}))
+    state, _ = _round(state, _deferral("A1", severity="advisory"))
+
+    # Act
+    state, verdict = _round(state, _escalated("A1", None, severity="advisory"))
+
+    # Assert
+    assert state["to_confirm"] == []
+    assert verdict.confirm == []
+    assert verdict.debt == ["A1"]
+
+
+def test_record_round_should_gate_a_confirmed_advisory_deferral_past_the_cap():
+    """Test the user's confirmation outranks the advisory-gates cap.
+
+    Given:
+        advisory-gates-for-rounds 1, round 1 holding advisory deferral A1, the
+        user confirming it, and round 2 holding A1 with a Confirmed by user
+        line.
+    When:
+        record_round folds round 2 in.
+    Then:
+        It should continue with A1 gating and not reported as debt.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"advisory-gates-for-rounds": 1}))
+    state, _ = _round(state, _deferral("A1", severity="advisory"))
+    state, _ = iterate.record_confirmation(state, confirmed=["A1"], declined=[])
+
+    # Act
+    _, verdict = _round(
+        state, _escalated("A1", None, severity="advisory", confirmed_by_user="1")
+    )
+
+    # Assert
+    assert (verdict.verdict, verdict.gating, verdict.debt) == ("continue", ["A1"], [])
+
+
+def test_record_round_should_gate_a_confirmed_deferral_the_document_left_a_deferral():
+    """Test the user's confirmation takes effect when the consolidator does not apply it.
+
+    Given:
+        A confirm round whose only item is deferral B1, the user confirming
+        it, and the next round still holding B1 with its after-repair line
+        and no Confirmed by user line.
+    When:
+        record_round folds that round in.
+    Then:
+        B1 should gate, not be listed as deferred or asked about again, and
+        a note should name it.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, _ = iterate.record_confirmation(state, confirmed=["B1"], declined=[])
+
+    # Act
+    _, verdict = _round(state, _deferral())
+
+    # Assert
+    assert (verdict.verdict, verdict.gating, verdict.deferred) == ("continue", ["B1"], [])
+    assert verdict.confirm == []
+    assert any(note.startswith("B1 confirmed by the user") for note in verdict.notes)
+
+
+def test_record_round_should_keep_gating_a_confirmed_deferral_in_later_rounds():
+    """Test an applied confirmation outlasts the round that applied it.
+
+    Given:
+        Deferral B1 confirmed by the user and two later rounds both still
+        holding it with its after-repair line.
+    When:
+        record_round folds the second of them in.
+    Then:
+        B1 should still gate rather than return to the deferrals.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, _ = iterate.record_confirmation(state, confirmed=["B1"], declined=[])
+    state, _ = _round(state, _deferral())
+
+    # Act
+    _, verdict = _round(state, _deferral())
+
+    # Assert
+    assert (verdict.gating, verdict.deferred) == (["B1"], [])
+
+
+def test_record_round_should_not_ask_again_about_a_declined_deferral_left_open():
+    """Test the user's decline takes effect when the consolidator does not apply it.
+
+    Given:
+        A confirm round whose only item is deferral B1, the user declining
+        it, and the next two rounds still holding B1 as a deferral.
+    When:
+        record_round folds each of them in.
+    Then:
+        Neither should list B1 as deferred or ask about it, and the first
+        should name it in a note.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, _ = iterate.record_confirmation(state, confirmed=[], declined=["B1"])
+
+    # Act
+    state, first = _round(state, _deferral())
+    _, second = _round(state, _deferral())
+
+    # Assert
+    for verdict in (first, second):
+        assert (verdict.verdict, verdict.deferred, verdict.confirm) == ("clean", [], [])
+    assert any(note.startswith("B1 declined but still open") for note in first.notes)
+
+
+def test_record_round_should_ask_about_a_confirmed_deferral_demoted_with_its_line():
+    """Test a confirmed deferral re-tiered out of the predicate is asked about.
+
+    Given:
+        Round 1 holding advisory deferral A1, the user confirming it, and
+        round 2 carrying A1 in Tier 3 with a Confirmed by user line and no
+        pending entry.
+    When:
+        record_round folds round 2 in.
+    Then:
+        A1 should join the confirmation as re-tiered.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral("A1", severity="advisory"))
+    state, _ = iterate.record_confirmation(state, confirmed=["A1"], declined=[])
+
+    # Act
+    state, verdict = _round(
+        state, _escalated("A1", None, severity="incidental", confirmed_by_user="1")
+    )
+
+    # Assert
+    assert [(c["id"], c["how"]) for c in state["to_confirm"]] == [("A1", "re-tiered")]
+    assert verdict.verdict == "confirm"
+
+
+def test_answered_deferrals_should_list_answered_ids_the_last_round_deferred_in_answer_order():
+    """Test the answered deferrals keep answer order and ignore other ids.
+
+    Given:
+        A round holding deferrals B1 and B2 and a gating B3.
+    When:
+        answered_deferrals is asked about B3 and B2 confirmed and B1 declined.
+    Then:
+        It should return B2 then B1.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral("B1"), _deferral("B2"), _finding("B3"))
+
+    # Act
+    ids = iterate.answered_deferrals(state, ["B3", "B2"], ["B1"])
+
+    # Assert
+    assert ids == ["B2", "B1"]
+
+
+def test_answered_deferrals_should_be_empty_before_any_round():
+    """Test a state with no round has no answered deferrals.
+
+    Given:
+        A fresh state.
+    When:
+        answered_deferrals is called.
+    Then:
+        It should return an empty list.
+    """
+    # Act & assert
+    assert iterate.answered_deferrals(_state(), ["B1"], []) == []
+
+
+def test_record_round_should_list_a_pending_deferral_once():
+    """Test a deferral the consolidator entered in the ledger is not asked twice.
+
+    Given:
+        A round holding deferral B1 with its deferred Pending confirmation
+        entry.
+    When:
+        record_round is called.
+    Then:
+        The confirm list should hold B1 once, from the ledger.
+    """
+    # Act
+    _, verdict = _round(_state(), _deferral(), pending=[("B1", "deferred")])
+
+    # Assert
+    assert verdict.verdict == "confirm"
+    assert verdict.confirm == [{"id": "B1", "how": "deferred", "source": "pending"}]
+
+
+def test_record_round_should_ask_about_a_deferral_as_deferred_whatever_its_ledger_kind():
+    """Test the tool, not the ledger line, decides a deferral's confirm kind.
+
+    Given:
+        A round holding deferral B1 whose Pending confirmation line the
+        consolidator left as escalated.
+    When:
+        record_round is called.
+    Then:
+        B1's confirm entry should read deferred, and a note should name the
+        disagreement.
+    """
+    # Act
+    _, verdict = _round(_state(), _deferral(), pending=[("B1", "escalated")])
+
+    # Assert
+    assert verdict.confirm == [{"id": "B1", "how": "deferred", "source": "pending"}]
+    assert any(note.startswith("B1 (escalated): the Pending confirmation line does not read") for note in verdict.notes)
+
+
+def test_record_round_should_charge_no_attempt_to_a_deferral_while_others_gate():
+    """Test a deferral consumes no rounds while the loop works on other findings.
+
+    Given:
+        max-attempts-per-finding 2 and three rounds in which deferral B1 stays
+        open beside gating findings, one of which closes each round, so B1
+        would exhaust its attempts in round 3 were it charged.
+    When:
+        record_round folds round 3 in.
+    Then:
+        It should continue with only the other finding gating, B1 deferred,
+        B1 charged no attempt and never sent to the confirmation as a
+        removal.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"max-attempts-per-finding": 2}))
+    state, _ = _round(state, _deferral(), _finding("B2"), _finding("B3"))
+    state, second = _round(state, _deferral(), _finding("B3"), closed=["B2"])
+
+    # Act
+    state, verdict = _round(state, _deferral(), _finding("B4"), closed=["B3"])
+
+    # Assert
+    assert second.verdict == "continue"
+    assert verdict.verdict == "continue"
+    assert verdict.gating == ["B4"]
+    assert verdict.deferred == ["B1"]
+    assert "B1" not in state["attempts"]
+    assert state["to_confirm"] == []
+
+
+def test_record_round_should_not_count_a_deferred_regression():
+    """Test a regression whose evidence is in doubt does not trip the loop.
+
+    Given:
+        regression-floor 1, and rounds 2 and 3 each adding a new finding of
+        origin regression that is a deferral, while B1 still gates.
+    When:
+        record_round folds round 3 in.
+    Then:
+        It should continue rather than stop on regression-trip, the new
+        findings should be new but not regressions, and no revert planned.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"regression-floor": 1, "regression-budget": 1.0, "stall-rounds": 9,
+                                 "max-attempts-per-finding": 9}))
+    state, _ = _round(state, _B1)
+    state, second = _round(state, _B1, _deferral("B2", origin="regression of B1@1 (abc1234)"))
+
+    # Act
+    state, verdict = _round(
+        state,
+        _B1,
+        _deferral("B2", origin="regression of B1@1 (abc1234)"),
+        _deferral("B3", origin="regression of B1@2 (def5678)"),
+    )
+
+    # Assert
+    assert second.verdict == "continue"
+    assert verdict.verdict == "continue"
+    assert state["rounds"][-1]["new"] == ["B3"]
+    assert state["rounds"][-1]["regressions"] == []
+    assert verdict.reverts == []
+    assert verdict.deferred == ["B2", "B3"]
+
+
+def test_record_round_should_gate_a_deferral_the_user_confirmed():
+    """Test a confirmed deferral gates again in the next round.
+
+    Given:
+        A round-1 deferral B1 whose batched confirmation confirmed it.
+    When:
+        Round 2 holds B1 with Confirmed by user in place of its Escalated line.
+    Then:
+        The confirmation should answer continue, and round 2 should continue
+        with B1 gating and nothing deferred.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, outcome = iterate.record_confirmation(state, confirmed=["B1"], declined=[])
+
+    # Act
+    state, verdict = _round(state, _confirmed())
+
+    # Assert
+    assert outcome == "continue"
+    assert verdict.verdict == "continue"
+    assert verdict.gating == ["B1"]
+    assert verdict.deferred == []
+
+
+def test_record_round_should_confirm_the_closure_of_a_confirmed_deferral():
+    """Test a confirmed deferral cannot leave the predicate on a pin.
+
+    Given:
+        A run in which B1 was a deferral, the user confirmed it, and round 2
+        held it gating under Confirmed by user.
+    When:
+        Round 3 closes B1 with nothing else open.
+    Then:
+        It should return confirm, listing B1's closure as a removal, since its
+        artifact never showed the defect and so cannot pin its fix.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, _ = iterate.record_confirmation(state, confirmed=["B1"], declined=[])
+    state, _ = _round(state, _confirmed())
+
+    # Act
+    state, verdict = _round(state, closed=["B1"])
+
+    # Assert
+    assert verdict.verdict == "confirm"
+    assert [(c["id"], c["how"], c["source"]) for c in verdict.confirm] == [("B1", "closed", "removal")]
+
+
+def test_record_round_should_end_clean_once_a_declined_deferral_is_rejected():
+    """Test a declined deferral leaves the run through the rejected ledger.
+
+    Given:
+        A round-1 deferral B1 whose batched confirmation declined it.
+    When:
+        Round 2 records B1 rejected with nothing open.
+    Then:
+        Round 2 should be clean, with no removal to confirm, and the clean
+        finish accepted.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+    state, _ = iterate.record_confirmation(state, confirmed=[], declined=["B1"])
+
+    # Act
+    state, verdict = _round(state, rejected=["B1"])
+
+    # Assert
+    assert verdict.verdict == "clean"
+    assert state["to_confirm"] == []
+    iterate.check_clean_finish(state)
+
+
+@pytest.mark.parametrize("answer", ["confirmed", "declined"])
+def test_record_confirmation_should_continue_on_any_answered_deferral(answer):
+    """Test an answered deferral always needs one more round.
+
+    Given:
+        A confirm round whose only item is deferral B1.
+    When:
+        The user confirms or declines it.
+    Then:
+        It should return continue.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral(), pending=[("B1", "deferred")])
+    answers = {"confirmed": [], "declined": [], answer: ["B1"]}
+
+    # Act
+    _, outcome = iterate.record_confirmation(state, **answers)
+
+    # Assert
+    assert outcome == "continue"
+
+
+def test_check_clean_finish_should_refuse_while_a_deferral_is_unanswered():
+    """Test an unanswered deferral keeps the run from finishing clean.
+
+    Given:
+        A confirm round whose only open item is deferral B1, with no batched
+        confirmation recorded.
+    When:
+        check_clean_finish is called.
+    Then:
+        It should raise, naming B1 as awaiting the batched confirmation.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral())
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="await the batched confirmation: `B1`"):
+        iterate.check_clean_finish(state)
+
+
+@pytest.mark.parametrize("answer", ["confirmed", "declined"])
+def test_check_clean_finish_should_refuse_while_an_answered_deferral_is_open(answer):
+    """Test an answered deferral still open in the last round blocks a clean finish.
+
+    Given:
+        A confirm round whose only item is deferral B1, which the user
+        confirmed or declined, with no round since to apply the answer.
+    When:
+        check_clean_finish is called.
+    Then:
+        It should raise, naming B1 as an open deferral.
+    """
+    # Arrange
+    state, _ = _round(_state(), _deferral(), pending=[("B1", "deferred")])
+    answers = {"confirmed": [], "declined": [], answer: ["B1"]}
+    state, _ = iterate.record_confirmation(state, **answers)
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="deferral is open: `B1`"):
+        iterate.check_clean_finish(state)
+
+
+def test_record_confirmation_should_answer_clean_when_the_deferral_is_not_among_the_answers():
+    """Test only an answered deferral forces another round.
+
+    Given:
+        A confirm round holding a pending close B3 and no deferral.
+    When:
+        The user confirms B3.
+    Then:
+        It should return clean.
+    """
+    # Arrange
+    state, _ = _round(_state(), pending=[("B3", "close")])
+
+    # Act
+    _, outcome = iterate.record_confirmation(state, confirmed=["B3"], declined=[])
+
+    # Assert
+    assert outcome == "clean"
+
+
+def _legacy_round(*, open=None, gating=(), pending=(), verdict="continue", confirm=()):
+    """A loop round 1 summary as a state file written before schema 3 holds it: no ``deferred``."""
+    return {
+        "round": 1,
+        "document": ".sdlc/reviews/issue-#40/review-1.md",
+        "open": open or {},
+        "gating": list(gating),
+        "closed": [],
+        "rejected": [],
+        "pending": list(pending),
+        "loop_round": 1,
+        "head": None,
+        "new": [],
+        "regressions": [],
+        "latent": [],
+        "unrecorded": [],
+        "unassigned_natures": [],
+        "released": [],
+        "closures": [],
+        "elapsed": 0,
+        "tokens_used": None,
+        "verdict": {
+            "verdict": verdict,
+            "condition": None,
+            "detail": "",
+            "gating": list(gating),
+            "debt": [],
+            "confirm": list(confirm),
+            "notes": [],
+            "reverts": [],
+            "latent": [],
+        },
+    }
+
+
+def test_check_clean_finish_should_accept_a_round_recorded_before_deferrals_existed():
+    """Test a state file written before the field still finishes clean.
+
+    Given:
+        A confirm round whose summary has no deferred list and records its
+        escalations as bools, then a full confirmation.
+    When:
+        check_clean_finish is called.
+    Then:
+        It should not raise.
+    """
+    # Arrange
+    state = _state()
+    state["rounds"].append(
+        _legacy_round(
+            pending=[{"id": "B3", "kind": "close"}],
+            verdict="confirm",
+            confirm=[{"id": "B3", "how": "close", "source": "pending"}],
+        )
+    )
+    state["outstanding"] = ["B3"]
+    state, _ = iterate.record_confirmation(state, confirmed=["B3"], declined=[])
+
+    # Act & assert
+    iterate.check_clean_finish(state)
+
+
+def test_record_round_should_charge_an_attempt_to_a_legacy_bool_escalation():
+    """Test a round summary that kept only whether a defect was escalated still gates.
+
+    Given:
+        A legacy round 1 summary holding B1, an unrepaired escalated defect,
+        whose escalation is recorded as a bool.
+    When:
+        Round 2 holds B1 the same way.
+    Then:
+        B1 should gate and be charged an attempt, as before the change.
+    """
+    # Arrange
+    state = _state()
+    state["rounds"].append(
+        _legacy_round(
+            open={
+                "B1": {
+                    "severity": "blocking",
+                    "basis": "defect",
+                    "escalated": True,
+                    "title": "Finding B1",
+                    "reference": "`src/mod.py:1`",
+                    "origin": None,
+                    "nature": "unassigned",
+                    "subsystem": None,
+                }
+            },
+            gating=["B1"],
+        )
+    )
+
+    # Act
+    state, verdict = _round(state, _escalated("B1", _UNREPAIRED))
+
+    # Assert
+    assert verdict.gating == ["B1"]
+    assert state["attempts"]["B1"] == 1
+
+
+_DEFERRALS = st.lists(
+    st.tuples(
+        st.sampled_from(["blocking", "advisory"]),
+        st.sampled_from([_AFTER_REPAIR, "artifact not found after repair — tests/test_gone.py"]),
+    ),
+    min_size=1,
+    max_size=4,
+)
+
+
+@settings(max_examples=50, deadline=None)
+@given(deferrals=_DEFERRALS, incidental=st.integers(min_value=0, max_value=2), loop_round=st.integers(1, 3))
+def test_record_round_should_never_report_clean_while_a_deferral_is_open(deferrals, incidental, loop_round):
+    """Test a deferral is never clean on its own.
+
+    Given:
+        Any round, at loop round 1 to 3, whose open findings are one or more
+        blocking or advisory deferrals with either after-repair reason, plus
+        any number of incidental findings.
+    When:
+        record_round is called.
+    Then:
+        It should return confirm, nothing should gate, and every deferral
+        should be both deferred and in the confirm list.
+    """
+    # Arrange
+    state = _state()
+    for number in range(1, loop_round):
+        state, _ = _round(state, _finding(f"I{90 + number}", "incidental"))
+    findings = [
+        _escalated(("B" if severity == "blocking" else "A") + str(index + 1), reason, severity=severity)
+        for index, (severity, reason) in enumerate(deferrals)
+    ] + [_finding(f"I{index + 1}", "incidental") for index in range(incidental)]
+    ids = [f.id for f in findings if f.severity != "incidental"]
+
+    # Act
+    _, verdict = _round(state, *findings)
+
+    # Assert
+    assert verdict.verdict == "confirm"
+    assert verdict.gating == []
+    assert verdict.deferred == ids
+    assert {c["id"] for c in verdict.confirm} == set(ids)
