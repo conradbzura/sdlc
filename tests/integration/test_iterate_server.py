@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from sdlc import pr_state
+from sdlc import pr_state, server
 from sdlc.pr_state import GhUnavailable
 from sdlc.server import Refusal
 from sdlc.server import (
@@ -631,9 +631,9 @@ def scratch(tmp_path_factory, mocker):
     return directory
 
 
-async def _frozen_after_round_1(root, *findings):
+async def _frozen_after_round_1(root, *findings, control_round=False):
     """Gate, record round 1 with ``findings`` and freeze; return the round's path."""
-    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_gate(40, approved_files=["src/**"], control_round=control_round)
     path = _write_attributed_round(root, 1, *findings)
     await sdlc_iterate_round(40, path)
     await sdlc_iterate_freeze(40)
@@ -672,7 +672,7 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
 
     # Assert
     data = json.loads(LEDGER.read_text())
-    assert data["schema"] == 3 and data["producer"].startswith("sdlc ")
+    assert data["schema"] == 4 and data["producer"].startswith("sdlc ")
     assert data["baseline"]["findings"] == ["B1"]
     assert data["baseline"]["reviewers_per_role"] == 2
     assert data["baseline"]["under_powered"] is False
@@ -1847,3 +1847,436 @@ async def test_sdlc_iterate_churn_should_escalate_a_confirmed_deferral(git_repo)
     state = load_state()
     assert result.startswith("ESCALATE (churn)")
     assert [(c["finding"], c["admitted"]) for c in state["churn"]] == [("B2", False)]
+
+
+# ---------------------------------------------------------------------------
+# The control round
+# ---------------------------------------------------------------------------
+
+
+def _control_round(root, round, *findings, dirty=False, head=None, composition=True):
+    """Write round ``round`` with metadata recording its head and ``worktree_dirty``; return its path."""
+    path = _write_attributed_round(root, round, *findings, head=head)
+    if not composition:
+        document = root / path
+        document.write_text(
+            "\n".join(line for line in document.read_text().splitlines() if not line.startswith("Composition:"))
+        )
+    meta = root / pr_state.metadata_path(path)
+    meta.write_text(json.dumps(dict(json.loads(meta.read_text()), worktree_dirty=dirty)))
+    return path
+
+
+_LATENT = {"basis": "criterion — \"x\" — y", "origin": "latent"}
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_record_a_control_round_over_unchanged_code(git_repo):
+    """Test a control round over round 1's HEAD, unchanged and clean, is recorded but not counted.
+
+    Given:
+        A frozen run after round 1, and a round 2 at the same HEAD with a
+        clean tree, carrying B1 and raising a latent advisory.
+    When:
+        sdlc_iterate_round is called with control=True.
+    Then:
+        It should answer control with step 7 next, print the Noise floor
+        line, keep the loop at round 1, and write the noise floor with the
+        round's head into the ledger.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}), control_round=True)
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}), ("A3", _LATENT))
+
+    # Act
+    result = await sdlc_iterate_round(40, path, control=True)
+
+    # Assert
+    lines = result.splitlines()
+    head = _git(git_repo, "rev-parse", "HEAD")
+    state = load_state()
+    floor = json.loads(LEDGER.read_text())["noise_floor"]
+    assert lines[0].startswith("control — next: step 7: ")
+    assert any(
+        line.startswith("Noise floor: new advisory criterion 1;") and "2 reviewer(s) per role across general-purpose" in line
+        for line in lines
+    )
+    assert [r["loop_round"] for r in state["rounds"]] == [1, 1]
+    assert state["rounds"][-1]["control"] is True
+    assert floor["new"]["advisory"]["criterion"] == 1
+    assert (floor["document"], floor["head"]) == (path, head)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_refuse_a_control_round_after_a_remediation(git_repo):
+    """Test a round whose head moved since round 1 is not a control round.
+
+    Given:
+        A frozen run after round 1, a checked remediation commit, and a
+        clean round 2 at the new HEAD.
+    When:
+        sdlc_iterate_round is called with control=True.
+    Then:
+        It should refuse as not-a-control-round, which escalates, naming the
+        moved head and the remediation commit, and record nothing.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}), control_round=True)
+    sha = _remediate(git_repo, "def run():\n    return 2\n")
+    await sdlc_iterate_check(40, sha)
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}))
+
+    # Act
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_round(40, path, control=True)
+
+    # Assert
+    assert refused.value.code == "not-a-control-round"
+    assert refused.value.code in Refusal.ESCALATES
+    assert "is not the previous round's" in str(refused.value)
+    assert "a remediation commit was recorded since the previous round" in str(refused.value)
+    assert len(load_state()["rounds"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_refuse_a_control_round_over_a_dirty_tree(git_repo):
+    """Test a round reviewed over a dirty tree is not a control round.
+
+    Given:
+        A frozen run after round 1, and a round 2 at the same HEAD whose
+        metadata records a dirty tree.
+    When:
+        sdlc_iterate_round is called with control=True.
+    Then:
+        It should refuse as not-a-control-round, saying the tree was dirty.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}), control_round=True)
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}), dirty=True)
+
+    # Act
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_round(40, path, control=True)
+
+    # Assert
+    assert refused.value.code == "not-a-control-round"
+    assert "its tree was dirty" in str(refused.value)
+    assert len(load_state()["rounds"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_refuse_a_control_round_after_a_checked_commit_was_reset_away(git_repo):
+    """Test an unchanged head does not hide a remediation recorded since round 1.
+
+    Given:
+        A frozen run after round 1, a remediation commit that was checked and
+        then reset away, and a clean round 2 at round 1's HEAD.
+    When:
+        sdlc_iterate_round is called with control=True.
+    Then:
+        It should refuse as not-a-control-round, naming the remediation
+        commit only.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}), control_round=True)
+    before = _git(git_repo, "rev-parse", "HEAD")
+    sha = _remediate(git_repo, "def run():\n    return 2\n")
+    await sdlc_iterate_check(40, sha)
+    _git(git_repo, "reset", "--hard", before)
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}))
+
+    # Act
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_round(40, path, control=True)
+
+    # Assert
+    message = str(refused.value)
+    assert refused.value.code == "not-a-control-round"
+    assert "a remediation commit was recorded since the previous round" in message
+    assert "is not the previous round's" not in message
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_refuse_a_control_round_the_gate_did_not_approve(git_repo):
+    """Test control=True is refused on a run whose gate declined the control round.
+
+    Given:
+        A frozen run whose gate declined the control round, and a clean
+        round 2 at round 1's HEAD.
+    When:
+        sdlc_iterate_round is called with control=True.
+    Then:
+        It should refuse as not-a-control-round, saying the gate did not
+        approve it, and record nothing.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}))
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}))
+
+    # Act
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_round(40, path, control=True)
+
+    # Assert
+    assert refused.value.code == "not-a-control-round"
+    assert "the gate did not approve a control round" in str(refused.value)
+    assert len(load_state()["rounds"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_refuse_a_due_control_round_recorded_without_control(git_repo):
+    """Test the approved control round cannot be counted by omitting control=True.
+
+    Given:
+        A frozen run whose gate approved the control round, after round 1,
+        and a clean round 2 at round 1's HEAD.
+    When:
+        sdlc_iterate_round is called without control=True.
+    Then:
+        It should refuse as invalid-arguments, a retryable code, naming the
+        call with control=True, and leave the state unchanged.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}), control_round=True)
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}))
+    before = load_state()
+
+    # Act
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_round(40, path)
+
+    # Assert
+    assert refused.value.code == "invalid-arguments"
+    assert refused.value.code not in Refusal.ESCALATES
+    assert "control=True" in refused.value.next_call
+    assert load_state() == before
+
+
+async def _confirmed_after_round_1(root):
+    """Gate approving the control round, record a round 1 that returns confirm, freeze and decline its removal."""
+    await sdlc_iterate_gate(40, approved_files=["src/**"], control_round=True)
+    path = _write_attributed_round(root, 1)
+    with (root / path).open("a") as document:
+        document.write("\n## Pending confirmation\n\n- `B1` — close — fixed.\n")
+    first = await sdlc_iterate_round(40, path)
+    assert first.startswith("confirm")
+    await sdlc_iterate_freeze(40)
+    assert await sdlc_iterate_record(40, event="confirm", declined=["B1"]) == "continue"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_count_the_confirmation_round_after_a_round_1_confirm(git_repo):
+    """Test the round applying round 1's confirmation answers is counted, not refused.
+
+    Given:
+        A frozen run whose gate approved the control round, whose round 1
+        returned confirm and whose batched confirmation declined B1, and a
+        clean round 2 at round 1's HEAD.
+    When:
+        sdlc_iterate_round is called without control=True.
+    Then:
+        It should record round 2 as counted loop round 2, with no refusal.
+    """
+    # Arrange
+    await _confirmed_after_round_1(git_repo)
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}))
+
+    # Act
+    await sdlc_iterate_round(40, path)
+
+    # Assert
+    state = load_state()
+    assert len(state["rounds"]) == 2
+    assert not state["rounds"][-1].get("control")
+    assert state["rounds"][-1]["loop_round"] == 2
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_refuse_a_control_round_after_a_round_1_confirm(git_repo):
+    """Test control=True is refused when round 1 did not return continue.
+
+    Given:
+        A frozen run whose gate approved the control round, whose round 1
+        returned confirm and whose batched confirmation declined B1, and a
+        clean round 2 at round 1's HEAD.
+    When:
+        sdlc_iterate_round is called with control=True.
+    Then:
+        It should refuse as not-a-control-round, naming round 1's verdict.
+    """
+    # Arrange
+    await _confirmed_after_round_1(git_repo)
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}))
+
+    # Act
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_round(40, path, control=True)
+
+    # Assert
+    assert refused.value.code == "not-a-control-round"
+    assert "round 1 did not return `continue` (it returned `confirm`)" in str(refused.value)
+
+
+async def _continued_after_round_1(root):
+    """Gate approving the control round, record a round 1 holding B1 that returns continue, and freeze."""
+    await _frozen_after_round_1(root, ("B1", {"origin": "baseline"}), control_round=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arrange", "expected"),
+    [(_continued_after_round_1, "approved, due"), (_confirmed_after_round_1, "approved, not due")],
+    ids=["after-continue", "after-confirm"],
+)
+async def test_render_state_should_show_the_control_round_due_only_when_the_tool_would_take_it(
+    git_repo, arrange, expected
+):
+    """Test the state line shows the control round due by the tool's own condition.
+
+    Given:
+        A frozen run whose gate approved the control round, whose round 1
+        returned continue or returned confirm.
+    When:
+        The run's state is rendered.
+    Then:
+        The Control round line should read due after a continue and not
+        due after a confirm.
+    """
+    # Arrange
+    await arrange(git_repo)
+
+    # Act
+    rendered = server._render_state(load_state())
+
+    # Assert
+    assert re.search(rf"^Control round: {expected}$", rendered, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_count_a_refused_control_round_once_the_gate_turns_it_off(git_repo):
+    """Test the named recovery from not-a-control-round records the round as counted.
+
+    Given:
+        A frozen run whose gate approved the control round, a checked
+        remediation commit after round 1, and a clean round 2 at the new
+        HEAD refused with control=True.
+    When:
+        The gate turns the control round off and sdlc_iterate_round records
+        the same round without control=True.
+    Then:
+        The refusal should name the gate call, and round 2 should be
+        recorded as counted loop round 2.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}), control_round=True)
+    sha = _remediate(git_repo, "def run():\n    return 2\n")
+    await sdlc_iterate_check(40, sha)
+    path = _control_round(git_repo, 2, ("B1", {"origin": "baseline"}))
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_round(40, path, control=True)
+
+    # Act
+    await sdlc_iterate_gate(40, control_round=False)
+    await sdlc_iterate_round(40, path)
+
+    # Assert
+    state = load_state()
+    assert "sdlc_iterate_gate(40, control_round=False)" in refused.value.next_call
+    assert [(r.get("control", False), r["loop_round"]) for r in state["rounds"]] == [(False, 1), (False, 2)]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_say_a_floor_of_unreadable_composition_calibrates_nothing(git_repo):
+    """Test a control round whose Composition line cannot be read says its floor is unusable.
+
+    Given:
+        A frozen run whose gate approved the control round, and a control
+        round 2 raising a latent advisory whose document has no Composition
+        line, then a round 3 raising another latent advisory.
+    When:
+        sdlc_iterate_round records the control round, then round 3.
+    Then:
+        The Noise floor line and a Note should say the floor calibrates no
+        later round, and round 3's Recall line and ledger round should carry
+        no noise mark.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}), control_round=True)
+    control = _control_round(
+        git_repo, 2, ("B1", {"origin": "baseline"}), ("A3", _LATENT), composition=False
+    )
+    later = _write_attributed_round(git_repo, 3, ("B1", {"origin": "baseline"}), ("A3", _LATENT), ("A4", _LATENT))
+
+    # Act
+    measured = await sdlc_iterate_round(40, control, control=True)
+    result = await sdlc_iterate_round(40, later)
+
+    # Assert
+    lines = measured.splitlines()
+    floor = next(line for line in lines if line.startswith("Noise floor: "))
+    recall = next(line for line in result.splitlines() if line.startswith("Recall: "))
+    assert "composition unreadable: the floor calibrates no later round" in floor
+    assert "None reviewer(s)" not in floor
+    assert any(line.startswith("Note: the control round's Composition line cannot be read") for line in lines)
+    assert "noise" not in recall
+    assert json.loads(LEDGER.read_text())["rounds"][-1]["noise"] is None
+
+
+@pytest.mark.parametrize(
+    ("latents", "mark"),
+    [(1, "within noise"), (2, "above noise")],
+)
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_mark_the_recall_line_against_the_noise_floor(git_repo, latents, mark):
+    """Test a later round's Recall line says where its new latents sit against the floor.
+
+    Given:
+        A control round that raised one latent advisory criterion finding,
+        then round 2, of the same composition, raising one or two more.
+    When:
+        sdlc_iterate_round records round 2.
+    Then:
+        Its Recall line should end with within noise or above noise, and the
+        ledger round should carry the same mark.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}), control_round=True)
+    await sdlc_iterate_round(
+        40, _control_round(git_repo, 2, ("B1", {"origin": "baseline"}), ("A3", _LATENT)), control=True
+    )
+    new = [(f"A{4 + i}", _LATENT) for i in range(latents)]
+    path = _write_attributed_round(git_repo, 3, ("B1", {"origin": "baseline"}), ("A3", _LATENT), *new)
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    recall = next(line for line in result.splitlines() if line.startswith("Recall: "))
+    assert recall.endswith(f" — {mark} (against the control round's floor)")
+    assert json.loads(LEDGER.read_text())["rounds"][-1]["noise"] == mark
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_say_nothing_about_noise_without_a_control_round(git_repo):
+    """Test a run with no floor reports recall without a noise mark.
+
+    Given:
+        A frozen run after round 1 and a round 2 raising a latent advisory,
+        with no control round.
+    When:
+        sdlc_iterate_round records round 2.
+    Then:
+        Its Recall line should not mention noise, and the ledger should have
+        no noise floor.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {"origin": "baseline"}))
+    path = _write_attributed_round(git_repo, 2, ("B1", {"origin": "baseline"}), ("A3", _LATENT))
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    recall = next(line for line in result.splitlines() if line.startswith("Recall: "))
+    assert "noise" not in recall
+    assert "noise_floor" not in json.loads(LEDGER.read_text())

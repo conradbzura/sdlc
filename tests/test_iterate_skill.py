@@ -409,6 +409,7 @@ def test_iterate_skill_should_freeze_the_judge_before_any_remediation():
         "`sdlc_iterate_check` or `sdlc_iterate_round` returns `ESCALATE`",
         "`sdlc_iterate_round` returns `stop: <condition>`;",
         "`sdlc_iterate_record(event=\"stage\")` returns `escalate`",
+        "`Refused (verify-target)`, `Refused (unsealed-round)` or `Refused (not-a-control-round)`: the cause is the round on disk, or a `control=True` the run does not allow",
     ],
 )
 def test_iterate_skill_should_list_each_escalation_trigger(trigger):
@@ -1835,3 +1836,220 @@ def test_iterate_skill_should_exempt_a_confirmed_deferral_from_the_pin_line():
 
     # Act & assert
     assert "for a `defect` not carrying `**Confirmed by user:**`, its `Pin:` line" in item
+
+
+# ---------------------------------------------------------------------------
+# The control round
+# ---------------------------------------------------------------------------
+
+
+def test_iterate_skill_should_offer_the_control_round_at_the_gate():
+    """Test the gate presents the control round as part of the budget.
+
+    Given:
+        The implement step's up-front gate.
+    When:
+        It is read.
+    Then:
+        It should offer the control round directly under the iteration
+        budget, as part of it, stating that it spends wall clock and tokens
+        but not max-rounds, defaulting to the config, and pass the answer to
+        sdlc_iterate_gate as control_round.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+    items = [line for line in step.splitlines() if line.startswith("- the **")]
+
+    # Act
+    item = _line(step, "- the **control round**")
+
+    # Assert
+    assert items.index(item) == items.index(_line(step, "- the **iteration budget**")) + 1
+    assert "part of the budget" in item
+    assert "not `max-rounds`" in item
+    assert "`control-round` in `Iterate caps`" in item
+    assert "control_round=…)" in step
+
+
+def test_iterate_skill_should_run_the_control_round_after_the_freeze_and_before_remediation():
+    """Test step 6 runs the control round over the same HEAD and records it as one.
+
+    Given:
+        Step 6, round 1's review and freeze.
+    When:
+        Its control-round paragraph is read.
+    Then:
+        It should run a verify review with round 1's roles and reviewers per
+        role over the same HEAD before any remediation, record it with
+        control=True, and say it is recorded but not counted.
+    """
+    # Arrange
+    step = _section(_text(), "### 6. Round 1: review and freeze")
+
+    # Act
+    paragraph = _line(step, "**Control round.**")
+
+    # Assert
+    assert "before any remediation" in paragraph
+    assert "sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True)" in paragraph
+    assert "round 1's roles and the same `Reviewers per role`" in paragraph
+    assert "over the same HEAD" in paragraph
+    assert 'sdlc_iterate_round(<N>, "<its path>", control=True)' in paragraph
+    assert "recorded but not counted" in paragraph
+    assert step.index("sdlc_iterate_freeze") < step.index("**Control round.**")
+
+
+def test_iterate_skill_should_route_the_control_round_from_step_6s_verdict_map():
+    """Test step 6's verdict map reaches the control round and its own verdict.
+
+    Given:
+        Step 6's list of first-line verdicts.
+    When:
+        Its continue and control entries are read.
+    Then:
+        The continue entry should name the control round, and a control entry
+        should lead to step 7, remediate its Gating: line, and say where to go
+        with none.
+    """
+    # Arrange
+    step = _section(_text(), "### 6. Round 1: review and freeze")
+
+    # Act
+    proceed = _line(step, "- `continue` →")
+    control = _line(step, "- `control` →")
+
+    # Assert
+    assert "**Control round**" in proceed
+    assert "step 7" in control
+    assert "remediate its `Gating:` line" in control
+    assert "item 4" in control
+
+
+def test_iterate_skill_should_resume_into_the_control_round_only_when_the_state_shows_it_due():
+    """Test step 1's resume map keys the control round on the state's due marker.
+
+    Given:
+        Step 1's map from resume steps to stages.
+    When:
+        Its review entry is read.
+    Then:
+        It should send the resume to the control round only when the state
+        shows it due and the escalation was not not-a-control-round.
+    """
+    # Arrange
+    step = _section(_text(), "### 1. Start or resume")
+
+    # Act
+    resume = _line(step, "Resume steps map to stages:")
+
+    # Assert
+    assert "step 6's **Control round** when the state shows it `due`" in resume
+    assert "not `not-a-control-round`" in resume
+
+
+def test_iterate_skill_should_name_the_recovery_from_a_not_a_control_round_escalation():
+    """Test the escalation names the user's two ways out of not-a-control-round.
+
+    Given:
+        The Escalation section's list of escalating refusals.
+    When:
+        Its not-a-control-round entry is read.
+    Then:
+        It should name turning the control round off at the gate and recording
+        the round as a counted one, or re-running the control review.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act
+    entry = _line(section, "- `Refused (verify-target)`")
+
+    # Assert
+    assert "sdlc_iterate_gate(<N>, control_round=False)" in entry
+    assert "without `control=True`" in entry
+    assert "re-run the control review" in entry
+
+
+def test_iterate_skill_should_label_a_control_round_removal_at_the_batched_confirmation():
+    """Test step 8 says a control-round removal was made on unchanged code.
+
+    Given:
+        Step 8, the batched confirmation.
+    When:
+        It is read.
+    Then:
+        It should tell the agent to say a control round removal was made on
+        unchanged code.
+    """
+    # Act
+    step = _section(_text(), "### 8. Batched confirmation")
+
+    # Assert
+    assert "`control round` removal was made on unchanged code" in step
+
+
+def test_iterate_skill_should_state_the_noise_calibrated_stall_rule():
+    """Test step 7 says how a noise floor changes what counts as progress.
+
+    Given:
+        Step 7's statement of the caps the round tool enforces.
+    When:
+        It is read.
+    Then:
+        It should say that with a noise floor only a pin close or more
+        closures than its close flips count.
+    """
+    # Act
+    caps = _line(_section(_text(), "### 7. Remediation rounds"), "The round tool enforces the caps")
+
+    # Assert
+    for token in ("`stall-rounds`", "noise floor", "pin", "`close` flips"):
+        assert token in caps
+
+
+def test_iterate_skill_should_report_the_noise_marks_in_the_summary():
+    """Test the summary reports each round's latents against the floor.
+
+    Given:
+        Step 10, the summary.
+    When:
+        It is read.
+    Then:
+        It should report each round's recorded noise mark, within noise or
+        above noise, and the ledger's noise floor.
+    """
+    # Act
+    summary = _section(_text(), "### 10. Summary")
+
+    # Assert
+    for token in ("`noise`", "`within noise`", "`above noise`", "`noise_floor`"):
+        assert token in summary
+
+
+@pytest.mark.parametrize(
+    ("paragraph", "tokens"),
+    [
+        ("**Control round.**", ("`control=True`", "`not-a-control-round`", "recorded but not counted", "**noise floor**")),
+        ("- `latent-release-from-round`", ("control round",)),
+        ("- `control-round`", ("control round",)),
+        ("**Attribution.**", ("`latent-release-from-round`",)),
+        ("**The ledger.**", ("`control`", "`noise_floor`", "`within noise`", "`above noise`")),
+    ],
+    ids=["control-round", "release-cap", "control-cap", "attribution", "ledger"],
+)
+def test_agents_md_should_describe_the_control_round_and_the_calibration(paragraph, tokens):
+    """Test AGENTS.md states the control round under Caps, Attribution and The ledger.
+
+    Given:
+        AGENTS.md, the canonical statement of pipeline behaviour.
+    When:
+        The paragraph or caps entry is read.
+    Then:
+        It should carry each of the rule's tokens.
+    """
+    # Act
+    text = _line(AGENTS.read_text(), paragraph)
+
+    # Assert
+    for token in tokens:
+        assert token in text

@@ -3983,7 +3983,75 @@ async def test_sdlc_iterate_gate_should_start_an_uncapped_run_on_a_yes():
         "tokens": None,
         "uncapped": True,
         "token_counts": False,
+        "control-round": False,
     }
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_default_the_control_round_to_the_config():
+    """Test the gate offers the control round as the config's default.
+
+    Given:
+        A `.sdlc/config.json` whose iterate.control-round is true.
+    When:
+        sdlc_iterate_gate is called without control_round.
+    Then:
+        It should record the control round as approved and say so.
+    """
+    # Arrange
+    _with_iterate_config(**{"control-round": True})
+
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    assert load_state()["budget"]["control-round"] is True
+    assert re.search(r"^Control round: approved, not due$", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_record_the_users_control_round_answer():
+    """Test the user's answer at the gate beats the config's default.
+
+    Given:
+        A `.sdlc/config.json` whose iterate.control-round is true.
+    When:
+        sdlc_iterate_gate is called with control_round=False.
+    Then:
+        It should record the control round as not approved and say so.
+    """
+    # Arrange
+    _with_iterate_config(**{"control-round": True})
+
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"], control_round=False)
+
+    # Assert
+    assert load_state()["budget"]["control-round"] is False
+    assert re.search(r"^Control round: not approved$", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_amend_the_control_round_at_a_resume():
+    """Test a re-approval may change the control-round answer alone.
+
+    Given:
+        A gated run that declined the control round.
+    When:
+        sdlc_iterate_gate is called again with control_round=True only.
+    Then:
+        It should approve the control round and keep the approved file set.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    await sdlc_iterate_gate(40, control_round=True)
+
+    # Assert
+    state = load_state()
+    assert state["budget"]["control-round"] is True
+    assert state["approved_files"] == ["src/**"]
 
 
 @pytest.mark.asyncio
@@ -4219,6 +4287,32 @@ async def test_sdlc_iterate_round_should_continue_while_a_finding_gates(tmp_path
     assert rest == ["Gating: B1"]
     assert len(state["rounds"]) == 1
     assert state["tokens_used"] == 1_234
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_name_the_approved_control_round_after_round_1(tmp_path):
+    """Test round 1's continue leads to the control round when the gate approved one.
+
+    Given:
+        A gate that approved the control round, and a round-1 document with
+        a blocking finding.
+    When:
+        sdlc_iterate_round records round 1.
+    Then:
+        Its continue should name step 6's control round, with control=True,
+        rather than step 7.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], control_round=True)
+    path = write_round(tmp_path, round=1)
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    first = result.splitlines()[0]
+    assert first.startswith("continue — next: step 6: the approved control round")
+    assert "control=True" in first
 
 
 @pytest.mark.asyncio
@@ -5060,6 +5154,23 @@ class TestRefusal:
             "Correct the call and retry once; a second refusal is reported, not retried.",
         ]
 
+    def test___init___should_accept_not_a_control_round_as_an_escalating_code(self):
+        """Test the not-a-control-round refusal escalates rather than retries.
+
+        Given:
+            The refusal codes.
+        When:
+            A not-a-control-round refusal is built.
+        Then:
+            Its code should be known and in ESCALATES.
+        """
+        # Act
+        refusal = server.Refusal("not-a-control-round", "x", "y", "z")
+
+        # Assert
+        assert refusal.code in server.Refusal.CODES
+        assert refusal.code in server.Refusal.ESCALATES
+
     @settings(max_examples=60)
     @given(st.text(min_size=0, max_size=4_000), st.text(min_size=1, max_size=200).filter(lambda s: "\n" not in s))
     def test_render_should_stay_within_the_limit(self, governs, subject):
@@ -5315,7 +5426,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
         tools/list is dumped as compact JSON.
     Then:
         Every description should be at most 1,200 characters, averaging at
-        most 400, and the whole listing at most 20,000 characters.
+        most 400, and the whole listing at most 20,250 characters.
     """
     # Act
     tools = await _listing()
@@ -5324,7 +5435,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
     sizes = {t["name"]: len(t["description"]) for t in tools}
     assert max(sizes.values()) <= 1_200, sizes
     assert sum(sizes.values()) / len(sizes) <= 400, sizes
-    assert len(json.dumps(tools, separators=(",", ":"))) <= 20_000
+    assert len(json.dumps(tools, separators=(",", ":"))) <= 20_250
 
 
 @pytest.mark.asyncio
