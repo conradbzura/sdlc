@@ -34,14 +34,13 @@ import ast
 import copy
 import hashlib
 import json
-import os
 import re
-import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
 
 from sdlc import attribution, guides, pr_state
+from sdlc.dispatch_record import write_json
 
 STATE_ROOT = Path(".sdlc/iterate")
 
@@ -208,26 +207,6 @@ def save(path: Path, state: dict) -> None:
     if not ignore.is_file():
         ignore.write_text("*\n")
     write_json(path, state, prefix=".state.")
-
-
-def write_json(path: Path, data: dict, *, prefix: str) -> None:
-    """Write ``data`` to ``path`` as JSON atomically, creating its directory.
-
-    The JSON goes to a temporary file named ``<prefix>*.json`` beside
-    ``path`` and replaces it only once written, so an interrupted write
-    leaves the old file. On any failure — an unserialisable value raises
-    ``TypeError`` — the temporary file is removed and the error re-raised.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=".json")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
 
 
 def new_state(

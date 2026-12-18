@@ -336,10 +336,11 @@ def parse_round(document: str, issue_number: int, review: int) -> pr_state.Revie
     """Return a round document of review ``review`` parsed, or ``None`` when it cannot be read.
 
     A missing or unreadable file, or a document the parser rejects, is
-    ``None`` rather than an error.
+    ``None`` rather than an error. An unsealed phased round is read like any
+    other: the ledger records a round, it does not consume one.
     """
     try:
-        return pr_state.parse_review_document(document, issue_number, review)
+        return pr_state.parse_review_document(document, issue_number, review, sealed=False)
     except (OSError, ValueError):
         return None
 

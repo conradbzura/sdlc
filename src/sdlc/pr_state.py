@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
-from sdlc import guides
+from sdlc import dispatch_record, guides
 
 
 class GhUnavailable(Exception):
@@ -181,6 +181,10 @@ class ReviewFinding:
     nature: str = NATURE_UNASSIGNED
     anchor: str | None = None
     anchor_commit: str | None = None
+    # The role stems the heading's attribution names (`— general-purpose
+    # (3/3 reviewers), python (1/3)`), which a re-review routes the finding
+    # by; empty when the heading carries no readable attribution.
+    roles: tuple[str, ...] = ()
 
 
 def basis_may_gate(basis: str, *, iterate: bool, rule_gates: bool = True) -> bool:
@@ -648,19 +652,13 @@ def _fenced(lines: list[str]) -> list[bool]:
     return _fence_scan(lines)[0]
 
 
-# Where every review document lives, relative to the working directory. Named
-# once: `reviews_dir` builds the issue-keyed case from it, and
-# `render_findings` refuses a path that resolves outside it.
-_REVIEWS_ROOT = Path(".sdlc/reviews")
-
-
 def reviews_dir(issue_number: int) -> Path:
     """Return the review-document directory for ``issue_number``.
 
     Mirrors the cwd-relative convention `sdlc_review` writes to:
     ``.sdlc/reviews/issue-#<N>``.
     """
-    return _REVIEWS_ROOT / f"issue-#{issue_number}"
+    return dispatch_record.REVIEWS_ROOT / f"issue-#{issue_number}"
 
 
 def iterations(
@@ -743,6 +741,11 @@ def read_metadata(path: str | Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def write_metadata(path: str | Path, metadata: dict) -> None:
+    """Write the reviewed-state metadata at ``path`` atomically, the counterpart of `read_metadata`."""
+    dispatch_record.write_json(Path(path), metadata, prefix=".meta.")
+
+
 def round_path(directory: Path, iteration: int, round: int) -> Path:
     """Return the document path for ``round`` of review ``iteration``.
 
@@ -818,14 +821,15 @@ def _parse_finding_block(
         # A blocking heading reads `<title> **(BLOCKING)** — <attribution>`, so
         # splitting on the marker has already dropped the attribution. Splitting
         # again on ` — ` would eat the title itself wherever it contains one.
-        title = title.split(_BLOCKING_MARKER, 1)[0]
+        title, attribution = title.split(_BLOCKING_MARKER, 1)
+        attribution = attribution.strip().removeprefix("—")
     else:
         # An advisory or incidental heading reads `<title> — <attribution>`;
         # neither carries a marker, so both take this path. Split on the LAST
         # separator so only the attribution goes: titles legitimately contain
         # ` — `, and a leftmost split silently truncates them, which then gets
         # written back to the document on the next in-place re-review.
-        title = title.rsplit(" — ", 1)[0]
+        title, _, attribution = title.rpartition(" — ") if " — " in title else (title, "", "")
     title = title.strip()
 
     reference = _extract_field(body, "Reference") or ""
@@ -859,7 +863,31 @@ def _parse_finding_block(
         nature=nature,
         anchor=anchor,
         anchor_commit=anchor_commit,
+        roles=_parse_roles(attribution),
     )
+
+
+_PARENTHESISED = re.compile(r"\([^()]*\)")
+_ROLE_STEM = re.compile(r"[A-Za-z0-9][\w.-]*")
+
+
+def _parse_roles(attribution: str) -> tuple[str, ...]:
+    """Return the role stems a finding heading's attribution names, in order.
+
+    The attribution reads `<role> (<agreement>), <role> (<agreement>)`; the
+    parenthesised agreement may itself hold commas, so it is removed before
+    the list is split. An attribution with any non-empty segment that is not
+    a stem is unreadable and returns ``()``: a partly read attribution would
+    drop a role, and seeded routing sends an unreadable one to every
+    reviewer rather than to too few.
+    """
+    text = attribution
+    while (stripped := _PARENTHESISED.sub("", text)) != text:
+        text = stripped
+    stems = [stem for part in text.split(",") if (stem := part.strip().strip("`"))]
+    if not all(_ROLE_STEM.fullmatch(stem) for stem in stems):
+        return ()
+    return tuple(dict.fromkeys(stems))
 
 
 def _parse_subsystem(value: str | None) -> str | None:
@@ -1062,9 +1090,15 @@ def parse_composition_roles(path: str | Path) -> list[str]:
 
 
 def parse_review_document(
-    path: str | Path, issue_number: int, iteration: int
+    path: str | Path, issue_number: int, iteration: int, *, sealed: bool = True
 ) -> ReviewFindings:
     """Parse a local review markdown document into a ``ReviewFindings``.
+
+    ``sealed`` (the default) refuses a phased round whose header carries no
+    finalized token, with `dispatch_record.UnsealedRound` (a ``ValueError``);
+    pass ``sealed=False`` to read a document without consuming it. A
+    document no live dispatch record names, and whose metadata records no
+    round token, parses as it did before rounds were phased.
 
     Splits the document on its severity-tier sections (``## Tier 1 — Blocking``
     / ``## Tier 2 — Advisory`` / ``## Tier 3 — Incidental``) and on the
@@ -1086,6 +1120,8 @@ def parse_review_document(
     and those under ``## Closed this round`` and ``## Rejected in earlier
     passes`` into ``closed`` and ``rejected``.
     """
+    if sealed:
+        dispatch_record.check_sealed(path, read_metadata(metadata_path(path)))
     text = Path(path).read_text()
     lines = text.splitlines()
     fence_mask, unclosed_at = _fence_scan(lines)
@@ -1594,7 +1630,7 @@ def render_findings(path: str | Path, ids: list[str]) -> str:
     checked rather than assumed.
     """
     resolved = Path(path).resolve()
-    reviews = (Path.cwd() / _REVIEWS_ROOT).resolve()
+    reviews = (Path.cwd() / dispatch_record.REVIEWS_ROOT).resolve()
     if not resolved.is_relative_to(reviews):
         raise ValueError(
             f"refusing to read {resolved.as_posix()}: review findings are "
@@ -1602,7 +1638,7 @@ def render_findings(path: str | Path, ids: list[str]) -> str:
             "from a prompt directive, so a document outside the reviews "
             "directory is a misdirected fetch rather than a review document."
         )
-    parsed = parse_review_document(resolved, issue_number=0, iteration=0)
+    parsed = parse_review_document(resolved, issue_number=0, iteration=0, sealed=False)
     if not ids:
         header = (
             f"Findings from {parsed.path} ({len(parsed.findings)} total — "
@@ -1646,7 +1682,9 @@ def load_review_findings(
     document returned is the review's LATEST ROUND — ``review-<N>.<k>.md`` for
     the highest ``k`` on disk, or ``review-<N>.md`` when no later round exists. Raises ``ValueError`` with a clear
     message naming the actual directory when it is absent, holds no
-    ``review-*.md``, or the requested explicit iteration's file does not exist.
+    ``review-*.md``, or the requested explicit iteration's file does not exist,
+    or `dispatch_record.UnsealedRound` (a ``ValueError``) for a phased round
+    its header does not seal.
     """
     if directory is None:
         directory = reviews_dir(issue_number)
@@ -1672,9 +1710,7 @@ def load_review_findings(
             f"Review iteration {iteration} not found: {path} does not exist. "
             f"Available iterations: {available or 'none'}."
         )
-    return parse_review_document(
-        round_path(directory, iteration, latest), issue_number, iteration
-    )
+    return parse_review_document(round_path(directory, iteration, latest), issue_number, iteration)
 
 
 _BACKTICK_RUN = re.compile(r"`+")
@@ -1856,8 +1892,16 @@ def convert_pr_review_to_document(
     directory = reviews_dir(issue_number)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"review-{iteration}.md"
+    # The path is the next unused one, so a round abandoned after its
+    # dispatch may still claim it; the converted document is not that round.
+    dispatch_record.release(path, by="conversion")
+    meta_path = metadata_path(path)
+    metadata = read_metadata(meta_path)
+    if "round_token" in metadata:
+        metadata.pop("round_token")
+        write_metadata(meta_path, metadata)
     path.write_text(document)
-    return parse_review_document(path, issue_number, iteration)
+    return parse_review_document(path, issue_number, iteration, sealed=False)
 
 
 def _classify_number(
@@ -2025,8 +2069,10 @@ def dispatch(
         (or a freshly converted PR-URL document).
 
     Raises ``GhUnavailable`` for any ``gh`` error (including ``number`` not
-    being a known issue or PR), and ``ValueError`` for a missing requested
-    iteration or a malformed PR-URL ``review`` argument.
+    being a known issue or PR), ``ValueError`` for a missing requested
+    iteration or a malformed PR-URL ``review`` argument, or
+    `dispatch_record.UnsealedRound` (a ``ValueError``) for a phased round its
+    header does not seal.
     """
     # A PR-URL conversion is independent of ``number``'s classification.
     if isinstance(review, str):
@@ -2099,9 +2145,7 @@ def _try_local_review(
     round = latest_round(directory, iteration)
     if round is None:
         return None
-    return parse_review_document(
-        round_path(directory, iteration, round), issue_number, iteration
-    )
+    return parse_review_document(round_path(directory, iteration, round), issue_number, iteration)
 
 
 def closing_issue(pr_number: int) -> int | None:
