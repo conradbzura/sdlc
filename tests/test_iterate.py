@@ -1500,7 +1500,7 @@ def test_escalation_reason_should_name_the_check_that_tripped(kinds, reason):
     assert iterate.escalation_reason(violations) == reason
 
 
-def test_frozen_judge_and_scope_kinds_should_cover_every_violation_kind():
+def test_FROZEN_JUDGE_KINDS_should_be_disjoint_from_SCOPE_KINDS():
     """Test every violation kind belongs to exactly one check.
 
     Given:
@@ -2426,7 +2426,7 @@ class TestRoundVerdict:
         assert verdict.repeat is False
 
 
-def test_saved_state_should_be_plain_json(tmp_path):
+def test_save_should_write_plain_json(tmp_path):
     """Test the state file is readable without the package.
 
     Given:
