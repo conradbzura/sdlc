@@ -54,8 +54,9 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 ### B1 — <one-line finding title> **(BLOCKING)** — <role(s) / reviewer agreement>
 **Reference:** `<file>:<line>` — use `file:line` when a single changed line applies; otherwise a file-level reference (`<file>`) or an issue-level one (`(cross-cutting — no single line)` / `issue acceptance criterion #<n>`) for omissions and diff-spanning concerns that have no single line.
 **Basis:** <defect — `<test path or command>` — <failing output> | criterion — "<verbatim criterion>" — <observable violation> | rule — "<verbatim rule>" (`<guide URI or path>`) | judgement — <what it rests on>>
-**Escalated:** <Only when escalated — the reason: `judgement basis`, `no basis`, `quote does not match its source`, `artifact not found`, `no failing output`, or (iterate) `unconfirmed — <artifact> passed at <sha>` / `unconfirmed — <artifact> errored (exit <n>) at <sha>`, output quoted.>
+**Escalated:** <Only when escalated — the reason: `judgement basis`, `no basis`, `quote does not match its source`, `artifact not found`, `no failing output`, or (iterate) `unconfirmed — <artifact> passed at <sha>` / `unconfirmed — <artifact> errored (exit <n>) at <sha>`, output quoted; after the one repair attempt failed, `unconfirmed after repair — <artifact> <passed|errored (exit <n>)|not found> at <sha>` or `artifact not found after repair — …`, both runs quoted, or `unconfirmed after repair — no corrected artifact (<the reviewer's reason, or "reviewer could not be messaged: <why>">) at <sha>` when there was no second run, the one run quoted: a deferral, which does not gate.>
 <!-- iterate:begin -->
+**Confirmed by user:** <(iterate) Only on a deferral the batched confirmation confirmed, replacing its `**Escalated:**` line: the round whose confirmation answered it. It gates again.>
 **Origin:** <(iterate) `baseline` (round 1, or as `sdlc_iterate_origin` returns it for an omission or an `issue acceptance criterion #<n>` finding) | `latent` (it held at the previous round's HEAD; a judged answer adds `— held at <sha7>: "<quoted line>"`) | `regression of <id>@<k> (<sha>)` (a judged one adds `— absent at <sha7>: "<quoted line>"`) | `undetermined (<reason>)` — what `sdlc_iterate_origin` returned for a new finding; a carried finding keeps its origin.>
 <!-- iterate:end -->
 **Subsystem:** <What `sdlc_review_facets` returned for the finding: a subsystem name, or `unresolved (<why>)` when the reference names no file. A carried finding keeps its own.>
@@ -143,9 +144,9 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 <!-- iterate:end -->
 ## Pending confirmation
 
-<Iterate mode only — omit otherwise. Cumulative: copy it forward every round. One line per escalation and per gated removal that had neither a verified pin nor two reviewers agreeing, each waiting for the batched user confirmation at loop end. A pending removal has left the tiers provisionally; a declined one is restored. The run cannot report clean while this section holds an entry.>
+<Iterate mode only — omit otherwise. Cumulative: copy it forward every round. One line per escalation, per deferral, and per gated removal that had neither a verified pin nor two reviewers agreeing, each waiting for the batched user confirmation at loop end. A pending removal has left the tiers provisionally; a declined one is restored. A deferral keeps its tier; confirmed, it gates again, and declined, it is rejected. The run cannot report clean while this section holds an entry.>
 
-- `<id>` — <close | reject | re-tier | escalated> — <evidence>
+- `<id>` — <close | reject | re-tier | escalated | deferred> — <evidence>
 
 ## Rejected in earlier passes
 
