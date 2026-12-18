@@ -14,7 +14,10 @@ status its metadata recorded; the ledger records whether the run suppressed
 the graph tool's auto-update and whether the graph was refreshed at exit.
 Its baseline also records ``reviewers_per_role`` from round 1's Composition
 line and flags ``under_powered`` below two, when the ``latent`` counts are
-less reliable.
+less reliable. A run with a same-code control round records it in
+``rounds`` with ``"control": true`` and its measurement as the top-level
+``noise_floor``, and marks each later round's new latents ``within noise``
+or ``above noise`` (``noise``) against a floor of the same composition.
 
 Everything in it is derived except two fields recorded at the moment they
 are made (`RECORDED_FIELDS`): the remediator's hypotheses, which exist
@@ -43,7 +46,10 @@ from sdlc import attribution, guides, iterate, pr_state
 # unresolved and the knowledge-graph status; the ledger records the run's
 # graph auto-update suppression.
 # 3: each round records its deferrals (`deferred`).
-SCHEMA_VERSION = 3
+# 4: each round records whether it is the same-code control round
+# (`control`) and its new latents' noise mark (`noise`); a run with a control
+# round records its `noise_floor`.
+SCHEMA_VERSION = 4
 
 # The fields recorded at the moment they are made and carried over by every
 # rebuild, since neither the documents, git nor the run's state hold them.
@@ -185,7 +191,12 @@ def build(
         new = iterate.new_finding_ids(earlier, [f.id for f in findings]) if index else []
         origins = {f.id: attribution.parse_origin(f.origin) for f in findings}
         loop_round = summary.get("loop_round", index + 1)
-        commits = _commits(repo, previous_head, head, recorded, loop_round - 1) if index else []
+        is_control = bool(summary.get("control"))
+        # A control round reviews the previous round's code unchanged: no
+        # commit precedes it and it answers no remediation.
+        commits = (
+            _commits(repo, previous_head, head, recorded, loop_round - 1) if index and not is_control else []
+        )
         attempts = _attempts(
             loop_round=loop_round,
             commits=commits,
@@ -194,7 +205,7 @@ def build(
             new=new,
             origins=origins,
             reverts=reverts,
-        ) if index else []
+        ) if index and not is_control else []
         dispositions = document.dispositions if document is not None else {}
         verdict = summary.get("verdict", {})
         rounds.append(
@@ -202,6 +213,7 @@ def build(
                 **stamp,
                 "round": summary.get("round", index + 1),
                 "loop_round": loop_round,
+                "control": is_control,
                 "document": summary["document"],
                 "head": head,
                 "open": _open_counts(findings, origins),
@@ -210,6 +222,7 @@ def build(
                 "graph": _round_graph(summary["document"]),
                 "new": new,
                 "latent": [i for i in new if origins[i].kind == "latent"],
+                "noise": summary.get("noise"),
                 "unrecorded": [i for i in new if origins[i].kind == "unrecorded"],
                 "unassigned_natures": [
                     f.id
@@ -233,7 +246,7 @@ def build(
                 ),
                 "remediation_commits": commits,
                 "attempts": attempts,
-                "reverts": [r for r in reverts if r.get("round") == loop_round],
+                "reverts": [] if is_control else [r for r in reverts if r.get("round") == loop_round],
                 "frozen": frozen,
                 "budget": {"elapsed": summary.get("elapsed"), "tokens_used": summary.get("tokens_used")},
                 "verdict": verdict.get("verdict"),
@@ -252,8 +265,25 @@ def build(
             )
         )
         previous_head = head
+    control_summary, control_entry = next(
+        (
+            (s, entry)
+            for s, entry in zip(summaries, rounds)
+            if s.get("control") and s.get("noise_floor")
+        ),
+        (None, None),
+    )
+    noise_floor = (
+        {
+            **control_summary["noise_floor"],
+            "document": control_summary["document"],
+            "head": control_entry["head"],
+        }
+        if control_summary is not None
+        else None
+    )
     baseline_document = summaries[0]["document"] if summaries else None
-    reviewers = pr_state.parse_reviewers_per_role(baseline_document) if baseline_document and Path(baseline_document).is_file() else None
+    reviewers = iterate.composition(baseline_document)[0] if baseline_document else None
     return {
         **stamp,
         "issue": issue_number,
@@ -264,6 +294,7 @@ def build(
             "reviewers_per_role": reviewers,
             "under_powered": reviewers is not None and reviewers < 2,
         },
+        **({"noise_floor": noise_floor} if noise_floor is not None else {}),
         "rounds": rounds,
         "churn": [c for c in state.get("churn", [])],
         "graph": _graph_record(state.get("graph")),

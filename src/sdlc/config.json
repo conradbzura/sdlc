@@ -20,6 +20,8 @@
     "churn-share": 0.5,
     "max-remediation-lines": 200,
     "max-stage-attempts": 3,
+    "latent-release-from-round": 3,
+    "control-round": false,
     "budget": { "wall-clock": "2h", "tokens": null },
     "push": "never"
   }
