@@ -1,0 +1,29 @@
+{
+  "run": "cost-orch",
+  "rounds": [
+    {
+      "main": 34426,
+      "subagents": 172062,
+      "total": 206488,
+      "main_peak_context": 28791
+    },
+    {
+      "main": 14233,
+      "subagents": 316916,
+      "total": 331149,
+      "main_peak_context": 30401
+    },
+    {
+      "main": 14125,
+      "subagents": 411005,
+      "total": 425131,
+      "main_peak_context": 32117
+    },
+    {
+      "main": 10774,
+      "subagents": 12140,
+      "total": 22915,
+      "main_peak_context": 33673
+    }
+  ]
+}

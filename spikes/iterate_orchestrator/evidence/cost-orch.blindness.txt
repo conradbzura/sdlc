@@ -1,0 +1,8 @@
+cost-orch: 7 seeded titles
+  agent-a0f73d237a09e7abc (depth 2): spawn prompt carries a seeded title: False; first seen: input 5 (prompt)
+  agent-a2d087ad4907b8ecc (depth 1): spawn prompt carries a seeded title: False; first seen: input 3 (tool_result)
+  agent-a3a9be36db36c704a (depth 1): spawn prompt carries a seeded title: False; first seen: input 2 (tool_result)
+  agent-a49f2aecfdd27d204 (depth 2): spawn prompt carries a seeded title: False; first seen: input 5 (prompt)
+  agent-a6b92a479b3a42844 (depth 2): spawn prompt carries a seeded title: False; first seen: never
+  agent-a90bf78036fa311ae (depth 1): spawn prompt carries a seeded title: False; first seen: input 11 (tool_result)
+  agent-afdbecd209f3dd52d (depth 2): spawn prompt carries a seeded title: False; first seen: input 4 (prompt)

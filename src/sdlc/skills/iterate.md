@@ -24,7 +24,7 @@ Take one issue from a fresh branch to a review chain with no gating findings, as
 ## Execution model
 
 - This skill MUST run in the **main thread**. Call each stage's MCP tool and execute the skill it returns **inline**, as if the user had invoked it.
-- MUST NOT use any stage's "Subagent Execution" brief, and MUST NOT delegate a whole stage to a subagent. The review stage dispatches its own reviewers and keeps phase 1 blind by messaging each one twice (`SendMessage`); a review run inside a subagent cannot do that.
+- MUST NOT use any stage's "Subagent Execution" brief, and MUST NOT delegate a whole stage to a subagent. The review stage dispatches its own reviewers and keeps phase 1 blind by messaging each one twice (`SendMessage`); on the CLI a subagent receives each phase-2 reply only at its next tool call and loses it if it returns first, and the review skill does not wait for the replies, so the review runs here.
 - MUST NOT reimplement a stage. Where this skill and a stage's skill both speak, the stage's skill decides how the stage is done; this skill decides only whether the loop continues.
 
 ## Invariants

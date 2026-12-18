@@ -1,0 +1,38 @@
+{
+  "run": "wait-1",
+  "agents": [
+    {
+      "name": "main",
+      "depth": 0,
+      "requests": 2,
+      "weighted": 48201,
+      "peak_context": 30701,
+      "cache_written": 16689,
+      "rebuilds": 0
+    },
+    {
+      "name": "orch",
+      "depth": 1,
+      "requests": 5,
+      "weighted": 65728,
+      "peak_context": 30924,
+      "cache_written": 30922,
+      "rebuilds": 0
+    },
+    {
+      "name": "agent-ad7fc27929948eb9e",
+      "depth": 2,
+      "requests": 5,
+      "weighted": 35834,
+      "peak_context": 24738,
+      "cache_written": 14109,
+      "rebuilds": 0
+    }
+  ],
+  "weighted_total": 149763,
+  "main_peak_context": 30701,
+  "main_rebuilds": 0,
+  "main_weighted": 48201,
+  "usd": 0.27477060000000003,
+  "duration_ms": 61898
+}

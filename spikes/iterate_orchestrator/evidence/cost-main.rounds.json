@@ -1,0 +1,29 @@
+{
+  "run": "cost-main",
+  "rounds": [
+    {
+      "main": 223071,
+      "subagents": 25780,
+      "total": 248851,
+      "main_peak_context": 77950
+    },
+    {
+      "main": 313564,
+      "subagents": 43982,
+      "total": 357546,
+      "main_peak_context": 139433
+    },
+    {
+      "main": 244122,
+      "subagents": 42877,
+      "total": 286999,
+      "main_peak_context": 158754
+    },
+    {
+      "main": 40640,
+      "subagents": 0,
+      "total": 40640,
+      "main_peak_context": 162331
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "run": "nested-1",
+  "agents": [
+    {
+      "name": "main",
+      "depth": 0,
+      "requests": 2,
+      "weighted": 117982,
+      "peak_context": 59838,
+      "cache_written": 47322,
+      "rebuilds": 0
+    },
+    {
+      "name": "orch",
+      "depth": 1,
+      "requests": 5,
+      "weighted": 101013,
+      "peak_context": 54551,
+      "cache_written": 54549,
+      "rebuilds": 0
+    },
+    {
+      "name": "rev1",
+      "depth": 2,
+      "requests": 3,
+      "weighted": 69469,
+      "peak_context": 51205,
+      "cache_written": 42070,
+      "rebuilds": 0
+    }
+  ],
+  "weighted_total": 288464,
+  "main_peak_context": 59838,
+  "main_rebuilds": 0,
+  "main_weighted": 117982,
+  "usd": 0.5384537,
+  "duration_ms": 37361
+}
