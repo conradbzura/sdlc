@@ -86,8 +86,8 @@ def test_phase2_message_should_return_the_shipped_phase2_block_unquoted():
     assert not any(line.startswith(">") for line in message.splitlines())
     for disposition in ("**close**", "**reject**", "**carry**"):
         assert disposition in message
-    assert "`<the seeded findings for this role>`" in message
-    assert "`<the Rejected in earlier passes ledger>`" in message
+    assert "`<the findings routed to this reviewer, as sdlc_review_findings returned them>`" in message
+    assert "`<the Rejected in earlier passes ledger, read from the Seeded document file>`" in message
 
 
 def test_phase2_message_should_stop_at_the_first_blank_line_after_the_block(tmp_path):
@@ -367,7 +367,7 @@ class TestRegistry:
         assert "- **Phase 2 — reconcile.**" in reply
         assert "the findings under **Seeded findings** below" in reply
         assert "the ledger under **Rejected in earlier passes** below" in reply
-        assert "`<the seeded findings for this role>`" not in reply
+        assert "`<the findings routed to this reviewer, as sdlc_review_findings returned them>`" not in reply
         assert TITLES["B1"] in reply and TITLES["A1"] in reply
         assert TITLES["B2"] not in reply
         assert "sdlc_review_dispose(token, reviewer, dispositions)" in reply

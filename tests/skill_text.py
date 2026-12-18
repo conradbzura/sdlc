@@ -182,8 +182,19 @@ def _field(output: str, name: str) -> str:
     return match.group(1).strip()
 
 
-def _step7() -> str:
-    return _section(_skill_text(), "### 7. Dispatch reviewer subagents (N per role)")
+STEP7 = "### 7. Dispatch reviewer subagents (N per role)"
+# A re-review's half of step 7 is the register phase, returned by
+# `sdlc_review_register`, under a heading of its own.
+STEP7_REREVIEW = "### 7. Dispatch reviewer subagents — the re-review protocol"
+
+
+def _step7(text: str | None = None) -> str:
+    """Return step 7 of ``text`` (the skill file by default), both halves of it."""
+    text = _skill_text() if text is None else text
+    halves = [_section(text, STEP7)]
+    if STEP7_REREVIEW in text:
+        halves.append(_section(text, STEP7_REREVIEW))
+    return "\n".join(halves)
 
 
 def _step8() -> str:

@@ -22,7 +22,7 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
-from sdlc.server import review_skill
+from sdlc.server import PHASES, review_phase
 from skill_text import (
     AGENTS,
     RATIONALE,
@@ -82,7 +82,7 @@ def test_rereview_brief_should_withhold_the_seeded_findings_from_phase_one():
         its phase-1 findings individually.
     """
     # Arrange
-    section = _section(_skill_text(), "### 7. Dispatch reviewer subagents (N per role)")
+    section = _step7()
 
     # Act
     phase_one = section[section.index("1. **Phase 1"): section.index("2. Collect")]
@@ -143,8 +143,8 @@ def test_rereview_should_reconcile_the_seeded_count_against_the_file():
     When:
         Its reconciliation instruction is read.
     Then:
-        It should compare id SETS against the block's, computed the way the
-        parser computes them — outside fences, inside the tiers — and stop on
+        It should compare id SETS against the seeded enumeration's, computed
+        the way the parser computes them — outside fences, inside the tiers — and stop on
         a mismatch. A raw heading count is fence-blind where the parser is
         not, so it reports a mismatch on a document that parsed perfectly.
     """
@@ -152,7 +152,7 @@ def test_rereview_should_reconcile_the_seeded_count_against_the_file():
     section = _step7()
 
     # Act & assert
-    assert "Findings (N):" in section
+    assert "`Seeded findings (<N>)` line states the count" in section
     assert "STOP and name the ids present in the file but missing" in section
     assert "id sets" in section
     assert "sdlc_review_findings(<the Seeded document path>, [])" in section
@@ -1069,12 +1069,12 @@ def test_step7_should_fetch_bodies_before_composing_a_phase_two_message():
     """Test a reviewer is never handed a finding with its body elided.
 
     Given:
-        The seeded block now carries each finding's heading and reference
-        with the issue text and remediation held back.
+        The seeded enumeration carries each finding's id, severity and
+        roles, and no body.
     When:
         Step 7's phase-2 dispatch is read.
     Then:
-        It should require fetching the role's subset with
+        It should require fetching each reviewer's routed ids with
         `sdlc_review_findings` before the message is composed — a reviewer
         cannot disposition a finding whose body it was not shown.
     """
@@ -1082,8 +1082,8 @@ def test_step7_should_fetch_bodies_before_composing_a_phase_two_message():
     step7 = _step7()
 
     # Act & assert
-    assert "sdlc_review_findings" in step7
-    assert "elided" in step7
+    assert "sdlc_review_findings(<the Seeded document path>, [<this reviewer's routed ids>])" in step7
+    assert "does not carry each finding's **body**" in step7
     assert "MUST" in step7.split("sdlc_review_findings")[0].rsplit("\n", 3)[0]
 
 
@@ -1589,19 +1589,18 @@ def test_readback_fields_should_be_enumerated_in_exactly_one_place():
     """Test both summaries defer to step 7(0) instead of re-listing fields.
 
     Given:
-        Three passages could describe what the seeded block carries — the
-        Arguments note, the re-review read-back invariant, and step 7(0).
+        Three passages could describe what the seeded enumeration carries —
+        the note on what register's return appends, the re-review read-back
+        invariant, and step 7(0).
     When:
-        The Arguments note and the invariant are read.
+        The note and the invariant are read.
     Then:
         Both should defer to step 7(0) rather than enumerate the fields. Two
         independent lists drift, and they had.
     """
     # Arrange
     text = _skill_text()
-    note = next(
-        line for line in text.splitlines() if "The block is an **outline**" in line
-    )
+    note = next(line for line in text.splitlines() if line.startswith("- `Seeded findings (<N>) —`"))
     invariant = next(
         line
         for line in _invariants().splitlines()
@@ -1609,34 +1608,37 @@ def test_readback_fields_should_be_enumerated_in_exactly_one_place():
     )
 
     # Act & assert
-    assert "Step 7(0) enumerates what arrives verbatim" in note
+    assert "**Step 7(0) states what the enumeration does and does not carry.**" in note
     for passage in (note, invariant):
         assert "Tests to add" not in passage
         assert "cross-cutting decisions" not in passage
         assert "Step 7(0)" in passage
 
 
-def test_step7_zero_should_name_what_the_block_carries_and_what_it_does_not():
-    """Test step 7(0) separates what arrives verbatim from what is fetched.
+def test_step7_zero_should_name_what_the_enumeration_carries_and_what_it_does_not():
+    """Test step 7(0) separates what the enumeration carries from what is read.
 
     Given:
-        The seeded block is the seeded document's own structure with every
-        finding body elided.
+        The seeded enumeration carries each finding's id, severity and roles
+        and the server's routing.
     When:
         Step 7(0) is read.
     Then:
-        It should say the rest arrives verbatim, name the three ledgers, and
-        name finding bodies as what still has to be fetched.
+        It should name what it carries, name the three ledgers and the
+        titles as read from the seeded file, and finding bodies as what is
+        fetched.
     """
     # Arrange
     step7 = _step7()
-    start = step7.index("**(re-review) 0. Know what the seeded block carries")
+    start = step7.index("**(re-review) 0. Know what the seeded enumeration carries")
     section = step7[start : step7.index("**The seeded document is read", start)]
 
     # Act & assert
-    assert "verbatim" in section
+    assert "id, severity and recorded roles" in section
+    assert "titles" in section
     assert "Closed this round" in section
     assert "Retired ids" in section
+    assert "read from the `Seeded document:` file itself" in section
     assert "sdlc_review_findings(<the Seeded document path>" in section
 
 
@@ -2068,8 +2070,8 @@ def test_the_removal_gate_should_name_pending_confirmation_only_in_iterate_mode(
     gate = "- MUST write the document autonomously as the final step"
 
     # Act
-    iterate = review_skill(rereview=True, iterate=True)
-    plain = review_skill(rereview=True)
+    iterate = review_phase(None, rereview=True, iterate=True)
+    plain = review_phase(None, rereview=True)
 
     # Assert
     for text, expected in ((iterate, True), (plain, False)):
@@ -2356,7 +2358,7 @@ def test_the_phase_two_message_should_return_a_pin_in_the_block_s_shape():
         `pin command`, read from the remediation commit's `Pin:` line.
     """
     # Arrange
-    step7 = _section(review_skill(rereview=True), "### 7. Dispatch reviewer subagents (N per role)")
+    step7 = _step7(review_phase(None, rereview=True))
     line = _line(step7, "> - Ask two separate questions of each seeded finding")
 
     # Act & assert
@@ -2572,8 +2574,8 @@ def test_the_iterate_step9_should_record_gating_advisory_removals():
     def step9(text: str) -> str:
         return _section(text, "### 9. Finalize the consolidated document")
 
-    iterate = step9(review_skill(True, iterate=True))
-    ordinary = step9(review_skill(True))
+    iterate = step9(review_phase(None, rereview=True, iterate=True))
+    ordinary = step9(review_phase(None, rereview=True))
 
     # Act & assert
     assert "of the same three lists over every **gating advisory**" in iterate
@@ -2814,7 +2816,7 @@ def test_the_dispositions_rule_should_reach_only_an_iterate_re_review():
 
     # Act
     assembled = {
-        (rereview, iterate): marker in review_skill(rereview=rereview, iterate=iterate)
+        (rereview, iterate): marker in review_phase(None, rereview=rereview, iterate=iterate)
         for rereview in (False, True)
         for iterate in (False, True)
     }
@@ -2824,7 +2826,7 @@ def test_the_dispositions_rule_should_reach_only_an_iterate_re_review():
 
 
 def _dispositions_rule() -> str:
-    return _line(review_skill(rereview=True, iterate=True), "- **(iterate, re-review)** Write the `## Dispositions this round` section")
+    return _line(review_phase(None, rereview=True, iterate=True), "- **(iterate, re-review)** Write the `## Dispositions this round` section")
 
 
 @pytest.mark.parametrize(
@@ -2943,7 +2945,7 @@ def test_step11_should_surface_every_escalation():
 
     # Act & assert
     assert "`**Escalated:**` line, with its reason" in line
-    assert line in review_skill(rereview=False)
+    assert line in review_phase(None, rereview=False)
 
 
 def test_the_template_should_carry_a_basis_on_every_finding_example():
@@ -3060,7 +3062,7 @@ def test_agents_md_should_describe_basis_and_the_iterate_fence():
     for kind in ("`defect`", "`criterion`", "`rule`", "`judgement`"):
         assert kind in text, kind
     assert "<!-- iterate:begin -->" in text
-    assert "review_skill(rereview, iterate=False)" in text
+    assert "review_phase(…, iterate=False)" in text
     assert "## Pending confirmation" in text
     assert "closes **by machine**, on a pin" in text
     assert "fails at the tree where the finding was raised and passes at HEAD" in text
@@ -3239,7 +3241,7 @@ def test_step8_facets_bullet_should_apply_in_every_mode():
         The bullet should be present.
     """
     # Act
-    fresh = review_skill(rereview=False)
+    fresh = review_phase(None, rereview=False)
 
     # Assert
     assert "- **Record the facets** — once ids are assigned, call `sdlc_review_facets(" in fresh
@@ -3291,3 +3293,175 @@ def test_review_template_should_keep_the_facet_lines_outside_the_iterate_fence()
     assert "**Nature:** <One value of the Nature legend, or `none — <why>`.>" in ordinary
     assert "**Anchor:** <Only when `sdlc_review_facets` returned one — the graph matched HEAD" in ordinary
     assert "Omit the line otherwise." in ordinary
+
+
+# Which phases state each invariant, keyed by a phrase unique to it. A new
+# invariant must be added here, which is the point: placing it is a decision
+# about which call's return carries it, and an invariant no phase states is
+# one no agent is ever shown.
+_INVARIANT_PHASES = {
+    "MUST NOT post anything to GitHub": {"dispatch", "register", "consolidate", "finalize"},
+    "MUST write exactly one consolidated document **file** per invocation": {"dispatch", "finalize"},
+    "MUST write the document autonomously as the final step": {"finalize"},
+    "MUST NOT overwrite an existing review document": {"dispatch", "finalize"},
+    "Every finding in the document MUST sit in the scope of the role": {"consolidate"},
+    "MUST be assigned the **highest** severity": {"consolidate"},
+    "the consolidator MUST pre-select the recommended remediation": {"consolidate"},
+    "MUST build step 9's consolidated document by reading the `Seeded document:` file": {"consolidate", "finalize"},
+    "MUST dispatch each reviewer in two turns": {"register"},
+    "MUST NOT apply a `reject` to a **blocking** finding": {"consolidate", "finalize"},
+    "A seeded finding nobody dispositioned MUST carry unchanged": {"consolidate"},
+    "MUST fetch a finding's body with `sdlc_review_findings`": {"register", "consolidate"},
+    "MUST NOT fabricate guide requirements": {"dispatch", "consolidate"},
+    "MUST use the `understand-chat` skill": {"dispatch"},
+}
+
+
+def _invariant_bullets(text: str) -> list[str]:
+    """The top-level bullets of a text's `## Invariants` section."""
+    section = text.split("\n## Invariants\n", 1)[1].split("\n## ", 1)[0]
+    return [line for line in section.splitlines() if line.startswith("- ")]
+
+
+def test_review_skill_should_map_every_invariant_to_a_phase():
+    """Test every invariant of the review skill has a phase that states it.
+
+    Given:
+        The review skill assembled whole, every re-review and iterate span
+        kept, and the invariant-to-phase map.
+    When:
+        Each invariant bullet is matched against the map.
+    Then:
+        Every invariant should match exactly one entry, every entry should
+        match an invariant, and every entry should name at least one phase.
+    """
+    # Arrange
+    bullets = _invariant_bullets(review_phase(None, rereview=True, iterate=True))
+
+    # Act
+    matches = {b: [k for k in _INVARIANT_PHASES if k in b] for b in bullets}
+
+    # Assert
+    assert [b[:80] for b, keys in matches.items() if len(keys) != 1] == []
+    assert sorted(k for keys in matches.values() for k in keys) == sorted(_INVARIANT_PHASES)
+    assert all(_INVARIANT_PHASES.values())
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_review_phase_should_state_exactly_the_invariants_mapped_to_it(phase):
+    """Test each phase carries the invariants that govern it, and no others.
+
+    Given:
+        A phase of the review skill, assembled as an iterate re-review in
+        each target mode.
+    When:
+        Its Invariants section is read.
+    Then:
+        It should state every invariant mapped to the phase and none mapped
+        only to other phases.
+    """
+    for mode in ("pr", "paths"):
+        # Act
+        bullets = "\n".join(_invariant_bullets(review_phase(phase, rereview=True, iterate=True, mode=mode)))
+
+        # Assert
+        stated = {k for k in _INVARIANT_PHASES if k in bullets}
+        assert stated == {k for k, phases in _INVARIANT_PHASES.items() if phase in phases}, mode
+
+
+def test_review_phase_should_register_the_dispatch_before_spawning():
+    """Test phase 1 records its reviewers with the server before dispatch.
+
+    Given:
+        The dispatch phase.
+    When:
+        Its step 7 and step 2 are read.
+    Then:
+        Step 7 should register every reviewer with sdlc_review_register
+        before any is spawned; step 2's metadata should record the round
+        token and say a resumed round reruns the block.
+    """
+    # Arrange
+    text = review_phase("dispatch", rereview=True, iterate=False, mode="pr")
+
+    # Act
+    step7 = text.split("### 7.", 1)[1]
+    step2 = text.split("#### Record the reviewed state (all modes)", 1)[1].split("\n### 3.", 1)[0]
+
+    # Assert
+    assert "**Register the dispatch before spawning any reviewer.**" in step7
+    assert "sdlc_review_register(<Round token>, reviewers=[" in step7
+    assert '"round_token": "<Round token>",' in step2
+    assert "a resumed round MUST run it again" in step2
+
+
+def test_review_phase_should_have_finalize_seal_the_round_with_its_token():
+    """Test phase 3 tells the writer to seal the round.
+
+    Given:
+        The finalize phase.
+    When:
+        Its intro is read.
+    Then:
+        It should say the header MUST carry the round token, and that the
+        three readers refuse an unsealed round as `unsealed-round`.
+    """
+    # Act
+    text = review_phase("finalize", rereview=True, iterate=False, mode="pr")
+
+    # Assert
+    assert "the header MUST carry on its `**Round token:**` line" in text
+    for reader in ("`sdlc_implement --review`", "`sdlc_review --verify`", "`sdlc_iterate_round`"):
+        assert reader in text, reader
+    assert "`Refused (unsealed-round)`" in text
+
+
+@pytest.mark.parametrize("rereview", [False, True], ids=["fresh", "rereview"])
+def test_review_phase_should_check_the_round_token_line_before_the_write(rereview):
+    """Test step 10 checks the header's token line at the write it governs.
+
+    Given:
+        The finalize phase, fresh or re-review.
+    When:
+        Its step 10 is read.
+    Then:
+        It should check the header's `**Round token:**` line against the
+        `Round token:` directive before the file is written.
+    """
+    # Arrange
+    text = review_phase("finalize", rereview=rereview, iterate=False, mode="pr")
+
+    # Act
+    step10 = _section(text, "### 10. Write the review document")
+
+    # Assert
+    check = step10.index("`**Round token:**` line carries the `Round token:` directive verbatim")
+    assert check < step10.index("Then write the file")
+
+
+@pytest.mark.parametrize("mode", ["pr", "paths"])
+def test_review_phase_should_ask_the_brief_for_every_field_the_consolidation_contract_keeps(mode):
+    """Test the reviewer brief's return shape names what step 8 is told to keep.
+
+    Given:
+        The dispatch phase in PR or paths mode.
+    When:
+        The brief's return-shape bullet and the consolidation contract are read.
+    Then:
+        Every per-finding field the contract keeps should be named in the
+        return-shape bullet, the acceptance criterion included in PR mode.
+    """
+    # Arrange
+    text = review_phase("dispatch", rereview=False, iterate=False, mode=mode)
+
+    # Act
+    shape = _line(text, "> - Return **structured findings only**")
+    contract = _line(text, "**The consolidation contract.**")
+
+    # Assert
+    for field in ("title", "severity", "basis", "reference", "evidence"):
+        assert field in contract, field
+        assert field in shape, field
+    if mode == "pr":
+        assert "acceptance criterion" in contract
+        assert "acceptance criterion" in shape

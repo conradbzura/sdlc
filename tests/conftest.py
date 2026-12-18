@@ -17,3 +17,16 @@ def bare_tree(tmp_path):
     tree.mkdir()
     (tree / "notes.md").write_text("# notes\n")
     return tree
+
+
+@pytest.fixture
+def in_tmp_cwd(tmp_path, monkeypatch):
+    """Run the test from its temporary directory.
+
+    `sdlc_review` writes each round's dispatch record under the working
+    directory's `.sdlc/reviews/`, so a module that calls it opts in with
+    `pytestmark = pytest.mark.usefixtures("in_tmp_cwd")` rather than writing
+    into the checkout.
+    """
+    monkeypatch.chdir(tmp_path)
+    return tmp_path

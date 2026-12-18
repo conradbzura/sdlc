@@ -11,7 +11,9 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from sdlc import guides, pr_state, server
+from mcp.server.fastmcp.exceptions import ToolError
+
+from sdlc import dispatch_record, guides, pr_state, server
 from sdlc.pr_state import (
     GhUnavailable,
     PrContext,
@@ -19,7 +21,7 @@ from sdlc.pr_state import (
     ReviewFindings,
 )
 from sdlc.server import (
-    review_skill,
+    review_phase,
     agents_md,
     get_default_config,
     get_role_guide,
@@ -42,7 +44,10 @@ from sdlc.server import (
     sdlc_pr,
     sdlc_review,
     sdlc_review_facets,
+    sdlc_review_consolidate,
+    sdlc_review_finalize,
     sdlc_review_findings,
+    sdlc_review_register,
     sdlc_role,
     sdlc_role_scope,
     sdlc_roles,
@@ -59,19 +64,21 @@ from server_helpers import (
     write_round,
 )
 
+pytestmark = pytest.mark.usefixtures("in_tmp_cwd")
+
 
 @pytest.fixture(autouse=True)
-def _isolated_review_config(monkeypatch, mocker, tmp_path):
-    """Run every test from an empty directory carrying no review documents.
+def _isolated_review_config(mocker):
+    """Run every test with no `SDLC_CONFIG` override.
 
-    The review directives are resolved by listing ``.sdlc/reviews`` under the
-    process working directory, so without this the developer's own checkout —
-    which holds real reviews — would decide the review number and round, and
-    these tests would assert against the host's files rather than the code.
+    The config would otherwise be loaded from whatever path the developer's
+    environment names, so the tests would assert against the host's config
+    rather than the code. The working directory is the module's
+    `in_tmp_cwd`, so the developer's own reviews never decide a review
+    number or round either.
     """
     mocker.patch.dict(os.environ)
     os.environ.pop("SDLC_CONFIG", None)
-    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture(autouse=True)
@@ -109,27 +116,32 @@ def _review_directive(result):
 
     The skill markdown documents both review modes, so substrings like
     ``Target repo:`` or ``--repo`` legitimately appear in its body. The
-    mode-specific contract is about what the tool APPENDS, so isolate that
-    block by stripping the inlined skill prefix and the trailing template.
+    mode-specific contract is about what the tool APPENDS — the directives
+    and, on a re-review, the `Seeded findings:` line — so isolate that block
+    by stripping the inlined dispatch-phase prefix.
     """
     # The skill is assembled per mode, so strip whichever assembly this result
     # actually carries rather than assuming the whole file is present.
-    for rereview in (False, True):
-        skill = review_skill(rereview=rereview)
+    assemblies = (
+        review_phase("dispatch", rereview=rereview, iterate=iterate, mode=mode)
+        for rereview in (False, True)
+        for iterate in (False, True)
+        for mode in ("pr", "paths")
+    )
+    for skill in assemblies:
         if result.startswith(skill):
-            body = result[len(skill):]
-            break
-    else:
-        raise AssertionError("result does not begin with either skill assembly")
-    head, separator, tail = body.partition("\n\nReview document template:")
-    if not separator:
-        return body
-    # On a re-review the template sits BETWEEN the directives and the trailing
-    # seeded block, which is deliberately last: it is bulk context, not a
-    # directive, and burying the commit-destination directives behind it is
-    # what the ordering exists to prevent. Drop the template, keep both spans.
-    seeded = tail.find("\n\nSeeded findings —")
-    return head + (tail[seeded:] if seeded != -1 else "")
+            return result[len(skill):]
+    raise AssertionError("result does not begin with a dispatch-phase assembly")
+
+
+async def _finalize(result, roles=("general-purpose",)):
+    """Register one reviewer per role for the round ``result`` dispatched, and finalize it."""
+    token = re.search(r"^Round token: (\w+)$", result, re.M).group(1)
+    await sdlc_review_register(
+        token, [{"role": role, "reviewer": f"{role}-1"} for role in roles]
+    )
+    await sdlc_review_consolidate(token)
+    return await sdlc_review_finalize(token)
 
 
 @pytest.mark.asyncio
@@ -261,7 +273,7 @@ async def test_sdlc_implement_with_no_feedback_pr(mocker):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_with_review_findings(tmp_path, monkeypatch, mocker):
+async def test_sdlc_implement_with_review_findings(tmp_path, mocker):
     """Test sdlc_implement returns the feedback skill when review findings exist.
 
     Given:
@@ -273,7 +285,6 @@ async def test_sdlc_implement_with_review_findings(tmp_path, monkeypatch, mocker
         outline — every finding named, each body held back for a fetch.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 2)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=2)
     mocker.patch.object(
@@ -348,15 +359,15 @@ async def test_sdlc_implement_should_thread_pr_url_review_to_dispatch(mocker):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_report_missing_iteration(mocker):
-    """Test sdlc_implement returns a diagnostic when dispatch raises ValueError.
+async def test_sdlc_implement_should_refuse_a_missing_iteration(mocker):
+    """Test sdlc_implement refuses with a diagnostic when dispatch raises ValueError.
 
     Given:
         pr_state.dispatch raises ValueError for a missing review iteration.
     When:
         sdlc_implement(number=7, review=9) is called.
     Then:
-        It should return a clear diagnostic string rather than propagating.
+        It should refuse as `review-selector`, carrying the diagnostic.
     """
     # Arrange
     def raise_value_error(number, repo=None, review=None):
@@ -365,15 +376,17 @@ async def test_sdlc_implement_should_report_missing_iteration(mocker):
     mocker.patch.object(pr_state, "dispatch", raise_value_error)
 
     # Act
-    result = await sdlc_implement(number=7, review=9)
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_implement(number=7, review=9)
 
     # Assert
-    assert "Could not load the requested review feedback" in result
-    assert "iteration 9 not found" in result
+    assert refused.value.code == "review-selector"
+    assert "Could not load the requested review feedback" in str(refused.value)
+    assert "iteration 9 not found" in str(refused.value)
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_resolve_repo_exactly_once(tmp_path, monkeypatch, mocker):
+async def test_sdlc_implement_should_resolve_repo_exactly_once(tmp_path, mocker):
     """Test sdlc_implement resolves the target repo exactly once per call.
 
     Given:
@@ -388,7 +401,6 @@ async def test_sdlc_implement_should_resolve_repo_exactly_once(tmp_path, monkeyp
         classification.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     call_count = 0
 
     def counting_resolve_repo():
@@ -711,13 +723,14 @@ async def test_sdlc_review_should_report_subagent_count_when_given(mocker):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_inline_review_template(mocker):
-    """Test sdlc_review inlines the consolidated-review-document template.
+async def test_sdlc_review_finalize_should_inline_review_template(mocker):
+    """Test a PR round's finalize phase inlines the review-document template.
 
     Given:
-        A PR number.
+        A PR round dispatched by sdlc_review(pr_number=10), registered and
+        consolidated.
     When:
-        sdlc_review(pr_number=10) is called.
+        sdlc_review_finalize is called with its token.
     Then:
         It should include all three of the template's severity-tier headings.
     """
@@ -725,7 +738,7 @@ async def test_sdlc_review_should_inline_review_template(mocker):
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
-    result = await sdlc_review(pr_number=10)
+    result = await _finalize(await sdlc_review(pr_number=10))
 
     # Assert
     assert "## Tier 1 — Blocking" in result
@@ -967,18 +980,19 @@ async def test_sdlc_review_paths_mode_should_report_subagent_count():
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_paths_mode_should_inline_review_template():
-    """Test sdlc_review in paths mode inlines the review-document template.
+async def test_sdlc_review_finalize_should_inline_review_template_in_paths_mode():
+    """Test a paths-mode round's finalize phase inlines the review-document template.
 
     Given:
-        A paths list with a single literal file.
+        A paths-mode round dispatched by
+        sdlc_review(paths=["src/sdlc/server.py"]), registered and consolidated.
     When:
-        sdlc_review(paths=["src/sdlc/server.py"]) is called.
+        sdlc_review_finalize is called with its token.
     Then:
         It should include all three of the template's severity-tier headings.
     """
     # Act
-    result = await sdlc_review(paths=["src/sdlc/server.py"])
+    result = await _finalize(await sdlc_review(paths=["src/sdlc/server.py"]))
 
     # Assert
     assert "## Tier 1 — Blocking" in result
@@ -1031,9 +1045,7 @@ async def test_sdlc_review_paths_mode_should_emit_hashed_directory_for_glob():
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(tmp_path, mocker):
     """Test sdlc_review injects the first review path for an empty issue dir.
 
     Given:
@@ -1046,7 +1058,6 @@ async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(
         alongside the retained review document directory line.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
@@ -1058,9 +1069,7 @@ async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_pr_mode_should_inject_next_iteration_without_overwrite(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_pr_mode_should_inject_next_iteration_without_overwrite(tmp_path, mocker):
     """Test sdlc_review injects the next iteration and leaves prior rounds intact.
 
     Given:
@@ -1072,7 +1081,6 @@ async def test_sdlc_review_pr_mode_should_inject_next_iteration_without_overwrit
         review-1.md unmodified.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
@@ -1088,9 +1096,7 @@ async def test_sdlc_review_pr_mode_should_inject_next_iteration_without_overwrit
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_paths_mode_should_inject_first_iteration_review_path(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_paths_mode_should_inject_first_iteration_review_path(tmp_path):
     """Test sdlc_review injects the first review path for an empty slug dir.
 
     Given:
@@ -1101,9 +1107,6 @@ async def test_sdlc_review_paths_mode_should_inject_first_iteration_review_path(
         It should inject the exact next-unused review path at iteration 1 under
         the slug directory.
     """
-    # Arrange
-    monkeypatch.chdir(tmp_path)
-
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"])
 
@@ -1113,9 +1116,7 @@ async def test_sdlc_review_paths_mode_should_inject_first_iteration_review_path(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_paths_mode_should_inject_next_iteration_without_overwrite(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_paths_mode_should_inject_next_iteration_without_overwrite(tmp_path):
     """Test sdlc_review injects the next iteration for a seeded slug directory.
 
     Given:
@@ -1127,7 +1128,6 @@ async def test_sdlc_review_paths_mode_should_inject_next_iteration_without_overw
         review-1.md unmodified.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "server"
     directory.mkdir(parents=True)
     seeded = directory / "review-1.md"
@@ -1210,9 +1210,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_and_gh_is_unavaila
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_raise_when_rereviewing_a_pr_with_no_review_document(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_should_raise_when_rereviewing_a_pr_with_no_review_document(tmp_path, mocker):
     """Test re-review PR mode raises when the target has no review document.
 
     Given:
@@ -1224,7 +1222,6 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_with_no_review_doc
         It should raise ValueError surfaced by load_review_findings.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act / Assert
@@ -1233,9 +1230,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_with_no_review_doc
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_raise_when_rereviewing_a_missing_iteration(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_should_raise_when_rereviewing_a_missing_iteration(tmp_path, mocker):
     """Test re-review PR mode raises when the requested iteration is absent.
 
     Given:
@@ -1246,7 +1241,6 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_missing_iteration(
         It should raise ValueError naming the missing iteration.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
@@ -1256,9 +1250,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_missing_iteration(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_raise_when_rereviewing_paths_with_no_document(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_raise_when_rereviewing_paths_with_no_document(tmp_path):
     """Test re-review paths mode raises when no review doc exists for the slug.
 
     Given:
@@ -1268,34 +1260,30 @@ async def test_sdlc_review_should_raise_when_rereviewing_paths_with_no_document(
     Then:
         It should raise ValueError surfaced by load_review_findings.
     """
-    # Arrange
-    monkeypatch.chdir(tmp_path)
-
     # Act / Assert
     with pytest.raises(ValueError):
         await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_inline_the_template_when_rereviewing(
-    tmp_path, monkeypatch, mocker
-):
-    """Test a re-review still inlines the consolidated-review-document template.
+async def test_sdlc_review_finalize_should_inline_the_template_when_rereviewing(tmp_path, mocker):
+    """Test a re-review's finalize phase still inlines the review-document template.
 
     Given:
-        Issue 7 has review-1.md and PR 10 closes it.
+        Issue 7 has review-1.md, PR 10 closes it, and a re-review round
+        dispatched by sdlc_review(pr_number=10, verify=1) was registered and
+        consolidated.
     When:
-        sdlc_review(pr_number=10, verify=1) is called.
+        sdlc_review_finalize is called with its token.
     Then:
         It should include all three of the template's severity-tier headings.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
-    result = await sdlc_review(pr_number=10, verify=1)
+    result = await _finalize(await sdlc_review(pr_number=10, verify=1))
 
     # Assert
     assert "## Tier 1 — Blocking" in result
@@ -1304,9 +1292,7 @@ async def test_sdlc_review_should_inline_the_template_when_rereviewing(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_omit_the_rereview_directive_when_verify_is_unset(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_should_omit_the_rereview_directive_when_verify_is_unset(tmp_path, mocker):
     """Test sdlc_review without verify emits no re-review or seeded block.
 
     Given:
@@ -1318,7 +1304,6 @@ async def test_sdlc_review_should_omit_the_rereview_directive_when_verify_is_uns
         findings block.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
@@ -1524,9 +1509,7 @@ async def test_sdlc_implement_should_inject_target_repo_on_continue_path(mocker)
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_inject_target_repo_on_feedback_path(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_implement_should_inject_target_repo_on_feedback_path(tmp_path, mocker):
     """Test sdlc_implement injects the target-repo directive on the feedback path.
 
     Given:
@@ -1537,7 +1520,6 @@ async def test_sdlc_implement_should_inject_target_repo_on_feedback_path(
         It should append the target-repo directive alongside the findings.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=1)
     mocker.patch.object(
@@ -2022,13 +2004,14 @@ async def test_review_template_should_serve_the_iterate_fields_without_their_fen
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_append_the_iterate_template_fields_only_in_iterate_mode(mocker):
+async def test_sdlc_review_finalize_should_append_the_iterate_template_fields_only_in_iterate_mode(mocker):
     """Test a fresh round's prompt does not pay for the iterate template fields.
 
     Given:
-        A PR review.
+        Two PR rounds, dispatched by sdlc_review with and without iterate,
+        each registered and consolidated.
     When:
-        sdlc_review is called with and without iterate.
+        sdlc_review_finalize is called with each token.
     Then:
         The template's Origin line and dispositions section should appear
         only with iterate, and no fence marker in either.
@@ -2037,8 +2020,8 @@ async def test_sdlc_review_should_append_the_iterate_template_fields_only_in_ite
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
 
     # Act
-    plain = await sdlc_review(pr_number=45)
-    looped = await sdlc_review(pr_number=45, iterate=True)
+    plain = await _finalize(await sdlc_review(pr_number=45))
+    looped = await _finalize(await sdlc_review(pr_number=45, iterate=True))
 
     # Assert
     assert "**Origin:** <(iterate)" not in plain
@@ -2315,7 +2298,7 @@ async def test_agents_md_should_carry_only_loadable_json_examples():
 
 
 @pytest.mark.asyncio
-async def test_knowledge_graph_should_return_content_when_file_exists(monkeypatch, tmp_path):
+async def test_knowledge_graph_should_return_content_when_file_exists(tmp_path):
     """Test knowledge_graph returns graph content when the file exists.
 
     Given:
@@ -2330,7 +2313,6 @@ async def test_knowledge_graph_should_return_content_when_file_exists(monkeypatc
     kg_dir.mkdir()
     kg_file = kg_dir / "knowledge-graph.json"
     kg_file.write_text('{"project": "test"}')
-    monkeypatch.chdir(tmp_path)
 
     # Act
     result = await knowledge_graph()
@@ -2340,7 +2322,7 @@ async def test_knowledge_graph_should_return_content_when_file_exists(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_knowledge_graph_should_return_not_found_when_file_missing(monkeypatch, tmp_path):
+async def test_knowledge_graph_should_return_not_found_when_file_missing(tmp_path):
     """Test knowledge_graph returns not-found message when file is missing.
 
     Given:
@@ -2350,9 +2332,6 @@ async def test_knowledge_graph_should_return_not_found_when_file_missing(monkeyp
     Then:
         It should return a "not found" message.
     """
-    # Arrange
-    monkeypatch.chdir(tmp_path)
-
     # Act
     result = await knowledge_graph()
 
@@ -2361,9 +2340,7 @@ async def test_knowledge_graph_should_return_not_found_when_file_missing(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_omit_the_branch_directive_when_nothing_sets_one(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_omit_the_branch_directive_when_nothing_sets_one(tmp_path):
     """Test no branch directive is emitted when neither argument nor config sets one.
 
     Given:
@@ -2374,9 +2351,6 @@ async def test_sdlc_review_should_omit_the_branch_directive_when_nothing_sets_on
         It should emit no review commit branch directive, leaving the skill to
         commit to the checked-out branch.
     """
-    # Arrange
-    monkeypatch.chdir(tmp_path)
-
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"])
 
@@ -2385,9 +2359,7 @@ async def test_sdlc_review_should_omit_the_branch_directive_when_nothing_sets_on
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_emit_the_resolved_issue_when_rereviewing_a_pr(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_should_emit_the_resolved_issue_when_rereviewing_a_pr(tmp_path, mocker):
     """Test a PR-mode re-review names the linked issue like a fresh round does.
 
     Given:
@@ -2399,7 +2371,6 @@ async def test_sdlc_review_should_emit_the_resolved_issue_when_rereviewing_a_pr(
         consume rather than re-derive.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
@@ -2411,9 +2382,7 @@ async def test_sdlc_review_should_emit_the_resolved_issue_when_rereviewing_a_pr(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_raise_when_the_requested_iteration_is_zero(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_raise_when_the_requested_iteration_is_zero(tmp_path):
     """Test verify=0 is treated as a requested iteration, not as unset.
 
     Given:
@@ -2425,7 +2394,6 @@ async def test_sdlc_review_should_raise_when_the_requested_iteration_is_zero(
         running a fresh review.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act & assert
@@ -2434,9 +2402,7 @@ async def test_sdlc_review_should_raise_when_the_requested_iteration_is_zero(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_never_reference_a_verify_document(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_never_reference_a_verify_document(tmp_path):
     """Test the removed verdict artifact is absent from the whole prompt.
 
     Given:
@@ -2448,7 +2414,6 @@ async def test_sdlc_review_should_never_reference_a_verify_document(
         prompt, inlined skill and template included.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act
@@ -2460,9 +2425,7 @@ async def test_sdlc_review_should_never_reference_a_verify_document(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_omit_the_issue_line_when_rereviewing_paths(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_omit_the_issue_line_when_rereviewing_paths(tmp_path):
     """Test a paths-mode seeded block is not keyed to an issue.
 
     Given:
@@ -2475,7 +2438,6 @@ async def test_sdlc_review_should_omit_the_issue_line_when_rereviewing_paths(
         issue zero the endpoint passes internally.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act
@@ -2488,9 +2450,7 @@ async def test_sdlc_review_should_omit_the_issue_line_when_rereviewing_paths(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewing_a_pr(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewing_a_pr(tmp_path, mocker):
     """Test the mode-selecting directive precedes the seeded findings block.
 
     Given:
@@ -2503,7 +2463,6 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
         dump of an entire prior review document.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
@@ -2511,13 +2470,11 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
     directive = _review_directive(await sdlc_review(pr_number=10, verify=1))
 
     # Assert
-    assert directive.index("Target PR: #10") < directive.index("Seeded findings —")
+    assert directive.index("Target PR: #10") < directive.index("Seeded findings:")
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewing_paths(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewing_paths(tmp_path):
     """Test paths mode also puts its target directive ahead of the seeding.
 
     Given:
@@ -2530,7 +2487,6 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
         one mode that forbids it.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     slug = "server"
     write_review_doc(tmp_path, f".sdlc/reviews/{slug}", 1)
 
@@ -2540,15 +2496,13 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
     )
 
     # Assert
-    seeded = directive.index("Seeded findings —")
+    seeded = directive.index("Seeded findings:")
     assert directive.index("Target paths:") < seeded
     assert directive.index("Paths mode: no PR") < seeded
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_inherit_the_seeded_roles_when_rereviewing(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_inherit_the_seeded_roles_when_rereviewing(tmp_path):
     """Test a re-review runs the roles the seeded document was produced under.
 
     Given:
@@ -2560,7 +2514,6 @@ async def test_sdlc_review_should_inherit_the_seeded_roles_when_rereviewing(
         general-purpose, which would carry every seeded finding unexamined.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
     path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
@@ -2581,9 +2534,7 @@ async def test_sdlc_review_should_inherit_the_seeded_roles_when_rereviewing(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_inherit_roles_from_the_elided_composition(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_inherit_roles_from_the_elided_composition(tmp_path):
     """Test the template's own elided Composition shape still yields its roles.
 
     Given:
@@ -2596,7 +2547,6 @@ async def test_sdlc_review_should_inherit_roles_from_the_elided_composition(
         Both roles should be inherited, and no coverage warning emitted.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
     path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
@@ -2617,9 +2567,7 @@ async def test_sdlc_review_should_inherit_roles_from_the_elided_composition(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_warn_when_the_seeded_roles_cannot_be_read(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_warn_when_the_seeded_roles_cannot_be_read(tmp_path):
     """Test a failed role inheritance is announced rather than silent.
 
     Given:
@@ -2634,7 +2582,6 @@ async def test_sdlc_review_should_warn_when_the_seeded_roles_cannot_be_read(
         — must not be the quiet one.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
     path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
@@ -2656,9 +2603,7 @@ async def test_sdlc_review_should_warn_when_the_seeded_roles_cannot_be_read(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_treat_an_empty_role_list_as_omitted(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_treat_an_empty_role_list_as_omitted(tmp_path):
     """Test roles=[] falls back rather than rendering a bare Roles line.
 
     Given:
@@ -2672,7 +2617,6 @@ async def test_sdlc_review_should_treat_an_empty_role_list_as_omitted(
         re-review — warning against every seeded role at once.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
     path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
@@ -2698,9 +2642,7 @@ async def test_sdlc_review_should_treat_an_empty_role_list_as_omitted(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_warn_when_roles_miss_the_seeded_set(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_warn_when_roles_miss_the_seeded_set(tmp_path):
     """Test an explicit role list that cannot cover the seeded set is flagged.
 
     Given:
@@ -2714,7 +2656,6 @@ async def test_sdlc_review_should_warn_when_roles_miss_the_seeded_set(
         alone would cure the gap by discarding the lens the caller chose.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
     path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
@@ -2737,9 +2678,7 @@ async def test_sdlc_review_should_warn_when_roles_miss_the_seeded_set(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_rereview_should_emit_the_target_repo_directive(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_rereview_should_emit_the_target_repo_directive(tmp_path, mocker):
     """Test a PR-mode re-review injects the target-repo directive too.
 
     Given:
@@ -2755,7 +2694,6 @@ async def test_sdlc_review_rereview_should_emit_the_target_repo_directive(
         nothing asserted.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/issue-#7"
     write_review_doc(tmp_path, directory, 1)
     patch_resolve_repo(mocker, _fork_repo())
@@ -2775,9 +2713,7 @@ async def test_sdlc_review_rereview_should_emit_the_target_repo_directive(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_warn_when_the_composition_line_is_unreadable_and_roles_are_explicit(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_warn_when_the_composition_line_is_unreadable_and_roles_are_explicit(tmp_path):
     """Test an explicit role list against an unreadable Composition line warns.
 
     Given:
@@ -2792,7 +2728,6 @@ async def test_sdlc_review_should_warn_when_the_composition_line_is_unreadable_a
         and the tool docstring promises a warning here.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/server"
     path = write_review_doc(tmp_path, directory, 1)
     path.write_text(
@@ -2816,9 +2751,7 @@ async def test_sdlc_review_should_warn_when_the_composition_line_is_unreadable_a
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_findings_should_return_the_requested_body(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_findings_should_return_the_requested_body(tmp_path):
     """Test the fetch serves a finding the outline elided.
 
     Given:
@@ -2831,7 +2764,6 @@ async def test_sdlc_review_findings_should_return_the_requested_body(
         disposition or a remediation is judged against.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
@@ -2843,37 +2775,61 @@ async def test_sdlc_review_findings_should_return_the_requested_body(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_findings_should_report_a_path_outside_the_reviews_dir(
-    tmp_path, monkeypatch
-):
-    """Test a misdirected fetch is refused as a message, not an exception.
+async def test_sdlc_review_findings_should_refuse_a_path_outside_the_reviews_dir(tmp_path):
+    """Test a misdirected fetch is refused with the path named.
 
     Given:
         A document path outside `.sdlc/reviews/`.
     When:
         sdlc_review_findings is called with it.
     Then:
-        It should return an error string naming the refusal. A tool that
-        raises here would surface as a transport failure rather than as
-        something the agent can read and correct.
+        It should refuse as `invalid-document`, naming the path; the server
+        returns a refusal as a tool error the agent can read and correct.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     outside = tmp_path / "elsewhere.md"
     outside.write_text("# not a review document\n")
 
     # Act
-    result = await sdlc_review_findings(str(outside), ["B1"])
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review_findings(str(outside), ["B1"])
 
     # Assert
-    assert result.startswith("Error:")
-    assert "elsewhere.md" in result
+    assert refused.value.code == "invalid-document"
+    assert "elsewhere.md" in str(refused.value)
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_findings_should_name_an_id_the_document_lacks(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_findings_should_name_only_lines_the_tools_emit(tmp_path):
+    """Test the findings tool points at the path lines the review tools print.
+
+    Given:
+        The `sdlc_review_findings` description and its `invalid-document`
+        refusal.
+    When:
+        The description is read and a misdirected fetch is refused.
+    Then:
+        Both should name `Seeded document:`, the line a re-review carries,
+        and neither should name `Seeded from:`, which no return carries.
+    """
+    # Arrange
+    outside = tmp_path / "elsewhere.md"
+    outside.write_text("# not a review document\n")
+    tools = {t.name: t for t in await server.mcp.list_tools()}
+    description = tools["sdlc_review_findings"].description
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review_findings(str(outside), ["B1"])
+
+    # Assert
+    for text in (description, str(refused.value)):
+        assert "Seeded document:" in text
+        assert "Seeded from:" not in text
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_findings_should_name_an_id_the_document_lacks(tmp_path):
     """Test a missing id comes back named rather than as a short answer.
 
     Given:
@@ -2885,7 +2841,6 @@ async def test_sdlc_review_findings_should_name_an_id_the_document_lacks(
         caller cannot mistake absence for a finding it already understood.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
@@ -2897,9 +2852,7 @@ async def test_sdlc_review_findings_should_name_an_id_the_document_lacks(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_say_so_when_the_document_cannot_be_reread(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_implement_should_say_so_when_the_document_cannot_be_reread(tmp_path, mocker):
     """Test a document that vanished degrades loudly, not silently.
 
     Given:
@@ -2914,7 +2867,6 @@ async def test_sdlc_implement_should_say_so_when_the_document_cannot_be_reread(
         document over them.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=1)
     path.unlink()
@@ -2933,9 +2885,7 @@ async def test_sdlc_implement_should_say_so_when_the_document_cannot_be_reread(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_write_round_one_when_the_review_is_fresh(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_write_round_one_when_the_review_is_fresh(tmp_path):
     """Test a fresh review names round 1 and its metadata file.
 
     Given:
@@ -2946,9 +2896,6 @@ async def test_sdlc_review_should_write_round_one_when_the_review_is_fresh(
         It should name review-1.md as the write target, round 1, and a
         metadata file beside the document.
     """
-    # Arrange
-    monkeypatch.chdir(tmp_path)
-
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"])
 
@@ -2960,9 +2907,7 @@ async def test_sdlc_review_should_write_round_one_when_the_review_is_fresh(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_write_the_next_round_when_rereviewing_paths(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_write_the_next_round_when_rereviewing_paths(tmp_path):
     """Test a paths-mode re-review writes a new round beside the seeded one.
 
     Given:
@@ -2974,7 +2919,6 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_paths(
         target, leaving the seeded document as a read-only source.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act
@@ -2987,17 +2931,14 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_paths(
     assert sum(1 for line in lines if line.startswith("Review document:")) == 1
     assert "Review document: .sdlc/reviews/server/review-1.2.md" in directive
     assert "Seeded document: .sdlc/reviews/server/review-1.md" in directive
-    assert "Seeded from: .sdlc/reviews/server/review-1.md" in directive
+    assert "Seeded findings: 1 in .sdlc/reviews/server/review-1.md" in directive
     assert "Review round: 2" in directive
     assert "Review metadata: .sdlc/reviews/server/review-1.2.meta.json" in directive
-    assert "Rename foo to bar" in directive
     assert "Target PR:" not in directive
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(
-    tmp_path, monkeypatch, mocker
-):
+async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(tmp_path, mocker):
     """Test a PR-mode re-review writes a new round in the issue directory.
 
     Given:
@@ -3006,10 +2947,9 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(
         sdlc_review is called with a PR number and verify=1.
     Then:
         It should name review-1.2.md under issue-#7 as the write target and
-        render the seeded finding.
+        count the seeded finding.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
@@ -3021,11 +2961,18 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(
     assert "Target PR: #10" in directive
     assert "Review document: .sdlc/reviews/issue-#7/review-1.2.md" in directive
     assert "Review round: 2" in directive
-    assert "Rename foo to bar" in directive
+    assert "Seeded findings: 1 in .sdlc/reviews/issue-#7/review-1.md" in directive
+
+
+def _three_rounds(tmp_path):
+    """Write rounds 1, 2 and 3 of review 1 of the server paths target, naming B1, B2 and B3."""
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B1")
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B2", round=2)
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B3", round=3)
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_seed_from_the_latest_round(tmp_path, monkeypatch):
+async def test_sdlc_review_should_seed_from_the_latest_round(tmp_path):
     """Test a re-review seeds from the highest round on disk.
 
     Given:
@@ -3034,14 +2981,11 @@ async def test_sdlc_review_should_seed_from_the_latest_round(tmp_path, monkeypat
     When:
         sdlc_review is called with verify=1.
     Then:
-        It should seed from round 3 alone and name round 4 as the write
-        target.
+        It should seed from round 3, counting its one finding on the
+        `Seeded findings:` line, and name round 4 as the write target.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
-    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B1")
-    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B2", round=2)
-    write_review_doc(tmp_path, ".sdlc/reviews/server", 1, finding_id="B3", round=3)
+    _three_rounds(tmp_path)
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
@@ -3049,17 +2993,38 @@ async def test_sdlc_review_should_seed_from_the_latest_round(tmp_path, monkeypat
     # Assert
     directive = _review_directive(result)
     assert "Seeded document: .sdlc/reviews/server/review-1.3.md" in directive
+    assert "Seeded findings: 1 in " in directive
     assert "Review document: .sdlc/reviews/server/review-1.4.md" in directive
     assert "Review round: 4" in directive
-    assert "### B3 — " in directive
-    assert "### B1 — " not in directive
-    assert "### B2 — " not in directive
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_keep_to_the_requested_review_when_rereviewing(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_register_should_enumerate_only_the_latest_rounds_findings(tmp_path):
+    """Test register enumerates the seeded round's findings and no earlier round's.
+
+    Given:
+        Review 1 with rounds 1, 2 and 3 on disk, each naming a different
+        finding id, and a `--verify 1` round dispatched.
+    When:
+        sdlc_review_register records a reviewer.
+    Then:
+        It should enumerate round 3's B3 alone.
+    """
+    # Arrange
+    _three_rounds(tmp_path)
+    token = _round_token(await sdlc_review(paths=["src/sdlc/server.py"], verify=1))
+
+    # Act
+    register = await _registered(token)
+
+    # Assert
+    assert "- B3 | blocking | aie" in register
+    assert "- B1 |" not in register
+    assert "- B2 |" not in register
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_keep_to_the_requested_review_when_rereviewing(tmp_path):
     """Test a re-review stays on the review it was asked for.
 
     Given:
@@ -3071,7 +3036,6 @@ async def test_sdlc_review_should_keep_to_the_requested_review_when_rereviewing(
         3 nor seed review 2's finding.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 2, finding_id="B9")
 
@@ -3086,9 +3050,7 @@ async def test_sdlc_review_should_keep_to_the_requested_review_when_rereviewing(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_not_count_a_later_round_as_a_new_review(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_not_count_a_later_round_as_a_new_review(tmp_path):
     """Test a fresh review numbers itself past reviews, not past rounds.
 
     Given:
@@ -3099,7 +3061,6 @@ async def test_sdlc_review_should_not_count_a_later_round_as_a_new_review(
         It should name review-2.md as the write target.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1, round=2)
 
@@ -3113,9 +3074,7 @@ async def test_sdlc_review_should_not_count_a_later_round_as_a_new_review(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_rereview_a_hashed_slug_directory(
-    tmp_path, monkeypatch
-):
+async def test_sdlc_review_should_rereview_a_hashed_slug_directory(tmp_path):
     """Test a re-review resolves a glob target's hashed slug directory.
 
     Given:
@@ -3127,7 +3086,6 @@ async def test_sdlc_review_should_rereview_a_hashed_slug_directory(
         directory.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     paths = ["src/**/*.py", "tests/*.py"]
     slug = "src-py-tests-py-b174fbb7"
     write_review_doc(tmp_path, f".sdlc/reviews/{slug}", 1)
@@ -3138,35 +3096,33 @@ async def test_sdlc_review_should_rereview_a_hashed_slug_directory(
     # Assert
     directive = _review_directive(result)
     assert f"Review document: .sdlc/reviews/{slug}/review-1.2.md" in directive
-    assert f"Seeded from: .sdlc/reviews/{slug}/review-1.md" in directive
+    assert f"Seeded findings: 1 in .sdlc/reviews/{slug}/review-1.md" in directive
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_place_the_seeded_block_after_the_template(
-    tmp_path, monkeypatch
-):
-    """Test the seeded block trails every directive and the template.
+async def test_sdlc_review_should_place_the_seeded_block_after_the_round_token(tmp_path):
+    """Test the seeded block trails every directive.
 
     Given:
         A target with round 1 of review 1 on disk.
     When:
         sdlc_review is called with verify=1.
     Then:
-        It should emit the write-target and round directives before the
-        template and the seeded block after it.
+        It should emit the write-target, round and round-token directives
+        before the seeded block, and no template: that is phase 3's.
     """
     # Arrange
-    monkeypatch.chdir(tmp_path)
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
 
     # Assert
-    template = result.index("\n\nReview document template:")
-    assert result.index("\n\nReview round:") < template
-    assert result.index("\n\nReview metadata:") < template
-    assert template < result.index("\n\nSeeded findings —")
+    token = result.index("\n\nRound token:")
+    assert result.index("\n\nReview round:") < token
+    assert result.index("\n\nReview metadata:") < token
+    assert token < result.index("\nSeeded findings:")
+    assert "\n\nReview document template:" not in result
 
 
 @pytest.mark.asyncio
@@ -3247,13 +3203,13 @@ _NESTED_SKILL = (
 )
 
 
-def test_review_skill_should_strip_iterate_spans_by_default(mocker, tmp_path):
+def test_review_phase_should_strip_iterate_spans_by_default(mocker, tmp_path):
     """Test an ordinary review pays nothing for the loop's rules.
 
     Given:
         A skill with an iterate span outside any re-review span.
     When:
-        review_skill is called for a re-review without `iterate`.
+        review_phase(None, …) is called for a re-review without `iterate`.
     Then:
         It should drop the iterate span and every fence line, keeping the rest.
     """
@@ -3261,19 +3217,19 @@ def test_review_skill_should_strip_iterate_spans_by_default(mocker, tmp_path):
     _synthetic_skill(mocker, tmp_path, _NESTED_SKILL)
 
     # Act
-    result = review_skill(rereview=True)
+    result = review_phase(None, rereview=True)
 
     # Assert
     assert result == "shared\nrereview only\ntail\n"
 
 
-def test_review_skill_should_keep_iterate_spans_when_iterate(mocker, tmp_path):
+def test_review_phase_should_keep_iterate_spans_when_iterate(mocker, tmp_path):
     """Test an iterate assembly carries the iterate rules without their fences.
 
     Given:
         A skill with an iterate span outside any re-review span.
     When:
-        review_skill is called for a fresh round with `iterate=True`.
+        review_phase(None, …) is called for a fresh round with `iterate=True`.
     Then:
         It should keep the iterate span's body, drop the re-review span, and
         emit no fence line.
@@ -3282,7 +3238,7 @@ def test_review_skill_should_keep_iterate_spans_when_iterate(mocker, tmp_path):
     _synthetic_skill(mocker, tmp_path, _NESTED_SKILL)
 
     # Act
-    result = review_skill(rereview=False, iterate=True)
+    result = review_phase(None, rereview=False, iterate=True)
 
     # Assert
     assert result == "shared\niterate only\ntail\n"
@@ -3297,7 +3253,7 @@ def test_review_skill_should_keep_iterate_spans_when_iterate(mocker, tmp_path):
         (True, True, True),
     ],
 )
-def test_review_skill_should_keep_an_iterate_span_nested_in_a_rereview_span_only_when_both_are_kept(
+def test_review_phase_should_keep_an_iterate_span_nested_in_a_rereview_span_only_when_both_are_kept(
     mocker, tmp_path, rereview, iterate, kept
 ):
     """Test a nested span needs both of its modes.
@@ -3305,7 +3261,7 @@ def test_review_skill_should_keep_an_iterate_span_nested_in_a_rereview_span_only
     Given:
         An iterate span inside a re-review span.
     When:
-        review_skill is called in each of the four mode combinations.
+        review_phase(None, …) is called in each of the four mode combinations.
     Then:
         The nested line should survive only when both re-review and iterate
         are kept, since each marker type keeps its own depth.
@@ -3314,7 +3270,7 @@ def test_review_skill_should_keep_an_iterate_span_nested_in_a_rereview_span_only
     _synthetic_skill(mocker, tmp_path, _NESTED_SKILL)
 
     # Act
-    result = review_skill(rereview=rereview, iterate=iterate)
+    result = review_phase(None, rereview=rereview, iterate=iterate)
 
     # Assert
     assert ("rereview and iterate" in result) is kept
@@ -3328,7 +3284,7 @@ def test_review_skill_should_keep_an_iterate_span_nested_in_a_rereview_span_only
         ("a\n<!-- iterate:begin -->\nb\n", "iterate fence opened and never closed"),
     ],
 )
-def test_review_skill_should_raise_on_an_unbalanced_iterate_fence(
+def test_review_phase_should_raise_on_an_unbalanced_iterate_fence(
     mocker, tmp_path, text, message
 ):
     """Test a malformed iterate fence is refused rather than truncating.
@@ -3336,7 +3292,7 @@ def test_review_skill_should_raise_on_an_unbalanced_iterate_fence(
     Given:
         A skill whose iterate fence closes before it opens, or never closes.
     When:
-        review_skill is called with `iterate=True`, so nothing would be
+        review_phase(None, …) is called with `iterate=True`, so nothing would be
         stripped silently either way.
     Then:
         It should raise ValueError naming the iterate fence. An unclosed
@@ -3348,7 +3304,7 @@ def test_review_skill_should_raise_on_an_unbalanced_iterate_fence(
 
     # Act & assert
     with pytest.raises(ValueError, match=message):
-        review_skill(rereview=True, iterate=True)
+        review_phase(None, rereview=True, iterate=True)
 
 
 def _fenced_nodes():
@@ -3395,7 +3351,7 @@ def _render_fenced(nodes):
     rereview=st.booleans(),
     iterate=st.booleans(),
 )
-def test_review_skill_should_keep_a_line_only_when_every_enclosing_span_is_kept(
+def test_review_phase_should_keep_a_line_only_when_every_enclosing_span_is_kept(
     nodes, rereview, iterate, tmp_path_factory, mocker
 ):
     """Test the single strip pass keeps exactly the lines its modes admit.
@@ -3404,7 +3360,7 @@ def test_review_skill_should_keep_a_line_only_when_every_enclosing_span_is_kept(
         Any well-nested arrangement of re-review and iterate spans, nested in
         either order and to any depth, and any combination of modes.
     When:
-        review_skill assembles it.
+        review_phase(None, …) assembles it.
     Then:
         A line should survive exactly when every span enclosing it belongs to
         a kept mode, in its original order, and no fence line should survive.
@@ -3423,7 +3379,7 @@ def test_review_skill_should_keep_a_line_only_when_every_enclosing_span_is_kept(
 
     # Act
     _synthetic_skill(mocker, directory, text)
-    result = review_skill(rereview=rereview, iterate=iterate)
+    result = review_phase(None, rereview=rereview, iterate=iterate)
 
     # Assert
     assert result == expected
@@ -4064,14 +4020,15 @@ async def test_sdlc_iterate_gate_should_need_the_file_set_for_a_new_run():
     When:
         sdlc_iterate_gate is called.
     Then:
-        It should not record the gate and should leave no state.
+        It should refuse as `missing-arguments` and leave no state.
     """
     # Act
-    result = await sdlc_iterate_gate(40)
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_gate(40)
 
     # Assert
-    assert result.startswith("Gate not recorded")
-    assert "approved_files" in result
+    assert refused.value.code == "missing-arguments"
+    assert "approved_files" in str(refused.value)
     assert not STATE.exists()
 
 
@@ -4221,16 +4178,17 @@ async def test_sdlc_iterate_round_should_reject_a_path_that_is_not_a_round():
     When:
         sdlc_iterate_round is called with a path not named review-<N>[.<k>].md.
     Then:
-        It should say it is not a review round document.
+        It should refuse as `not-a-round-document`.
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
 
     # Act
-    result = await sdlc_iterate_round(40, ".sdlc/reviews/issue-#40/notes.md")
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_round(40, ".sdlc/reviews/issue-#40/notes.md")
 
     # Assert
-    assert result.startswith("Not a review round document")
+    assert refused.value.code == "not-a-round-document"
 
 
 @pytest.mark.asyncio
@@ -4430,36 +4388,35 @@ async def test_sdlc_iterate_record_should_name_a_missing_argument(kwargs, messag
     await sdlc_iterate_gate(40, approved_files=["src/**"])
 
     # Act
-    result = await sdlc_iterate_record(40, **kwargs)
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_record(40, **kwargs)
 
     # Assert
-    assert result == message
+    assert refused.value.code == "missing-arguments"
+    assert refused.value.subject == message
     assert load_state()["status"] == "running"
 
 
-def test_sdlc_iterate_record_should_document_every_event_in_its_args():
-    """Test the published event argument names every event the tool accepts.
+def test_sdlc_iterate_record_should_document_every_event_in_its_description():
+    """Test the published description names every event the tool accepts.
 
     Given:
         The event Literal of sdlc_iterate_record's signature.
     When:
-        The docstring's Args entry for event is read.
+        The tool's description is read.
     Then:
-        It should name every value of the Literal, and the finalize bullet
-        should place the event after any regroup.
+        It should name every value of the Literal.
     """
     # Arrange
     events = typing.get_args(inspect.signature(sdlc_iterate_record).parameters["event"].annotation)
     doc = inspect.getdoc(sdlc_iterate_record)
-    entry = re.search(r"^    event: (.*?)^    \w", doc, flags=re.MULTILINE | re.DOTALL).group(1)
 
     # Act
-    missing = [event for event in events if f"`{event}`" not in entry]
+    missing = [event for event in events if f"`{event}`" not in doc]
 
     # Assert
     assert len(events) == 7
     assert missing == []
-    assert "after the finalize autosquash and any regroup" in doc
 
 
 @pytest.mark.asyncio
@@ -4692,8 +4649,8 @@ async def test_sdlc_iterate_round_should_refuse_a_second_round_before_the_freeze
     When:
         sdlc_iterate_round is called for round 2.
     Then:
-        It should answer `Round not recorded:` naming sdlc_iterate_freeze,
-        and record nothing.
+        It should refuse as `not-frozen`, naming sdlc_iterate_freeze, and
+        record nothing.
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
@@ -4701,11 +4658,12 @@ async def test_sdlc_iterate_round_should_refuse_a_second_round_before_the_freeze
     before = STATE.read_text()
 
     # Act
-    result = await sdlc_iterate_round(40, write_round(tmp_path, round=2))
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_round(40, write_round(tmp_path, round=2))
 
     # Assert
-    assert result.startswith("Round not recorded:")
-    assert "sdlc_iterate_freeze" in result
+    assert refused.value.code == "not-frozen"
+    assert "sdlc_iterate_freeze" in str(refused.value)
     assert STATE.read_text() == before
 
 
@@ -4777,12 +4735,11 @@ async def test_sdlc_review_facets_should_refuse_malformed_findings(findings):
         It should refuse, naming the expected shape.
     """
     # Act
-    result = await sdlc_review_facets(findings)
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review_facets(findings)
 
     # Assert
-    assert result == (
-        "Facets not resolved: findings must be a list of objects, each with an id and a reference."
-    )
+    assert refused.value.code == "invalid-findings"
 
 
 @pytest.mark.asyncio
@@ -4994,3 +4951,1849 @@ async def test_sdlc_iterate_record_should_refuse_a_graph_refresh_that_is_not_due
 
     # Assert
     assert result == "Event not recorded: no knowledge-graph refresh is due."
+
+
+# --- Phased review disclosure, the round token, refusals and the listing (#53) ---
+
+
+def _round_token(result):
+    """The `Round token:` value a dispatch return carries."""
+    return re.search(r"^Round token: ([0-9a-f]{16})$", result, re.M).group(1)
+
+
+def _record_of(token):
+    return json.loads(next(Path(".sdlc/reviews").glob(f"*/dispatch/{token}/round.json")).read_text())
+
+
+async def _dispatched(paths=("src/sdlc/server.py",), **kwargs):
+    """Dispatch a paths-mode round and return its token."""
+    return _round_token(await sdlc_review(paths=list(paths), **kwargs))
+
+
+async def _registered(token, role="general-purpose"):
+    return await sdlc_review_register(token, [{"role": role, "reviewer": f"{role}-1"}])
+
+
+async def _write_round(tmp_path, *, sealed, paths=("src/sdlc/server.py",)):
+    """Run a paths-mode round through all three phases and write its document.
+
+    ``sealed`` writes the round token on the header's `**Round token:**`
+    line, as the template asks; without it the round is phased but unsealed.
+    """
+    token = await _dispatched(paths)
+    await _registered(token)
+    await sdlc_review_consolidate(token)
+    await sdlc_review_finalize(token)
+    document = Path(_record_of(token)["document"])
+    write_review_doc(tmp_path, document.parent.as_posix(), 1)
+    if sealed:
+        text = document.read_text()
+        document.write_text(text.replace("\n", f"\n\n**Round token:** `{token}`\n", 1))
+    return document, token
+
+
+class TestRefusal:
+    def test___init___should_render_a_stable_first_line(self):
+        """Test a refusal's text leads with its code and subject.
+
+        Given:
+            A code, subject, governing instruction and next call.
+        When:
+            A Refusal is constructed.
+        Then:
+            It should be a ValueError whose text is the `Refused (<code>):`
+            line, the governing instruction, the next call and the retry
+            line, in that order.
+        """
+        # Act
+        refusal = server.Refusal("unknown-token", "round token 'x'", "Tokens are minted.", "call sdlc_review")
+
+        # Assert
+        assert isinstance(refusal, ValueError)
+        assert str(refusal) == refusal.render()
+        assert str(refusal).splitlines() == [
+            "Refused (unknown-token): round token 'x'",
+            "Tokens are minted.",
+            "Next: call sdlc_review",
+            "Correct the call and retry once; a second refusal is reported, not retried.",
+        ]
+
+    @settings(max_examples=60)
+    @given(st.text(min_size=0, max_size=4_000), st.text(min_size=1, max_size=200).filter(lambda s: "\n" not in s))
+    def test_render_should_stay_within_the_limit(self, governs, subject):
+        """Test a refusal never exceeds its character limit.
+
+        Given:
+            Any governing instruction up to 4,000 characters and any one-line
+            subject.
+        When:
+            The refusal is rendered.
+        Then:
+            It should be at most 1,500 characters, keep its first line, and
+            end with the retry instruction.
+        """
+        # Act
+        text = server.Refusal("invalid-arguments", subject, governs, "call it again").render()
+
+        # Assert
+        assert len(text) <= server.Refusal.LIMIT == 1_500
+        assert text.startswith(f"Refused (invalid-arguments): {subject}\n")
+        assert text.endswith("Correct the call and retry once; a second refusal is reported, not retried.")
+
+
+    @settings(max_examples=60)
+    @given(
+        st.text(st.characters(blacklist_categories=("Cc", "Cs", "Zl", "Zp")), min_size=1_500, max_size=6_000),
+        st.text(max_size=2_000),
+    )
+    def test_render_should_keep_the_next_call_whatever_the_subject(self, subject, governs):
+        """Test a long subject cannot push the next call out of a refusal.
+
+        Given:
+            A subject alone longer than the limit, and any governing text.
+        When:
+            The refusal is rendered.
+        Then:
+            It should start with its code, end with the whole `Next:` line
+            and the retry instruction, and fit the limit, the subject cut
+            with an ellipsis.
+        """
+        # Act
+        text = server.Refusal("invalid-reviewers", subject, governs, "sdlc_review_register(t, reviewers=[…])").render()
+
+        # Assert
+        assert len(text) <= server.Refusal.LIMIT
+        assert text.startswith("Refused (invalid-reviewers): ")
+        assert text.endswith(
+            "\nNext: sdlc_review_register(t, reviewers=[…])\n"
+            "Correct the call and retry once; a second refusal is reported, not retried."
+        )
+        assert "…" in text.split("\n", 1)[0]
+
+    def test___init___should_reject_a_code_outside_codes(self):
+        """Test a refusal cannot carry a code the documented set omits.
+
+        Given:
+            A code that is not in `Refusal.CODES`.
+        When:
+            A Refusal is constructed with it.
+        Then:
+            It should raise ValueError naming the code.
+        """
+        # Act & assert
+        with pytest.raises(ValueError, match="unknown refusal code 'made-up'"):
+            server.Refusal("made-up", "subject", "governs", "next")
+
+    @pytest.mark.parametrize("code", sorted(server.Refusal.ESCALATES))
+    def test_render_should_say_an_escalating_refusal_is_not_retried(self, code):
+        """Test a refusal that depends on the review on disk does not invite a retry.
+
+        Given:
+            A code in `Refusal.ESCALATES`.
+        When:
+            The refusal is rendered.
+        Then:
+            Its last line should say retrying does not help, not to retry
+            once.
+        """
+        # Act
+        text = server.Refusal(code, "subject", "governs", "stop and tell the user").render()
+
+        # Assert
+        assert text.endswith(server.Refusal.ESCALATE)
+        assert "retry once" not in text
+
+    def test_unsealed_should_name_the_header_line_for_a_finalized_round(self):
+        """Test a finalized round missing only its header line may be stamped by the user.
+
+        Given:
+            An UnsealedRound whose round was finalized and lacks only its
+            `**Round token:**` line.
+        When:
+            Refusal.unsealed renders it.
+        Then:
+            Its next step should leave the edit to the user — stop and tell
+            the user, who may add that line with the finalized token, unquoted
+            — then the retried call.
+        """
+        # Arrange
+        exc = dispatch_record.UnsealedRound("unsealed", stampable="0123456789abcdef")
+
+        # Act
+        refusal = server.Refusal.unsealed(exc, "review-1", "call sdlc_review again")
+
+        # Assert
+        assert refusal.code == "unsealed-round"
+        assert refusal.next_call.startswith("stop and tell the user, who may add the header line")
+        assert "**Round token:** 0123456789abcdef " in refusal.next_call
+        assert "`" not in refusal.next_call
+        assert refusal.next_call.endswith("then call sdlc_review again")
+
+    def test_unsealed_should_send_a_round_written_outside_the_phases_to_the_user(self):
+        """Test a round never finalized is not sealed after the fact.
+
+        Given:
+            An UnsealedRound with nothing to stamp.
+        When:
+            Refusal.unsealed renders it.
+        Then:
+            Its next step should tell the agent to stop and tell the user,
+            and should say neither to write the token nor to remove the
+            document.
+        """
+        # Arrange
+        exc = dispatch_record.UnsealedRound("unsealed")
+
+        # Act
+        text = server.Refusal.unsealed(exc, "review-1", "call sdlc_review again").render()
+
+        # Assert
+        assert "stop and tell the user" in text
+        assert "write its token" not in text
+        assert "remove the document" not in text
+        assert "Round token:** `" not in text
+
+
+@pytest.mark.asyncio
+async def test_call_tool_should_name_a_few_validation_errors_and_count_the_rest():
+    """Test a refusal from many validation errors keeps its next call.
+
+    Given:
+        sdlc_guides_for called with a hundred non-string paths.
+    When:
+        It is called through the server's call handler.
+    Then:
+        The refusal should name three problems, count the other 97, end
+        with the `Next:` line and the retry instruction, and fit the limit.
+    """
+    # Act
+    result = await server.mcp.call_tool("sdlc_guides_for", {"paths": [1] * 100, "kind": "test"})
+
+    # Assert
+    text = result.content[0].text
+    assert result.isError
+    assert text.startswith("Refused (invalid-arguments): sdlc_guides_for — ")
+    assert "… and 97 more" in text.splitlines()[0]
+    assert "\nNext: call sdlc_guides_for again" in text
+    assert text.endswith("Correct the call and retry once; a second refusal is reported, not retried.")
+    assert len(text) <= server.Refusal.LIMIT
+
+
+@pytest.mark.asyncio
+async def test_call_tool_should_return_a_refusal_as_a_tool_error():
+    """Test a refused call reaches the client as an isError result.
+
+    Given:
+        sdlc_review called with no target.
+    When:
+        It is called through the server's call handler.
+    Then:
+        It should return an isError result whose text is the refusal, with
+        `Refused (one-target):` on its first line and no FastMCP prefix.
+    """
+    # Act
+    result = await server.mcp.call_tool("sdlc_review", {})
+
+    # Assert
+    assert result.isError is True
+    text = result.content[0].text
+    assert text.startswith("Refused (one-target): pr_number or paths\n")
+    assert "Error executing tool" not in text
+    assert "Next: sdlc_review(pr_number=<PR>)" in text
+    assert len(text) <= 1_500
+
+
+@pytest.mark.asyncio
+async def test_call_tool_should_refuse_arguments_that_fail_the_schema():
+    """Test a schema-validation failure is a refusal, not a bare error.
+
+    Given:
+        sdlc_review_register called with a non-string token and a
+        non-list reviewers argument.
+    When:
+        It is called through the server's call handler.
+    Then:
+        It should return an isError `Refused (invalid-arguments)` result
+        naming both arguments, the tool's purpose and the call to make.
+    """
+    # Act
+    result = await server.mcp.call_tool("sdlc_review_register", {"token": 5, "reviewers": "x"})
+
+    # Assert
+    assert result.isError is True
+    text = result.content[0].text
+    first, purpose, *_ = text.splitlines()
+    assert first.startswith("Refused (invalid-arguments): sdlc_review_register — ")
+    assert "token:" in first and "reviewers:" in first
+    assert purpose == "Record which reviewers a review round dispatches, before any is spawned."
+    assert "Next: call sdlc_review_register again" in text
+    assert len(text) <= 1_500
+
+
+@pytest.mark.asyncio
+async def test_call_tool_should_propagate_an_error_that_is_not_a_refusal(mocker):
+    """Test only refusals are turned into refusal results.
+
+    Given:
+        A PR review whose closing-issue lookup fails with an unexpected error.
+    When:
+        sdlc_review is called through the server's call handler.
+    Then:
+        It should raise FastMCP's ToolError rather than render a refusal.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", side_effect=RuntimeError("boom"))
+
+    # Act & assert
+    with pytest.raises(ToolError, match="boom"):
+        await server.mcp.call_tool("sdlc_review", {"pr_number": 3})
+
+
+async def _listing():
+    """The shipped tools of `tools/list`, as the compact JSON a client receives.
+
+    The #56 spike's release server registers extra tools on this same
+    `FastMCP` instance when its tests import it, so the listing is narrowed
+    to the tools `sdlc.server` itself defines.
+    """
+    return [
+        t.model_dump(mode="json", by_alias=True, exclude_none=True)
+        for t in await server.mcp.list_tools()
+        if getattr(getattr(server, t.name, None), "__module__", None) == "sdlc.server"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget():
+    """Test the tool listing a client loads stays small.
+
+    Given:
+        The server's registered tools.
+    When:
+        tools/list is dumped as compact JSON.
+    Then:
+        Every description should be at most 1,200 characters, averaging at
+        most 400, and the whole listing at most 20,000 characters.
+    """
+    # Act
+    tools = await _listing()
+
+    # Assert
+    sizes = {t["name"]: len(t["description"]) for t in tools}
+    assert max(sizes.values()) <= 1_200, sizes
+    assert sum(sizes.values()) / len(sizes) <= 400, sizes
+    assert len(json.dumps(tools, separators=(",", ":"))) <= 20_000
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_lead_every_description_with_its_purpose():
+    """Test each description says what the tool is for, then when to call it.
+
+    Given:
+        The server's registered tools.
+    When:
+        Each description is read.
+    Then:
+        Its first paragraph should be one sentence of purpose, its second
+        should open with when to call it (`Call` or `Only`), and none should
+        carry an `Args:` block.
+    """
+    # Act
+    tools = await _listing()
+
+    # Assert
+    for tool in tools:
+        purpose, when, *_ = tool["description"].strip().split("\n\n")
+        assert "\n" not in purpose and purpose.endswith("."), tool["name"]
+        assert when.startswith(("Call ", "Only ")), tool["name"]
+        assert "Args:" not in tool["description"], tool["name"]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_title_and_annotate_every_tool():
+    """Test every tool carries a title and its annotations.
+
+    Given:
+        The server's registered tools.
+    When:
+        tools/list is read.
+    Then:
+        Every tool should have a title and an annotations object with a
+        boolean openWorldHint; prose tools should carry no output schema and
+        the list-returning tools keep theirs.
+    """
+    # Act
+    tools = await _listing()
+
+    # Assert
+    assert {"sdlc_review_register", "sdlc_review_consolidate", "sdlc_review_finalize"} <= {t["name"] for t in tools}
+    for tool in tools:
+        assert tool.get("title"), tool["name"]
+        assert isinstance(tool["annotations"].get("openWorldHint"), bool), tool["name"]
+        returns = inspect.signature(getattr(server, tool["name"])).return_annotation
+        if returns is str:
+            assert "outputSchema" not in tool, tool["name"]
+        else:
+            assert "outputSchema" in tool, tool["name"]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_mark_the_repo_resolving_stage_tools_open_world():
+    """Test every stage tool that resolves the target repo is open-world.
+
+    Given:
+        The server's registered tools.
+    When:
+        Their annotations are read.
+    Then:
+        Each stage tool that resolves the target repo should be open-world.
+    """
+    # Act
+    hints = {t["name"]: t["annotations"] for t in await _listing()}
+
+    # Assert
+    for name in ("sdlc_issue", "sdlc_implement", "sdlc_test", "sdlc_commit", "sdlc_pr", "sdlc_review"):
+        assert hints[name]["openWorldHint"] is True, name
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_mark_only_the_record_and_revert_tools_destructive():
+    """Test the destructive hint is set where it applies and denied elsewhere.
+
+    Given:
+        The server's registered tools.
+    When:
+        Their annotations are read.
+    Then:
+        The record and revert tools should be destructive, a read-only tool
+        should carry no destructive hint, and every other tool should be
+        explicitly not destructive (the MCP default is destructive).
+    """
+    # Act
+    hints = {t["name"]: t["annotations"] for t in await _listing()}
+
+    # Assert
+    destructive = ("sdlc_iterate_record", "sdlc_iterate_revert")
+    for name, hint in hints.items():
+        if name in destructive:
+            assert hint.get("destructiveHint") is True, name
+        elif hint.get("readOnlyHint"):
+            assert hint.get("destructiveHint") is None, name
+        else:
+            assert hint.get("destructiveHint") is False, name
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_mark_the_freeze_tool_idempotent():
+    """Test the freeze tool is idempotent.
+
+    Given:
+        The server's registered tools.
+    When:
+        Their annotations are read.
+    Then:
+        sdlc_iterate_freeze should carry the idempotent hint.
+    """
+    # Act
+    hints = {t["name"]: t["annotations"] for t in await _listing()}
+
+    # Assert
+    assert hints["sdlc_iterate_freeze"].get("idempotentHint") is True
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_mark_the_lookup_tools_read_only_and_closed_world():
+    """Test the lookup tools are read-only and closed-world.
+
+    Given:
+        The server's registered tools.
+    When:
+        Their annotations are read.
+    Then:
+        Each lookup tool should be read-only and not open-world.
+    """
+    # Act
+    hints = {t["name"]: t["annotations"] for t in await _listing()}
+
+    # Assert
+    for name in ("sdlc_guides_for", "sdlc_roles", "sdlc_role_scope", "sdlc_review_findings", "sdlc_understand_chat"):
+        assert hints[name].get("readOnlyHint") is True, name
+        assert hints[name]["openWorldHint"] is False, name
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_be_identical_across_calls():
+    """Test the listing is stable, so a client's prompt-cache prefix holds.
+
+    Given:
+        The server.
+    When:
+        tools/list is called twice.
+    Then:
+        Both listings should be identical and identically ordered.
+    """
+    # Act
+    first = json.dumps(await _listing(), separators=(",", ":"))
+    second = json.dumps(await _listing(), separators=(",", ":"))
+
+    # Assert
+    assert first == second
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_declare_no_larger_result_size():
+    """Test no tool asks a client for more than its default result size.
+
+    Given:
+        The server's registered tools.
+    When:
+        Their definitions are read.
+    Then:
+        None should carry `_meta`: every return fits 50,000 characters, the
+        `--verify` dispatch included, so none needs a client-specific limit.
+    """
+    # Act
+    tools = {t["name"]: t for t in await _listing()}
+
+    # Assert
+    assert [n for n, t in tools.items() if "_meta" in t] == []
+
+
+def test_instructions_should_describe_phased_delivery_within_the_cap():
+    """Test the server instructions fit the client cap and describe phases.
+
+    Given:
+        The server instructions.
+    When:
+        They are read.
+    Then:
+        They should be under 4,096 characters, lead with the stage names,
+        name the three review calls and the refusal shape, and no longer
+        say a tool returns the full workflow instructions.
+    """
+    # Act
+    text = server.INSTRUCTIONS
+
+    # Assert
+    assert len(text) < 4_096
+    assert text.startswith("SDLC pipeline for LLM agents: issue, implement, test, commit, pr, review")
+    assert "disclosed in phases" in text
+    for call in ("sdlc_review ", "sdlc_review_consolidate", "sdlc_review_finalize"):
+        assert call in text, call
+    assert "`Refused (<code>): …`" in text
+    assert "full workflow" not in text
+    assert server.mcp.instructions == text
+
+
+def test_review_phase_should_raise_when_the_phase_is_unknown():
+    """Test only the four phases assemble.
+
+    Given:
+        A phase name that is not dispatch, register, consolidate or finalize.
+    When:
+        review_phase is called.
+    Then:
+        It should raise ValueError naming the phases.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="dispatch"):
+        review_phase("verify", rereview=False)
+
+
+_PHASED_SKILL = (
+    "---\nname: review\n---\n\n"
+    "shared\n"
+    "<!-- phase: dispatch -->\n"
+    "dispatch only\n"
+    "<!-- pr:begin -->\n"
+    "dispatch pr\n"
+    "<!-- pr:end -->\n"
+    "<!-- paths:begin -->\n"
+    "dispatch paths\n"
+    "<!-- paths:end -->\n"
+    "<!-- phase:end -->\n"
+    "<!-- phase: consolidate, finalize -->\n"
+    "later phases\n"
+    "<!-- rereview:begin -->\n"
+    "later rereview\n"
+    "<!-- rereview:end -->\n"
+    "<!-- phase:end -->\n"
+    "tail\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected"),
+    [
+        ("dispatch", "shared\ndispatch only\ndispatch pr\ndispatch paths\ntail\n"),
+        ("consolidate", "shared\nlater phases\ntail\n"),
+        ("finalize", "shared\nlater phases\ntail\n"),
+    ],
+)
+def test_review_phase_should_keep_shared_text_and_its_own_spans(mocker, tmp_path, phase, expected):
+    """Test a phase is the unfenced text plus the spans fenced for it.
+
+    Given:
+        A skill with front matter, shared text and spans fenced for dispatch
+        and for the two later phases.
+    When:
+        review_phase assembles each phase as a fresh round in both modes.
+    Then:
+        It should keep the shared text and that phase's spans, and drop the
+        front matter, every fence line and every other phase's span.
+    """
+    # Arrange
+    _synthetic_skill(mocker, tmp_path, _PHASED_SKILL)
+
+    # Act
+    text = review_phase(phase, rereview=False)
+
+    # Assert
+    assert text == expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "kept", "dropped"),
+    [("pr", "dispatch pr", "dispatch paths"), ("paths", "dispatch paths", "dispatch pr")],
+)
+def test_review_phase_should_drop_the_other_target_modes_blocks(mocker, tmp_path, mode, kept, dropped):
+    """Test a target mode is not handed the other mode's whole blocks.
+
+    Given:
+        A dispatch span holding a PR-only and a paths-only block.
+    When:
+        review_phase assembles dispatch for one target mode.
+    Then:
+        It should keep that mode's block and drop the other's.
+    """
+    # Arrange
+    _synthetic_skill(mocker, tmp_path, _PHASED_SKILL)
+
+    # Act
+    text = review_phase("dispatch", rereview=False, mode=mode)
+
+    # Assert
+    assert kept in text
+    assert dropped not in text
+
+
+def test_review_phase_should_keep_rereview_spans_inside_a_phase_only_on_rereview(mocker, tmp_path):
+    """Test the phase axis composes with the re-review axis.
+
+    Given:
+        A re-review span inside the later phases' fence.
+    When:
+        consolidate is assembled fresh and as a re-review.
+    Then:
+        The span should appear only in the re-review assembly.
+    """
+    # Arrange
+    _synthetic_skill(mocker, tmp_path, _PHASED_SKILL)
+
+    # Act
+    fresh = review_phase("consolidate", rereview=False)
+    rereview = review_phase("consolidate", rereview=True)
+
+    # Assert
+    assert "later rereview" not in fresh
+    assert "later rereview" in rereview
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("<!-- phase: dispatch -->\n<!-- phase: finalize -->\nx\n<!-- phase:end -->\n", "opened inside another"),
+        ("x\n<!-- phase:end -->\n", "unbalanced phase fence"),
+        ("<!-- phase: dispatch -->\nx\n", "phase fence opened and never closed"),
+        ("<!-- phase: verify -->\nx\n<!-- phase:end -->\n", "unknown phase"),
+        ("<!-- pr:begin -->\nx\n", "pr fence opened and never closed"),
+    ],
+)
+def test_review_phase_should_raise_when_a_fence_is_malformed(mocker, tmp_path, text, message):
+    """Test a malformed fence fails loudly rather than deleting the prompt.
+
+    Given:
+        A skill with a nested, unbalanced, unclosed or unknown phase fence,
+        or an unclosed mode fence.
+    When:
+        review_phase is called.
+    Then:
+        It should raise ValueError naming review.md and the fault.
+    """
+    # Arrange
+    _synthetic_skill(mocker, tmp_path, text)
+
+    # Act & assert
+    with pytest.raises(ValueError, match=f"review.md: .*{message}"):
+        review_phase("dispatch", rereview=False)
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    st.lists(
+        st.one_of(
+            st.none(),
+            st.sets(st.sampled_from(server.PHASES), min_size=1).map(lambda s: tuple(p for p in server.PHASES if p in s)),
+        ),
+        min_size=1,
+        max_size=12,
+    )
+)
+def test_review_phase_should_place_each_line_in_exactly_its_phases(mocker, tmp_path, assignment):
+    """Test the phase axis partitions the skill as its fences say.
+
+    Given:
+        Any sequence of lines, each unfenced or fenced for a non-empty set of
+        phases.
+    When:
+        Each phase is assembled.
+    Then:
+        Each line should appear in exactly the phases its fence names, and
+        an unfenced line in each phase.
+    """
+    # Arrange
+    source = []
+    for n, phases in enumerate(assignment):
+        if phases is None:
+            source.append(f"line {n}\n")
+        else:
+            source += [f"<!-- phase: {', '.join(phases)} -->\n", f"line {n}\n", "<!-- phase:end -->\n"]
+    _synthetic_skill(mocker, tmp_path, "".join(source))
+
+    # Act
+    assembled = {p: review_phase(p, rereview=False).splitlines() for p in server.PHASES}
+
+    # Assert
+    for phase, lines in assembled.items():
+        assert lines == [
+            f"line {n}" for n, phases in enumerate(assignment) if phases is None or phase in phases
+        ]
+
+
+def test_review_phase_should_strand_no_line_of_the_review_skill():
+    """Test every line of the review skill reaches some phase.
+
+    Given:
+        The review skill assembled whole, with every re-review and iterate
+        span kept.
+    When:
+        Each phase is assembled with the same spans and both modes.
+    Then:
+        Every line of the whole skill below its front matter should appear
+        in at least one phase.
+    """
+    # Arrange
+    whole = review_phase(None, rereview=True, iterate=True).split("\n---\n", 1)[1]
+
+    # Act
+    phased = set()
+    for phase in server.PHASES:
+        phased.update(review_phase(phase, rereview=True, iterate=True).splitlines())
+
+    # Assert
+    stranded = [line for line in whole.splitlines() if line.strip() and line not in phased]
+    assert stranded == []
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_mint_a_round_token_and_its_dispatch_record():
+    """Test a dispatched round is recorded by the server, keyed by a token.
+
+    Given:
+        A fresh paths-mode review with two roles.
+    When:
+        sdlc_review is called.
+    Then:
+        It should end with a `Round token:` line naming the three later
+        calls, and the record on disk should hold the round's mode, target,
+        document, metadata path, round, roles and composition, with no
+        reviewer registered and no later phase served.
+    """
+    # Act
+    result = await sdlc_review(paths=["src/sdlc/server.py"], roles=["general-purpose", "aie"], subagents=2)
+
+    # Assert
+    token = _round_token(result)
+    assert f"Next calls: sdlc_review_register({token}, reviewers=[…])" in result
+    assert f"sdlc_review_consolidate({token})" in result
+    assert f"sdlc_review_finalize({token})" in result
+    record = _record_of(token)
+    assert record["mode"] == "paths"
+    assert record["target"] == ["src/sdlc/server.py"]
+    assert record["document"] == ".sdlc/reviews/server/review-1.md"
+    assert record["metadata"] == ".sdlc/reviews/server/review-1.meta.json"
+    assert record["round"] == 1
+    assert record["roles"] == ["general-purpose", "aie"]
+    assert record["reviewers_per_role"] == 2
+    assert record["iterate"] is False
+    assert record["reviewers"] == []
+    assert record["consolidated_at"] is None and record["finalized_at"] is None
+
+
+async def _verify_round(tmp_path, mocker, mode, iterate):
+    """Dispatch a `--verify` round seeded with round 1's B1, raised by aie; return it, its token and directory."""
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    directory = ".sdlc/reviews/issue-#7" if mode == "pr" else ".sdlc/reviews/server"
+    write_review_doc(tmp_path, directory, 1)
+    target = {"pr_number": 10} if mode == "pr" else {"paths": ["src/sdlc/server.py"]}
+    dispatch = await sdlc_review(**target, verify=1, roles=["aie"], iterate=iterate)
+    return dispatch, _round_token(dispatch), directory
+
+
+_VERIFY_MODES = [
+    pytest.param(mode, iterate, id=f"{mode}-{'iterate' if iterate else 'ordinary'}")
+    for mode in ("pr", "paths")
+    for iterate in (False, True)
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "iterate"), _VERIFY_MODES)
+async def test_sdlc_review_should_carry_the_brief_and_round_directives_on_a_rereview(tmp_path, mocker, mode, iterate):
+    """Test a `--verify` dispatch carries the brief and directives but no seeded finding.
+
+    Given:
+        A target whose round 1 holds B1, raised by aie, in each target mode,
+        ordinary or iterate.
+    When:
+        sdlc_review is called with `verify=1`.
+    Then:
+        It should carry the reviewer brief and every round directive, and
+        neither the phase-2 message nor B1 below the rule.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    directory = ".sdlc/reviews/issue-#7" if mode == "pr" else ".sdlc/reviews/server"
+    write_review_doc(tmp_path, directory, 1)
+    target = {"pr_number": 10} if mode == "pr" else {"paths": ["src/sdlc/server.py"]}
+
+    # Act
+    dispatch = await sdlc_review(**target, verify=1, roles=["aie"], iterate=iterate)
+
+    # Assert
+    token = _round_token(dispatch)
+    assert "You are a **reviewer** for the SDLC `review` skill" in dispatch
+    for directive in ("Re-review: review-1", "Seeded document: ", "Review document: ", "Review round: 2", "Review metadata: ", f"Round token: {token}"):
+        assert directive in dispatch, directive
+    assert "**Phase 2 — reconcile.**" not in dispatch
+    assert "B1" not in dispatch.split("\n---\n", 1)[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "iterate"), _VERIFY_MODES)
+async def test_sdlc_review_register_should_carry_the_phase_two_message_on_a_rereview(tmp_path, mocker, mode, iterate):
+    """Test register carries what the reviewers' second turn needs.
+
+    Given:
+        A `--verify` round seeded with B1, raised by aie, in each target
+        mode, ordinary or iterate.
+    When:
+        sdlc_review_register records one aie reviewer.
+    Then:
+        It should carry the phase-2 message, B1 in the seeded enumeration
+        and B1 routed to that reviewer.
+    """
+    # Arrange
+    _, token, _ = await _verify_round(tmp_path, mocker, mode, iterate)
+
+    # Act
+    register = await _registered(token, role="aie")
+
+    # Assert
+    assert "**Phase 2 — reconcile.**" in register
+    assert "- B1 | blocking | aie" in register
+    assert "- `aie` (aie-1): B1" in register
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "iterate"), _VERIFY_MODES)
+async def test_sdlc_review_consolidate_should_carry_step_8_and_the_dispatch_record_on_a_rereview(tmp_path, mocker, mode, iterate):
+    """Test consolidate carries step 8 and the record on a `--verify` round.
+
+    Given:
+        A registered `--verify` round in each target mode, ordinary or
+        iterate.
+    When:
+        sdlc_review_consolidate is called.
+    Then:
+        It should carry step 8 and the dispatch record, named by its path.
+    """
+    # Arrange
+    _, token, directory = await _verify_round(tmp_path, mocker, mode, iterate)
+    await _registered(token, role="aie")
+
+    # Act
+    consolidate = await sdlc_review_consolidate(token)
+
+    # Assert
+    assert "### 8. Consolidate the findings" in consolidate
+    assert f"Dispatch record ({directory}/dispatch/{token}/round.json):" in consolidate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "iterate"), _VERIFY_MODES)
+async def test_sdlc_review_finalize_should_carry_steps_9_to_11_and_the_template_on_a_rereview(tmp_path, mocker, mode, iterate):
+    """Test finalize carries the write and the template on a `--verify` round.
+
+    Given:
+        A consolidated `--verify` round in each target mode, ordinary or
+        iterate.
+    When:
+        sdlc_review_finalize is called.
+    Then:
+        It should carry steps 9, 10 and 11, the next round's write target
+        and the template.
+    """
+    # Arrange
+    _, token, directory = await _verify_round(tmp_path, mocker, mode, iterate)
+    await _registered(token, role="aie")
+    await sdlc_review_consolidate(token)
+
+    # Act
+    finalize = await sdlc_review_finalize(token)
+
+    # Assert
+    for step in ("### 9. Finalize the consolidated document", "### 10. Write the review document", "### 11. Prompt the user with next steps"):
+        assert step in finalize, step
+    assert f"Review document: {directory}/review-1.2.md" in finalize
+    assert "\n\nReview document template:\n\n" in finalize
+
+
+async def _dispatch_return(mocker, mode):
+    """Return a fresh round's dispatch in PR or paths mode."""
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    if mode == "pr":
+        return await sdlc_review(pr_number=10)
+    return await sdlc_review(paths=["src/sdlc/server.py"])
+
+
+def _in_order(text, *needles):
+    """Whether every needle occurs in ``text``, each after the one before it."""
+    at = 0
+    for needle in needles:
+        at = text.find(needle, at)
+        if at == -1:
+            return False
+        at += len(needle)
+    return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pr", "paths"])
+async def test_sdlc_review_should_return_no_template_and_no_step_8(mocker, mode):
+    """Test phase 1 is dispatch alone.
+
+    Given:
+        A fresh review in PR or paths mode.
+    When:
+        sdlc_review is called.
+    Then:
+        It should carry neither the review-document template nor step 8.
+    """
+    # Act
+    result = await _dispatch_return(mocker, mode)
+
+    # Assert
+    assert "## Tier 1 — Blocking" not in result
+    assert "Review document template:" not in result
+    assert "### 8. Consolidate the findings" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pr", "paths"])
+async def test_sdlc_review_should_name_the_three_later_calls(mocker, mode):
+    """Test phase 1 names every call that carries the rest of the round.
+
+    Given:
+        A fresh review in PR or paths mode.
+    When:
+        sdlc_review is called.
+    Then:
+        Register, consolidate and finalize should be named, in that order,
+        in the todo sentence and the subagent brief; consolidate and
+        finalize in the checklist; and consolidate with register where
+        dispatch ends.
+    """
+    # Act
+    result = await _dispatch_return(mocker, mode)
+
+    # Assert
+    calls = ("sdlc_review_register", "sdlc_review_consolidate", "sdlc_review_finalize")
+    todo = next(line for line in result.splitlines() if "to your todo list now" in line)
+    assert _in_order(todo, *calls)
+    brief = next(line for line in result.splitlines() if line.startswith("  > 2. Call `sdlc_review"))
+    assert _in_order(brief, *calls)
+    checklist = result.split("### Checklist", 1)[1].split("\n### ", 1)[0]
+    assert "sdlc_review_consolidate(<Round token>)" in checklist
+    assert "sdlc_review_finalize(<Round token>)" in checklist
+    ending = re.split(r"\*\*\w+ ends here\.\*\*", result, maxsplit=1)[1].split("\n---\n", 1)[0]
+    assert "sdlc_review_consolidate(<Round token>)" in ending
+    assert "sdlc_review_register" in ending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pr", "paths"])
+async def test_sdlc_review_should_state_the_consolidation_contract(mocker, mode):
+    """Test phase 1 says what each reviewer's return must keep for step 8.
+
+    Given:
+        A fresh review in PR or paths mode.
+    When:
+        sdlc_review is called.
+    Then:
+        It should carry the consolidation contract.
+    """
+    # Act
+    result = await _dispatch_return(mocker, mode)
+
+    # Assert
+    assert "**The consolidation contract.**" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pr", "paths"])
+async def test_sdlc_review_should_strip_the_other_modes_blocks(mocker, mode):
+    """Test phase 1 carries only the active target mode's whole blocks.
+
+    Given:
+        A fresh review in PR or paths mode.
+    When:
+        sdlc_review is called.
+    Then:
+        It should carry its own mode's acquisition block and not the other
+        mode's; paths mode should also drop step 1.
+    """
+    # Act
+    result = await _dispatch_return(mocker, mode)
+
+    # Assert
+    pr_only = "#### PR mode — fetch the PR metadata, diff, and commit map"
+    paths_only = "#### PATHS mode — expand the paths and capture file contents"
+    if mode == "pr":
+        assert pr_only in result and paths_only not in result
+    else:
+        assert paths_only in result and pr_only not in result
+        assert "### 1. Resolve target repository *(PR mode)*" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_mint_no_token_when_the_pr_closes_no_issue(mocker):
+    """Test a round with no write target is not recorded.
+
+    Given:
+        A PR that closes no issue, so no review document is resolved.
+    When:
+        sdlc_review is called.
+    Then:
+        It should carry no `Round token:` line and write no dispatch record.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: None)
+
+    # Act
+    result = await sdlc_review(pr_number=10)
+
+    # Assert
+    assert "Round token:" not in result.split("\n---\n")[-1]
+    assert not list(Path(".").glob(".sdlc/reviews/*/dispatch"))
+
+
+_PHASE_TOOLS = [
+    pytest.param(tool, id=tool.__name__)
+    for tool in (sdlc_review_register, sdlc_review_consolidate, sdlc_review_finalize)
+]
+
+
+async def _call_phase(tool, token):
+    """Call a phase tool with ``token``, registering one reviewer when the tool is register."""
+    if tool is sdlc_review_register:
+        return await tool(token, [{"role": "general-purpose", "reviewer": "g"}])
+    return await tool(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", _PHASE_TOOLS)
+async def test_sdlc_review_phase_tool_should_refuse_an_unknown_token(tool):
+    """Test a later phase cannot be called without a minted token.
+
+    Given:
+        No round dispatched.
+    When:
+        A phase tool — sdlc_review_register, sdlc_review_consolidate or
+        sdlc_review_finalize — is called with a token nobody minted.
+    Then:
+        It should refuse as `unknown-token`.
+    """
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await _call_phase(tool, "0123456789abcdef")
+
+    # Assert
+    assert refused.value.code == "unknown-token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", _PHASE_TOOLS)
+async def test_sdlc_review_phase_tool_should_refuse_a_superseded_round(tool):
+    """Test a round released by a later one cannot be revived.
+
+    Given:
+        A round consolidated for review-1.md, then a new round dispatched
+        for the same document.
+    When:
+        A phase tool — sdlc_review_register, sdlc_review_consolidate or
+        sdlc_review_finalize — is called with the first round's token.
+    Then:
+        It should refuse as `unknown-token`, saying it was superseded by the
+        new round's token.
+    """
+    # Arrange
+    first = await _dispatched()
+    await _registered(first)
+    await sdlc_review_consolidate(first)
+    second = await _dispatched()
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await _call_phase(tool, first)
+
+    # Assert
+    assert refused.value.code == "unknown-token"
+    assert f"superseded ({second})" in refused.value.subject
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_delete_an_abandoned_round_it_replaces():
+    """Test a retried round leaves one dispatch record, not one per attempt.
+
+    Given:
+        A paths round dispatched and abandoned before consolidation.
+    When:
+        sdlc_review is called again for the same target.
+    Then:
+        Only the second round's record should remain.
+    """
+    # Arrange
+    first = await _dispatched()
+
+    # Act
+    second = await _dispatched()
+
+    # Assert
+    records = sorted(p.parent.name for p in Path(".sdlc/reviews").glob("*/dispatch/*/round.json"))
+    assert records == [second]
+    assert first != second
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_record_the_reviewers():
+    """Test registering writes the dispatch into the server's record.
+
+    Given:
+        A dispatched round with two roles.
+    When:
+        sdlc_review_register is called with a reviewer per role.
+    Then:
+        The record should list both and the return name them and the
+        consolidate call.
+    """
+    # Arrange
+    token = await _dispatched(roles=["general-purpose", "aie"])
+
+    # Act
+    result = await sdlc_review_register(
+        token,
+        [
+            {"role": "general-purpose", "reviewer": "general-purpose-1"},
+            {"role": "aie", "reviewer": "aie-1"},
+        ],
+    )
+
+    # Assert
+    assert [(r["role"], r["reviewer"]) for r in _record_of(token)["reviewers"]] == [
+        ("general-purpose", "general-purpose-1"),
+        ("aie", "aie-1"),
+    ]
+    assert result.startswith(f"Registered 2 reviewer(s) for round {token}: general-purpose-1 (general-purpose), aie-1 (aie).")
+    assert f"sdlc_review_consolidate({token})" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_refuse_a_role_the_round_does_not_run():
+    """Test a reviewer must belong to one of the round's roles.
+
+    Given:
+        A dispatched round run under general-purpose only.
+    When:
+        sdlc_review_register names a reviewer of another role.
+    Then:
+        It should refuse as `invalid-reviewers`, naming the role, and
+        record nothing.
+    """
+    # Arrange
+    token = await _dispatched()
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review_register(token, [{"role": "aie", "reviewer": "aie-1"}])
+
+    # Assert
+    assert refused.value.code == "invalid-reviewers"
+    assert "'aie'" in refused.value.subject
+    assert _record_of(token)["reviewers"] == []
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_route_the_seeded_ids_and_return_the_rereview_protocol(tmp_path):
+    """Test a re-review's register return carries what its dispatch left out.
+
+    Given:
+        A re-review, under aie and general-purpose, of a target whose round 1
+        holds B1, raised by aie.
+    When:
+        sdlc_review_register is called with an aie and a general-purpose
+        reviewer.
+    Then:
+        The record should hold the seeded findings parsed at dispatch and
+        route B1 to the aie reviewer only, and the return should carry the
+        register phase of the skill, the enumeration, the routing and the
+        consolidate call, under the return limit.
+    """
+    # Arrange
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    token = _round_token(
+        await sdlc_review(paths=["src/sdlc/server.py"], verify=1, roles=["aie", "general-purpose"])
+    )
+
+    # Act
+    result = await sdlc_review_register(
+        token, [{"role": "aie", "reviewer": "aie-1"}, {"role": "general-purpose", "reviewer": "gp-1"}]
+    )
+
+    # Assert
+    record = _record_of(token)
+    assert record["seeded"] == [{"id": "B1", "severity": "blocking", "roles": ["aie"]}]
+    assert {r["reviewer"]: r["seeded_ids"] for r in record["reviewers"]} == {"aie-1": ["B1"], "gp-1": []}
+    assert result.startswith(review_phase("register", rereview=True, mode="paths"))
+    assert "- B1 | blocking | aie" in result
+    assert "- `aie` (aie-1): B1" in result
+    assert "- `general-purpose` (gp-1): none" in result
+    assert f"sdlc_review_consolidate({token})" in result
+    assert len(result) <= 50_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attribution",
+    [
+        "unused",
+        "general-purpose, aie — 2/2 reviewers",
+        "general-purpose (2/2), aie (1/2) — independent rediscovery",
+    ],
+    ids=["title-tail", "trailing-note", "trailing-rediscovery"],
+)
+async def test_sdlc_review_register_should_route_an_unreadable_attribution_to_every_reviewer(
+    tmp_path, attribution
+):
+    """Test an attribution the parser cannot read in full widens routing.
+
+    Given:
+        A re-review, under general-purpose and python, of a round whose
+        only finding is an advisory heading ending in an attribution that
+        names an unknown stem or carries trailing prose.
+    When:
+        sdlc_review_register is called with one reviewer of each role.
+    Then:
+        Both reviewers should be routed the finding.
+    """
+    # Arrange
+    directory = tmp_path / ".sdlc/reviews/server"
+    directory.mkdir(parents=True)
+    (directory / "review-1.md").write_text(
+        "# PR #10 — Round 1 Review\n\n---\n\n## Tier 1 — Blocking\n\n## Tier 2 — Advisory\n\n"
+        f"### A1 — Dead branch — {attribution}\n"
+        "**Reference:** `src/sdlc/server.py:64`\n\nProse.\n- [x] Fix it.\n\n"
+        "## Cross-cutting decisions\n\nNone.\n"
+    )
+    token = _round_token(
+        await sdlc_review(paths=["src/sdlc/server.py"], verify=1, roles=["general-purpose", "python"])
+    )
+
+    # Act
+    await sdlc_review_register(
+        token, [{"role": "general-purpose", "reviewer": "gp-1"}, {"role": "python", "reviewer": "python-1"}]
+    )
+
+    # Assert
+    record = _record_of(token)
+    assert {r["reviewer"]: r["seeded_ids"] for r in record["reviewers"]} == {"gp-1": ["A1"], "python-1": ["A1"]}
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_refuse_seeded_ids_from_the_caller(tmp_path):
+    """Test the caller no longer routes seeded ids itself.
+
+    Given:
+        A re-review of a target whose round 1 holds B1.
+    When:
+        sdlc_review_register is called with an entry carrying seeded_ids.
+    Then:
+        It should refuse as `invalid-reviewers`, saying the server routes
+        them.
+    """
+    # Arrange
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    token = _round_token(await sdlc_review(paths=["src/sdlc/server.py"], verify=1))
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review_register(token, [{"role": "general-purpose", "reviewer": "g", "seeded_ids": ["B1"]}])
+
+    # Assert
+    assert refused.value.code == "invalid-reviewers"
+    assert "routes seeded ids itself" in refused.value.subject
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_not_reread_the_seeded_document(tmp_path):
+    """Test registration routes from the record, not the file.
+
+    Given:
+        A re-review dispatched under aie, whose seeded document is then
+        deleted.
+    When:
+        sdlc_review_register is called.
+    Then:
+        It should still route B1 to the aie reviewer: the seeded ids were
+        parsed once, at dispatch.
+    """
+    # Arrange
+    seeded = write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+    token = _round_token(await sdlc_review(paths=["src/sdlc/server.py"], verify=1, roles=["aie"]))
+    seeded.unlink()
+
+    # Act
+    await _registered(token, role="aie")
+
+    # Assert
+    assert _record_of(token)["reviewers"][0]["seeded_ids"] == ["B1"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_carry_no_seeded_finding_text_on_a_verify_dispatch(tmp_path):
+    """Test a `--verify` dispatch withholds the seeded set entirely.
+
+    Given:
+        A target whose round 1 holds B1, titled "Rename foo to bar".
+    When:
+        sdlc_review is called with verify=1.
+    Then:
+        The return should name the seeded document and its finding count
+        and point at sdlc_review_register, carry no finding id, title or
+        outline marker, and carry no register-phase protocol.
+    """
+    # Arrange
+    write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
+
+    # Act
+    result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
+
+    # Assert
+    token = _round_token(result)
+    assert (
+        f"Seeded findings: 1 in .sdlc/reviews/server/review-1.md; their enumeration, routing "
+        f"and the re-review dispatch protocol arrive in the return of sdlc_review_register({token}, …)."
+    ) in result
+    assert "Rename foo to bar" not in result
+    assert "body elided" not in result
+    assert "### B1" not in result
+    assert "# Review Skill — re-review dispatch" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_refuse_after_consolidation():
+    """Test a round's dispatch closes once it is consolidated.
+
+    Given:
+        A registered round that was consolidated.
+    When:
+        sdlc_review_register is called again.
+    Then:
+        It should refuse as `already-consolidated`.
+    """
+    # Arrange
+    token = await _dispatched()
+    await _registered(token)
+    await sdlc_review_consolidate(token)
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await _registered(token)
+
+    # Assert
+    assert refused.value.code == "already-consolidated"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_consolidate_should_refuse_an_unregistered_round():
+    """Test phase 2 needs the server-visible evidence of dispatch.
+
+    Given:
+        A dispatched round with no reviewer registered.
+    When:
+        sdlc_review_consolidate is called.
+    Then:
+        It should refuse as `unregistered`, naming the register call, and
+        mark nothing consolidated.
+    """
+    # Arrange
+    token = await _dispatched()
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review_consolidate(token)
+
+    # Assert
+    assert refused.value.code == "unregistered"
+    assert f"sdlc_review_register({token}" in refused.value.next_call
+    assert _record_of(token)["consolidated_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_consolidate_should_return_step_8_and_the_dispatch_record():
+    """Test phase 2 carries step 8 and what the server recorded.
+
+    Given:
+        A registered fresh round.
+    When:
+        sdlc_review_consolidate is called.
+    Then:
+        It should return the phase-2 intro saying it is not self-contained,
+        the document invariants, step 8, the dispatch record, the Nature
+        legend and the finalize call, but not steps 9-11 or the template.
+    """
+    # Arrange
+    token = await _dispatched()
+    await _registered(token)
+
+    # Act
+    result = await sdlc_review_consolidate(token)
+
+    # Assert
+    assert result.startswith("The key words MUST")
+    assert "# Review Skill — phase 2: consolidate" in result
+    assert "**It is not self-contained.**" in result
+    assert "MUST be assigned the **highest** severity" in result
+    assert "### 8. Consolidate the findings" in result
+    assert "### 9." not in result and "### 10. Write the review document" not in result
+    assert "## Tier 1 — Blocking" not in result
+    assert f"Round token: {token}\nReview document: .sdlc/reviews/server/review-1.md\nReview round: 1\nReview metadata: .sdlc/reviews/server/review-1.meta.json\nRoles: " in result
+    assert "- `general-purpose` (general-purpose-1): none" in result
+    assert "The template's Nature legend, for step 8:" in result
+    assert result.endswith(f"Next: sdlc_review_finalize({token}) once step 8 is done.")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_consolidate_should_keep_the_first_consolidation_time_when_called_again():
+    """Test a second consolidate call does not move the consolidation time.
+
+    Given:
+        A registered round consolidated once.
+    When:
+        sdlc_review_consolidate is called again.
+    Then:
+        The record's `consolidated_at` should be the first call's.
+    """
+    # Arrange
+    token = await _dispatched()
+    await _registered(token)
+    await sdlc_review_consolidate(token)
+    first = _record_of(token)["consolidated_at"]
+
+    # Act
+    await sdlc_review_consolidate(token)
+
+    # Assert
+    assert first is not None
+    assert _record_of(token)["consolidated_at"] == first
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_finalize_should_refuse_before_consolidation():
+    """Test phase 3 cannot skip phase 2.
+
+    Given:
+        A registered round never consolidated.
+    When:
+        sdlc_review_finalize is called.
+    Then:
+        It should refuse as `not-consolidated` and mark nothing finalized.
+    """
+    # Arrange
+    token = await _dispatched()
+    await _registered(token)
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review_finalize(token)
+
+    # Assert
+    assert refused.value.code == "not-consolidated"
+    assert _record_of(token)["finalized_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_finalize_should_return_steps_9_to_11_and_the_template():
+    """Test phase 3 carries the write and the template.
+
+    Given:
+        A consolidated round.
+    When:
+        sdlc_review_finalize is called.
+    Then:
+        It should return the phase-3 intro, steps 9, 10 and 11, the write
+        directives with the round token, and the template with its
+        `**Round token:**` line, but not step 8.
+    """
+    # Arrange
+    token = await _dispatched()
+    await _registered(token)
+    await sdlc_review_consolidate(token)
+
+    # Act
+    result = await sdlc_review_finalize(token)
+
+    # Assert
+    assert "# Review Skill — phase 3: finalize" in result
+    for step in ("### 9. Finalize the consolidated document", "### 10. Write the review document", "### 11. Prompt the user with next steps"):
+        assert step in result, step
+    assert "### 8. Consolidate the findings" not in result
+    directives = result.split("\n\nReview document template:")[0].rsplit("\n---\n\n", 1)[1].splitlines()
+    assert directives == [
+        "Review document directory: .sdlc/reviews/server/",
+        "Review document: .sdlc/reviews/server/review-1.md",
+        "Review round: 1",
+        "Review metadata: .sdlc/reviews/server/review-1.meta.json",
+        f"Round token: {token}",
+    ]
+    assert "**Round token:** `<Round token>`" in result.split("Review document template:", 1)[1]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_finalize_should_mark_the_record_finalized():
+    """Test finalize records that the round went through every phase.
+
+    Given:
+        A consolidated round.
+    When:
+        sdlc_review_finalize is called.
+    Then:
+        The record's `finalized_at` should be set.
+    """
+    # Arrange
+    token = await _dispatched()
+    await _registered(token)
+    await sdlc_review_consolidate(token)
+
+    # Act
+    await sdlc_review_finalize(token)
+
+    # Assert
+    assert _record_of(token)["finalized_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_finalize_should_record_the_seal_in_the_metadata():
+    """Test finalize writes the seal where a lost record can be stood in for.
+
+    Given:
+        A consolidated round whose step-2 metadata records its token.
+    When:
+        sdlc_review_finalize is called.
+    Then:
+        The metadata should keep its fields and gain `finalized_at`, the
+        time the record was finalized.
+    """
+    # Arrange
+    token = await _dispatched()
+    await _registered(token)
+    await sdlc_review_consolidate(token)
+    metadata = Path(_record_of(token)["metadata"])
+    metadata.write_text(json.dumps({"pass": 1, "round_token": token}))
+
+    # Act
+    await sdlc_review_finalize(token)
+
+    # Assert
+    meta = json.loads(metadata.read_text())
+    assert meta["pass"] == 1
+    assert meta["round_token"] == token
+    assert meta["finalized_at"] == _record_of(token)["finalized_at"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_finalize_should_not_create_metadata_step_2_never_wrote():
+    """Test finalize writes no metadata file of its own.
+
+    Given:
+        A consolidated round with no metadata file.
+    When:
+        sdlc_review_finalize is called.
+    Then:
+        No metadata file should exist afterwards.
+    """
+    # Arrange
+    token = await _dispatched()
+    await _registered(token)
+    await sdlc_review_consolidate(token)
+
+    # Act
+    await sdlc_review_finalize(token)
+
+    # Assert
+    assert not Path(_record_of(token)["metadata"]).exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_refuse_to_verify_an_unsealed_round(tmp_path):
+    """Test a re-review cannot seed from a round written without phases 2-3.
+
+    Given:
+        Round 1 of a paths review, dispatched and finalized, but written
+        without its round token in the header.
+    When:
+        sdlc_review is called with verify=1.
+    Then:
+        It should refuse as `unsealed-round`.
+    """
+    # Arrange
+    await _write_round(tmp_path, sealed=False)
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
+
+    # Assert
+    assert refused.value.code == "unsealed-round"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_should_verify_a_sealed_round(tmp_path):
+    """Test a sealed round seeds the next one.
+
+    Given:
+        Round 1 of a paths review, run through all three phases and written
+        with its round token in the header.
+    When:
+        sdlc_review is called with verify=1.
+    Then:
+        It should dispatch round 2 with a new token and a record naming the
+        seeded document.
+    """
+    # Arrange
+    document, first = await _write_round(tmp_path, sealed=True)
+
+    # Act
+    result = await sdlc_review(paths=["src/sdlc/server.py"], verify=1)
+
+    # Assert
+    token = _round_token(result)
+    assert token != first
+    record = _record_of(token)
+    assert record["round"] == 2
+    assert record["document"] == ".sdlc/reviews/server/review-1.2.md"
+    assert Path(record["seeded_document"]).name == document.name
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_refuse_an_unsealed_review(tmp_path):
+    """Test the implement loop does not remediate an unsealed round.
+
+    Given:
+        Issue 7's review-1.md, named by a dispatch record but written
+        without its token.
+    When:
+        sdlc_implement(7, review=1) is called.
+    Then:
+        It should refuse as `unsealed-round`.
+    """
+    # Arrange
+    document = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    dispatch_record.mint(document.parent, at="2026-01-01T00:00:00Z", document=".sdlc/reviews/issue-#7/review-1.md")
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_implement(7, review=1)
+
+    # Assert
+    assert refused.value.code == "unsealed-round"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_refuse_an_unsealed_round(tmp_path):
+    """Test the loop does not record a round written without phases 2-3.
+
+    Given:
+        A gated run and a round-1 document that a dispatch record names but
+        whose header carries no token.
+    When:
+        sdlc_iterate_round is called with it.
+    Then:
+        It should refuse as `unsealed-round` and record no round.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    path = write_round(tmp_path, round=1)
+    dispatch_record.mint(Path(path).parent, at="2026-01-01T00:00:00Z", document=path)
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_round(40, path)
+
+    # Assert
+    assert refused.value.code == "unsealed-round"
+    assert load_state()["rounds"] == []
+
+
+_SKILLS = sorted(p.stem for p in server.SKILLS_DIR.glob("*.md"))
+
+
+@pytest.mark.parametrize("name", _SKILLS)
+def test_skills_should_not_claim_to_return_the_complete_workflow(name):
+    """Test no skill tells a subagent to execute a whole skill file.
+
+    Given:
+        A bundled skill.
+    When:
+        Its text is read.
+    Then:
+        It should not say "complete workflow", and its Subagent Execution
+        brief, if any, should say to call the stage's tool and execute the
+        workflow it returns.
+    """
+    # Act
+    text = (server.SKILLS_DIR / f"{name}.md").read_text()
+
+    # Assert
+    assert "complete workflow" not in text
+    if "## Subagent Execution" in text and name != "review":
+        assert ")` and execute the workflow it returns" in text
+
+
+@pytest.mark.parametrize("name", [n for n in _SKILLS if "## Subagent Execution" in (server.SKILLS_DIR / f"{n}.md").read_text()])
+def test_skills_should_give_the_subagent_brief_an_argument_placeholder(name):
+    """Test a Subagent Execution brief carries the arguments the parent fills in.
+
+    Given:
+        A bundled skill with a Subagent Execution section.
+    When:
+        Its brief's call line is read.
+    Then:
+        The call should carry a `<…>` argument placeholder, and the section
+        should tell the parent to replace it before spawning.
+    """
+    # Act
+    text = (server.SKILLS_DIR / f"{name}.md").read_text()
+
+    # Assert
+    section = text.split("## Subagent Execution", 1)[1].split("\n## ", 1)[0]
+    call = next(line for line in section.splitlines() if line.startswith("  > 2. Call `sdlc_"))
+    assert re.search(r"`sdlc_\w+\(<[^>]+>\)`", call), call
+    assert "Replace the placeholder" in section
+
+
+@pytest.mark.parametrize("name", [n for n in _SKILLS if n != "review"])
+def test_skills_other_than_review_should_stay_whole(name):
+    """Test only the review skill is disclosed in phases.
+
+    Given:
+        A bundled skill other than review.
+    When:
+        Its text is read.
+    Then:
+        It should carry no phase fence.
+    """
+    # Act
+    text = (server.SKILLS_DIR / f"{name}.md").read_text()
+
+    # Assert
+    assert "<!-- phase:" not in text
+
+
+@pytest.mark.asyncio
+async def test_iterate_skill_and_agents_md_should_list_every_refusal_code_the_server_raises():
+    """Test the loop can tell every refusal from an escalation, and the doc agrees.
+
+    Given:
+        `Refusal.CODES`, the only codes the constructor accepts.
+    When:
+        The iterate skill's Escalation section and AGENTS.md's refusal list
+        are read.
+    Then:
+        Each should name every code.
+    """
+    # Arrange
+    codes = server.Refusal.CODES
+
+    # Act
+    rule = (server.SKILLS_DIR / "iterate.md").read_text().split("## Escalation", 1)[1]
+    listed = (await agents_md()).split("`Refusal.CODES`", 1)[1].split("\n", 1)[0]
+
+    # Assert
+    assert sorted(c for c in codes if f"`{c}`" not in rule and f"`Refused ({c})`" not in rule) == []
+    assert sorted(c for c in codes if f"`{c}`" not in listed) == []
+
+
+@pytest.mark.asyncio
+async def test_instructions_and_iterate_skill_should_name_every_review_phase_tool():
+    """Test the two texts that list the review's phases list the same calls.
+
+    Given:
+        Every `sdlc_review_<phase>` tool the server registers for a phase
+        after dispatch.
+    When:
+        The server instructions and the iterate skill's escalation rule are
+        read.
+    Then:
+        Each should name every one of those tools.
+    """
+    # Arrange
+    registered = {tool.name for tool in await server.mcp.list_tools()}
+    phase_tools = [
+        f"sdlc_review_{phase}" for phase in server.PHASES if phase != "dispatch"
+    ]
+
+    # Act
+    rule = (server.SKILLS_DIR / "iterate.md").read_text().split("## Escalation", 1)[1]
+
+    # Assert
+    assert phase_tools and set(phase_tools) <= registered
+    assert [t for t in phase_tools if t not in server.INSTRUCTIONS] == []
+    assert [t for t in phase_tools if f"`{t}`" not in rule] == []
+
+
+@pytest.mark.asyncio
+async def test_agents_md_should_describe_the_phased_review():
+    """Test the canonical doc states the phases, the token and the budgets.
+
+    Given:
+        AGENTS.md.
+    When:
+        It is read.
+    Then:
+        It should name the three review calls and the register call, the
+        round token and dispatch record, the 50,000-character return budget
+        and the refusal shape, and no longer say a tool returns its full
+        workflow.
+    """
+    # Act
+    text = await agents_md()
+
+    # Assert
+    for name in ("`sdlc_review_register`", "`sdlc_review_consolidate`", "`sdlc_review_finalize`"):
+        assert name in text, name
+    assert "round token" in text.lower()
+    assert "dispatch record" in text.lower()
+    assert pr_state.RETURN_LIMIT in {int(n.replace(",", "")) for n in re.findall(r"\b\d{1,3}(?:,\d{3})+\b", text)}
+    assert "Refused (<code>)" in text
+    assert "full workflow instructions" not in text

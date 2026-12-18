@@ -125,6 +125,35 @@ def test_metadata_block_should_record_the_reviewed_state(published_repo):
     assert meta["anchor_ref"] == "refs/remotes/origin/main"
 
 
+def test_metadata_block_should_overwrite_a_killed_rounds_metadata_with_its_token(published_repo):
+    """Test a resumed round's metadata names this round, not the dead one.
+
+    Given:
+        A metadata file left behind by a round killed mid-review, recording
+        another round token.
+    When:
+        The step-2 metadata block is run with this round's token.
+    Then:
+        It should overwrite the file, recording this round's token and none
+        of the stale record's fields.
+    """
+    # Arrange
+    metadata = published_repo / ".sdlc" / "reviews" / "t" / "review-1.meta.json"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text(json.dumps({"round_token": "deaddeaddeaddead", "stale": True}))
+    script = _metadata_script(str(metadata)).replace("<Round token>", "0123456789abcdef")
+
+    # Act
+    result = _run(script, published_repo)
+
+    # Assert
+    assert result.returncode == 0, result.stderr
+    meta = json.loads(metadata.read_text())
+    assert meta["round_token"] == "0123456789abcdef"
+    assert "stale" not in meta
+    assert meta["tree"] == _git(published_repo, "rev-parse", "HEAD^{tree}")
+
+
 def test_metadata_block_should_record_the_round_it_is_given(published_repo):
     """Test the record's pass field is the injected round.
 
