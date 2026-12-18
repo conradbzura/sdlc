@@ -1,6 +1,7 @@
 """Tests for sdlc.guides — config loading, merging, discovery, and resolution."""
 
 import json
+import os
 
 import pytest
 from hypothesis import given, settings
@@ -45,7 +46,7 @@ def test_load_package_default_should_return_shipped_config():
     assert result["guide-map"]["role"]["**/*"] == ["general-purpose"]
 
 
-def test_load_user_config_should_return_none_when_file_and_env_missing(tmp_path, monkeypatch):
+def test_load_user_config_should_return_none_when_file_and_env_missing(tmp_path, mocker):
     """Test no user config is found when the conventional file is missing.
 
     Given:
@@ -56,7 +57,8 @@ def test_load_user_config_should_return_none_when_file_and_env_missing(tmp_path,
         It should return None.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
 
     # Act
     result = load_user_config(tmp_path)
@@ -65,7 +67,7 @@ def test_load_user_config_should_return_none_when_file_and_env_missing(tmp_path,
     assert result is None
 
 
-def test_load_user_config_should_read_file_when_at_default_path(tmp_path, monkeypatch):
+def test_load_user_config_should_read_file_when_at_default_path(tmp_path, mocker):
     """Test the conventional .sdlc/config.json path is read with its parent dir.
 
     Given:
@@ -76,7 +78,8 @@ def test_load_user_config_should_read_file_when_at_default_path(tmp_path, monkey
         It should return the parsed config and the .sdlc/ directory.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text('{"guides-dir": "guides"}')
@@ -91,7 +94,7 @@ def test_load_user_config_should_read_file_when_at_default_path(tmp_path, monkey
     assert config_dir == sdlc_dir
 
 
-def test_load_user_config_should_honor_env_var_when_set(tmp_path, monkeypatch):
+def test_load_user_config_should_honor_env_var_when_set(tmp_path, mocker):
     """Test SDLC_CONFIG env var takes precedence over the conventional path.
 
     Given:
@@ -107,7 +110,7 @@ def test_load_user_config_should_honor_env_var_when_set(tmp_path, monkeypatch):
     custom_dir.mkdir()
     custom_path = custom_dir / "sdlc.json"
     custom_path.write_text('{"guides-dir": "elsewhere"}')
-    monkeypatch.setenv("SDLC_CONFIG", str(custom_path))
+    mocker.patch.dict(os.environ, {"SDLC_CONFIG": str(custom_path)})
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text('{"guides-dir": "ignored"}')
@@ -122,7 +125,7 @@ def test_load_user_config_should_honor_env_var_when_set(tmp_path, monkeypatch):
     assert config_dir == custom_dir
 
 
-def test_load_user_config_should_raise_when_env_var_points_to_missing_file(tmp_path, monkeypatch):
+def test_load_user_config_should_raise_when_env_var_points_to_missing_file(tmp_path, mocker):
     """Test SDLC_CONFIG pointing to a nonexistent file raises ValueError.
 
     Given:
@@ -133,14 +136,14 @@ def test_load_user_config_should_raise_when_env_var_points_to_missing_file(tmp_p
         It should raise ValueError naming SDLC_CONFIG.
     """
     # Arrange
-    monkeypatch.setenv("SDLC_CONFIG", str(tmp_path / "no-such-file.json"))
+    mocker.patch.dict(os.environ, {"SDLC_CONFIG": str(tmp_path / "no-such-file.json")})
 
     # Act & assert
     with pytest.raises(ValueError, match="SDLC_CONFIG"):
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_raise_when_json_malformed(tmp_path, monkeypatch):
+def test_load_user_config_should_raise_when_json_malformed(tmp_path, mocker):
     """Test malformed JSON surfaces a clear error.
 
     Given:
@@ -151,7 +154,8 @@ def test_load_user_config_should_raise_when_json_malformed(tmp_path, monkeypatch
         It should raise ValueError mentioning the file.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text("{ not valid json")
@@ -161,7 +165,7 @@ def test_load_user_config_should_raise_when_json_malformed(tmp_path, monkeypatch
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_raise_when_top_level_key_unknown(tmp_path, monkeypatch):
+def test_load_user_config_should_raise_when_top_level_key_unknown(tmp_path, mocker):
     """Test unknown top-level keys are rejected.
 
     Given:
@@ -172,7 +176,8 @@ def test_load_user_config_should_raise_when_top_level_key_unknown(tmp_path, monk
         It should raise ValueError naming the bad key.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text('{"unknown": "value"}')
@@ -182,7 +187,7 @@ def test_load_user_config_should_raise_when_top_level_key_unknown(tmp_path, monk
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_hint_kebab_case_when_key_is_camel_case(tmp_path, monkeypatch):
+def test_load_user_config_should_hint_kebab_case_when_key_is_camel_case(tmp_path, mocker):
     """Test camelCase key variants are rejected with a helpful kebab-case hint.
 
     Given:
@@ -193,7 +198,8 @@ def test_load_user_config_should_hint_kebab_case_when_key_is_camel_case(tmp_path
         It should raise ValueError suggesting 'guides-dir'.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text('{"guidesDir": "guides"}')
@@ -203,7 +209,7 @@ def test_load_user_config_should_hint_kebab_case_when_key_is_camel_case(tmp_path
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_hint_kebab_case_when_mixed_unknown_keys(tmp_path, monkeypatch):
+def test_load_user_config_should_hint_kebab_case_when_mixed_unknown_keys(tmp_path, mocker):
     """Test a camelCase hint is surfaced even when accompanied by other unknown keys.
 
     Given:
@@ -216,7 +222,8 @@ def test_load_user_config_should_hint_kebab_case_when_mixed_unknown_keys(tmp_pat
         iteration order over the unknown keys.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text(
@@ -228,7 +235,7 @@ def test_load_user_config_should_hint_kebab_case_when_mixed_unknown_keys(tmp_pat
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_raise_when_guides_dir_not_string(tmp_path, monkeypatch):
+def test_load_user_config_should_raise_when_guides_dir_not_string(tmp_path, mocker):
     """Test guides-dir must be a string.
 
     Given:
@@ -239,7 +246,8 @@ def test_load_user_config_should_raise_when_guides_dir_not_string(tmp_path, monk
         It should raise ValueError mentioning 'guides-dir'.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text('{"guides-dir": 42}')
@@ -249,7 +257,7 @@ def test_load_user_config_should_raise_when_guides_dir_not_string(tmp_path, monk
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_raise_when_guide_map_kind_unknown(tmp_path, monkeypatch):
+def test_load_user_config_should_raise_when_guide_map_kind_unknown(tmp_path, mocker):
     """Test guide-map can only contain 'test' or 'style' kinds.
 
     Given:
@@ -260,7 +268,8 @@ def test_load_user_config_should_raise_when_guide_map_kind_unknown(tmp_path, mon
         It should raise ValueError naming the bad kind.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text(
@@ -272,7 +281,7 @@ def test_load_user_config_should_raise_when_guide_map_kind_unknown(tmp_path, mon
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_accept_guide_map_role_kind(tmp_path, monkeypatch):
+def test_load_user_config_should_accept_guide_map_role_kind(tmp_path, mocker):
     """Test guide-map accepts the 'role' kind as a first-class namespace.
 
     Given:
@@ -283,7 +292,8 @@ def test_load_user_config_should_accept_guide_map_role_kind(tmp_path, monkeypatc
         It should return the parsed config with the role namespace intact.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text(
@@ -299,7 +309,7 @@ def test_load_user_config_should_accept_guide_map_role_kind(tmp_path, monkeypatc
     assert config["guide-map"]["role"]["src/**/*.py"] == ["architect"]
 
 
-def test_load_user_config_should_raise_when_top_level_not_object(tmp_path, monkeypatch):
+def test_load_user_config_should_raise_when_top_level_not_object(tmp_path, mocker):
     """Test valid JSON whose top-level value is not an object is rejected.
 
     Given:
@@ -310,7 +320,8 @@ def test_load_user_config_should_raise_when_top_level_not_object(tmp_path, monke
         It should raise ValueError mentioning 'top-level'.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text('["guides-dir", "guides"]')
@@ -320,7 +331,7 @@ def test_load_user_config_should_raise_when_top_level_not_object(tmp_path, monke
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_raise_when_stems_not_a_list(tmp_path, monkeypatch):
+def test_load_user_config_should_raise_when_stems_not_a_list(tmp_path, mocker):
     """Test pattern values must be lists of strings.
 
     Given:
@@ -331,7 +342,8 @@ def test_load_user_config_should_raise_when_stems_not_a_list(tmp_path, monkeypat
         It should raise ValueError mentioning the offending pattern.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text(
@@ -1300,7 +1312,7 @@ def test_files_for_role_should_return_all_paths_for_general_purpose():
     assert result == paths
 
 
-def test_load_state_should_use_package_default_when_no_user_config(tmp_path, monkeypatch):
+def test_load_state_should_use_package_default_when_no_user_config(tmp_path, mocker):
     """Test load_state with no user config falls back to the package default map.
 
     Given:
@@ -1311,7 +1323,8 @@ def test_load_state_should_use_package_default_when_no_user_config(tmp_path, mon
         The state's guide_map mirrors the shipped default.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
 
     # Act
     state = load_state(cwd=tmp_path)
@@ -1321,7 +1334,7 @@ def test_load_state_should_use_package_default_when_no_user_config(tmp_path, mon
     assert state.guide_map["style"]["**/*.md"] == ["markdown"]
 
 
-def test_load_state_should_merge_user_config_into_default(tmp_path, monkeypatch):
+def test_load_state_should_merge_user_config_into_default(tmp_path, mocker):
     """Test load_state merges user config on top of package default.
 
     Given:
@@ -1332,7 +1345,8 @@ def test_load_state_should_merge_user_config_into_default(tmp_path, monkeypatch)
         Both the default '**/*.py' and the user's 'tests/**/*.py' are present.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text(
@@ -1349,7 +1363,7 @@ def test_load_state_should_merge_user_config_into_default(tmp_path, monkeypatch)
     assert state.guide_map["test"]["tests/**/*.py"] == ["pytest-patterns"]
 
 
-def test_load_config_should_merge_the_user_config_and_return_its_directory(tmp_path, monkeypatch):
+def test_load_config_should_merge_the_user_config_and_return_its_directory(tmp_path, mocker):
     """Test load_config returns the merged config and where the user config lives.
 
     Given:
@@ -1361,7 +1375,8 @@ def test_load_config_should_merge_the_user_config_and_return_its_directory(tmp_p
         .sdlc directory.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     (tmp_path / ".sdlc").mkdir()
     (tmp_path / ".sdlc/config.json").write_text(json.dumps({"iterate": {"max-rounds": 9}}))
 
@@ -1375,7 +1390,7 @@ def test_load_config_should_merge_the_user_config_and_return_its_directory(tmp_p
 
 
 def test_load_config_should_return_the_default_and_no_directory_without_a_user_config(
-    tmp_path, monkeypatch
+    tmp_path, mocker
 ):
     """Test load_config with no user config is the package default.
 
@@ -1388,7 +1403,8 @@ def test_load_config_should_return_the_default_and_no_directory_without_a_user_c
         carry the same config.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
 
     # Act
     config, directory = load_config(tmp_path)
@@ -1422,7 +1438,7 @@ def test_user_guides_dir_should_resolve_guides_dir_against_the_given_directory(t
     assert convention == (tmp_path / ".sdlc/guides").resolve()
 
 
-def test_load_state_should_discover_bundled_guides(tmp_path, monkeypatch):
+def test_load_state_should_discover_bundled_guides(tmp_path, mocker):
     """Test the state's discovered map includes the package-bundled guides.
 
     Given:
@@ -1433,7 +1449,8 @@ def test_load_state_should_discover_bundled_guides(tmp_path, monkeypatch):
         Bundled python and markdown guides are present in discovered.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
 
     # Act
     state = load_state(cwd=tmp_path)
@@ -1443,7 +1460,7 @@ def test_load_state_should_discover_bundled_guides(tmp_path, monkeypatch):
     assert ("style", "markdown") in state.discovered
 
 
-def test_load_state_should_discover_bundled_general_purpose_role(tmp_path, monkeypatch):
+def test_load_state_should_discover_bundled_general_purpose_role(tmp_path, mocker):
     """Test the state's discovered map includes the bundled general-purpose role.
 
     Given:
@@ -1454,7 +1471,8 @@ def test_load_state_should_discover_bundled_general_purpose_role(tmp_path, monke
         The bundled ('role', 'general-purpose') guide is present in discovered.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
 
     # Act
     state = load_state(cwd=tmp_path)
@@ -1463,7 +1481,7 @@ def test_load_state_should_discover_bundled_general_purpose_role(tmp_path, monke
     assert ("role", "general-purpose") in state.discovered
 
 
-def test_load_state_should_discover_bundled_aie_role(tmp_path, monkeypatch):
+def test_load_state_should_discover_bundled_aie_role(tmp_path, mocker):
     """Test the state's discovered map includes the bundled aie role.
 
     Given:
@@ -1475,7 +1493,8 @@ def test_load_state_should_discover_bundled_aie_role(tmp_path, monkeypatch):
         ('role', 'general-purpose').
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
 
     # Act
     state = load_state(cwd=tmp_path)
@@ -1485,7 +1504,7 @@ def test_load_state_should_discover_bundled_aie_role(tmp_path, monkeypatch):
     assert ("role", "general-purpose") in state.discovered
 
 
-def test_load_state_should_honor_custom_package_dir(tmp_path, monkeypatch):
+def test_load_state_should_honor_custom_package_dir(tmp_path, mocker):
     """Test load_state uses the provided package_dir for defaults and bundled guides.
 
     Given:
@@ -1497,7 +1516,8 @@ def test_load_state_should_honor_custom_package_dir(tmp_path, monkeypatch):
         guides rather than the installed package's.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     custom_pkg = tmp_path / "custom_pkg"
     custom_pkg.mkdir()
     (custom_pkg / "config.json").write_text(
@@ -1520,8 +1540,9 @@ def test_load_state_should_honor_custom_package_dir(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _write_user_config(tmp_path, monkeypatch, data):
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+def _write_user_config(tmp_path, mocker, data):
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     sdlc_dir = tmp_path / ".sdlc"
     sdlc_dir.mkdir()
     (sdlc_dir / "config.json").write_text(json.dumps(data))
@@ -1617,7 +1638,7 @@ def test_load_package_default_should_ship_the_iterate_defaults():
     assert set(section) == ITERATE_KEYS
 
 
-def test_load_user_config_should_accept_an_iterate_section(tmp_path, monkeypatch):
+def test_load_user_config_should_accept_an_iterate_section(tmp_path, mocker):
     """Test a user config with a full iterate section loads.
 
     Given:
@@ -1641,7 +1662,7 @@ def test_load_user_config_should_accept_an_iterate_section(tmp_path, monkeypatch
         "budget": {"wall-clock": "30m", "tokens": 100_000},
         "push": "each-round",
     }
-    _write_user_config(tmp_path, monkeypatch, {"iterate": section})
+    _write_user_config(tmp_path, mocker, {"iterate": section})
 
     # Act
     config, _ = load_user_config(tmp_path)
@@ -1672,7 +1693,7 @@ def test_load_user_config_should_accept_an_iterate_section(tmp_path, monkeypatch
     ],
 )
 def test_load_user_config_should_raise_on_a_malformed_iterate_section(
-    tmp_path, monkeypatch, section, match
+    tmp_path, mocker, section, match
 ):
     """Test each malformed iterate value is rejected at load, naming the key.
 
@@ -1685,14 +1706,14 @@ def test_load_user_config_should_raise_on_a_malformed_iterate_section(
         It should raise ValueError naming the offending key.
     """
     # Arrange
-    _write_user_config(tmp_path, monkeypatch, {"iterate": section})
+    _write_user_config(tmp_path, mocker, {"iterate": section})
 
     # Act & assert
     with pytest.raises(ValueError, match=match):
         load_user_config(tmp_path)
 
 
-def test_load_user_config_should_accept_null_budget_caps(tmp_path, monkeypatch):
+def test_load_user_config_should_accept_null_budget_caps(tmp_path, mocker):
     """Test either budget cap may be null.
 
     Given:
@@ -1704,7 +1725,7 @@ def test_load_user_config_should_accept_null_budget_caps(tmp_path, monkeypatch):
     """
     # Arrange
     _write_user_config(
-        tmp_path, monkeypatch, {"iterate": {"budget": {"wall-clock": None, "tokens": None}}}
+        tmp_path, mocker, {"iterate": {"budget": {"wall-clock": None, "tokens": None}}}
     )
 
     # Act
@@ -1715,7 +1736,7 @@ def test_load_user_config_should_accept_null_budget_caps(tmp_path, monkeypatch):
 
 
 def test_load_user_config_should_still_reject_unknown_top_level_keys_beside_iterate(
-    tmp_path, monkeypatch
+    tmp_path, mocker
 ):
     """Test allowing iterate did not loosen the top-level check.
 
@@ -1727,14 +1748,14 @@ def test_load_user_config_should_still_reject_unknown_top_level_keys_beside_iter
         It should raise ValueError naming the unknown key.
     """
     # Arrange
-    _write_user_config(tmp_path, monkeypatch, {"iterate": {}, "iterates": {}})
+    _write_user_config(tmp_path, mocker, {"iterate": {}, "iterates": {}})
 
     # Act & assert
     with pytest.raises(ValueError, match="iterates"):
         load_user_config(tmp_path)
 
 
-def test_user_config_path_should_honour_sdlc_config(tmp_path, monkeypatch):
+def test_user_config_path_should_honour_sdlc_config(tmp_path, mocker):
     """Test $SDLC_CONFIG names the user config wherever it points.
 
     Given:
@@ -1746,7 +1767,7 @@ def test_user_config_path_should_honour_sdlc_config(tmp_path, monkeypatch):
     """
     # Arrange
     target = tmp_path / "elsewhere/sdlc.json"
-    monkeypatch.setenv("SDLC_CONFIG", str(target))
+    mocker.patch.dict(os.environ, {"SDLC_CONFIG": str(target)})
 
     # Act
     path = user_config_path(tmp_path / "work")
@@ -1756,7 +1777,7 @@ def test_user_config_path_should_honour_sdlc_config(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("present", [True, False])
-def test_user_config_path_should_return_the_convention_path(tmp_path, monkeypatch, present):
+def test_user_config_path_should_return_the_convention_path(tmp_path, mocker, present):
     """Test the convention path is returned whether or not a file is there.
 
     Given:
@@ -1768,7 +1789,8 @@ def test_user_config_path_should_return_the_convention_path(tmp_path, monkeypatc
         It should return <cwd>/.sdlc/config.json either way.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     if present:
         (tmp_path / ".sdlc").mkdir()
         (tmp_path / ".sdlc/config.json").write_text("{}\n")
@@ -1891,7 +1913,7 @@ def test_merge_configs_should_add_iterate_when_the_default_lacks_it():
     assert merged["iterate"] == {"budget": {"tokens": 1}}
 
 
-def test_load_state_should_merge_a_user_iterate_section(tmp_path, monkeypatch):
+def test_load_state_should_merge_a_user_iterate_section(tmp_path, mocker):
     """Test the server's config carries the user's caps over the defaults.
 
     Given:
@@ -1903,7 +1925,7 @@ def test_load_state_should_merge_a_user_iterate_section(tmp_path, monkeypatch):
         default max-rounds.
     """
     # Arrange
-    _write_user_config(tmp_path, monkeypatch, {"iterate": {"stall-rounds": 4}})
+    _write_user_config(tmp_path, mocker, {"iterate": {"stall-rounds": 4}})
 
     # Act
     state = load_state(cwd=tmp_path)
@@ -1935,7 +1957,7 @@ def test_load_package_default_should_ship_no_subsystems():
     assert "subsystems" not in config
 
 
-def test_load_user_config_should_accept_a_subsystems_map(tmp_path, monkeypatch):
+def test_load_user_config_should_accept_a_subsystems_map(tmp_path, mocker):
     """Test a user config with a subsystems glob map loads unchanged.
 
     Given:
@@ -1947,7 +1969,7 @@ def test_load_user_config_should_accept_a_subsystems_map(tmp_path, monkeypatch):
     """
     # Arrange
     section = {"src/sdlc/skills/**": "skills", "tests/**": "tests"}
-    _write_user_config(tmp_path, monkeypatch, {"subsystems": section})
+    _write_user_config(tmp_path, mocker, {"subsystems": section})
 
     # Act
     config, _ = load_user_config(tmp_path)
@@ -1970,7 +1992,7 @@ def test_load_user_config_should_accept_a_subsystems_map(tmp_path, monkeypatch):
     ],
 )
 def test_load_user_config_should_raise_on_a_malformed_subsystems_map(
-    tmp_path, monkeypatch, section, match
+    tmp_path, mocker, section, match
 ):
     """Test a malformed subsystems map is rejected at load, naming the pattern.
 
@@ -1984,7 +2006,7 @@ def test_load_user_config_should_raise_on_a_malformed_subsystems_map(
         It should raise ValueError saying what is wrong.
     """
     # Arrange
-    _write_user_config(tmp_path, monkeypatch, {"subsystems": section})
+    _write_user_config(tmp_path, mocker, {"subsystems": section})
 
     # Act & assert
     with pytest.raises(ValueError, match=match):
@@ -1992,7 +2014,7 @@ def test_load_user_config_should_raise_on_a_malformed_subsystems_map(
 
 
 def test_load_user_config_should_still_reject_unknown_top_level_keys_beside_subsystems(
-    tmp_path, monkeypatch
+    tmp_path, mocker
 ):
     """Test allowing subsystems did not loosen the top-level check.
 
@@ -2005,7 +2027,7 @@ def test_load_user_config_should_still_reject_unknown_top_level_keys_beside_subs
     """
     # Arrange
     _write_user_config(
-        tmp_path, monkeypatch, {"subsystems": {"src/**": "core"}, "subsystem": {"x/**": "x"}}
+        tmp_path, mocker, {"subsystems": {"src/**": "core"}, "subsystem": {"x/**": "x"}}
     )
 
     # Act & assert
@@ -2042,7 +2064,7 @@ def test_merge_configs_should_merge_subsystems_shallowly():
     assert default == {"subsystems": {"src/**": "core", "docs/**": "docs"}}
 
 
-def test_load_config_should_carry_the_user_subsystems_into_the_merged_config(tmp_path, monkeypatch):
+def test_load_config_should_carry_the_user_subsystems_into_the_merged_config(tmp_path, mocker):
     """Test the merged config the facets tool reads holds the user's map.
 
     Given:
@@ -2053,7 +2075,7 @@ def test_load_config_should_carry_the_user_subsystems_into_the_merged_config(tmp
         The merged config should carry that map beside the default sections.
     """
     # Arrange
-    _write_user_config(tmp_path, monkeypatch, {"subsystems": {"src/**": "core"}})
+    _write_user_config(tmp_path, mocker, {"subsystems": {"src/**": "core"}})
 
     # Act
     config, _ = load_config(tmp_path)

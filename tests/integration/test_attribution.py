@@ -8,6 +8,7 @@ finding — and asks `attribution` exactly as `sdlc_iterate_origin` does.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -53,16 +54,15 @@ def _app(**lines: str) -> str:
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch):
+def repo(tmp_path, mocker):
     """A repository whose first commit stands for the previous round's head.
 
     Throwaway trees go under the test's own temporary directory.
     """
-    for key, value in GIT_ENV.items():
-        monkeypatch.setenv(key, value)
+    mocker.patch.dict(os.environ, GIT_ENV)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    mocker.patch.object(tempfile, "tempdir", str(scratch))
     work = tmp_path / "work"
     work.mkdir()
     _git(work, "init", "-b", "main")
@@ -583,7 +583,7 @@ def test_commits_between_should_list_first_parent_commits_oldest_first(repo, his
     assert attribution.commits_between(repo, previous) == commits
 
 
-def test_attribute_should_be_undetermined_when_naming_the_regression_fails(repo, history, monkeypatch):
+def test_attribute_should_be_undetermined_when_naming_the_regression_fails(repo, history, mocker):
     """Test a git failure while naming the responsible commit is undetermined, not an exception.
 
     Given:
@@ -604,7 +604,7 @@ def test_attribute_should_be_undetermined_when_naming_the_regression_fails(repo,
             return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"boom")
         return real_run(args, *pargs, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", run)
+    mocker.patch.object(subprocess, "run", run)
 
     # Act
     result = attribution.attribute(

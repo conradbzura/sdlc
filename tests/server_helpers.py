@@ -18,9 +18,9 @@ def current_repo():
     return pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
 
 
-def patch_resolve_repo(monkeypatch, repo):
+def patch_resolve_repo(mocker, repo):
     """Patch pr_state.resolve_repo to return ``repo`` for the duration of a test."""
-    monkeypatch.setattr(pr_state, "resolve_repo", lambda: repo)
+    mocker.patch.object(pr_state, "resolve_repo", lambda: repo)
 
 
 def write_review_doc(tmp_path, directory, iteration, finding_id="B1", round=1):

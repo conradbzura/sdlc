@@ -257,7 +257,7 @@ def _closing_payload(numbers):
     )
 
 
-def test_dispatch_with_issue_and_no_linked_pr(tmp_path, monkeypatch):
+def test_dispatch_with_issue_and_no_linked_pr(tmp_path, monkeypatch, mocker):
     """Test dispatch returns None for a fresh issue with no linked PR.
 
     Given:
@@ -278,7 +278,7 @@ def test_dispatch_with_issue_and_no_linked_pr(tmp_path, monkeypatch):
             "--json", "number,headRefName,url", "--jq", ".[0]",
         ): "null\n",
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.dispatch(99)
@@ -287,7 +287,7 @@ def test_dispatch_with_issue_and_no_linked_pr(tmp_path, monkeypatch):
     assert result is None
 
 
-def test_dispatch_with_issue_linked_pr_and_no_local_docs(tmp_path, monkeypatch):
+def test_dispatch_with_issue_linked_pr_and_no_local_docs(tmp_path, monkeypatch, mocker):
     """Test dispatch returns a PrContext for an issue whose PR has no local docs.
 
     Given:
@@ -314,7 +314,7 @@ def test_dispatch_with_issue_linked_pr_and_no_local_docs(tmp_path, monkeypatch):
             "--json", "number,headRefName,url", "--jq", ".[0]",
         ): json.dumps(pr_meta),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.dispatch(99)
@@ -325,7 +325,7 @@ def test_dispatch_with_issue_linked_pr_and_no_local_docs(tmp_path, monkeypatch):
     )
 
 
-def test_dispatch_with_pr_number_and_no_local_docs(tmp_path, monkeypatch):
+def test_dispatch_with_pr_number_and_no_local_docs(tmp_path, monkeypatch, mocker):
     """Test dispatch returns a PrContext for a PR with no local review docs.
 
     Given:
@@ -344,7 +344,7 @@ def test_dispatch_with_pr_number_and_no_local_docs(tmp_path, monkeypatch):
         ("pr", "view", "42", "--json", "number,headRefName,url"): _PR_VIEW_42,
         _closing_graphql_args("conradbzura", "sdlc", 42): _closing_payload([7]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.dispatch(42)
@@ -355,7 +355,7 @@ def test_dispatch_with_pr_number_and_no_local_docs(tmp_path, monkeypatch):
     )
 
 
-def test_dispatch_should_load_latest_local_review_for_issue(tmp_path, monkeypatch):
+def test_dispatch_should_load_latest_local_review_for_issue(tmp_path, monkeypatch, mocker):
     """Test dispatch loads the latest local review document for an issue.
 
     Given:
@@ -374,7 +374,7 @@ def test_dispatch_should_load_latest_local_review_for_issue(tmp_path, monkeypatc
     def fail(args, allow_failure=False):
         raise AssertionError(f"dispatch should not call gh: {args}")
 
-    monkeypatch.setattr(pr_state, "_run_gh", fail)
+    mocker.patch.object(pr_state, "_run_gh", fail)
 
     # Act
     result = pr_state.dispatch(7)
@@ -415,7 +415,7 @@ def test_dispatch_should_load_explicit_iteration_when_review_is_int(
     assert result.findings[0].id == "B1"
 
 
-def test_dispatch_should_raise_when_explicit_iteration_missing(tmp_path, monkeypatch):
+def test_dispatch_should_raise_when_explicit_iteration_missing(tmp_path, monkeypatch, mocker):
     """Test dispatch raises ValueError for a missing explicit iteration.
 
     Given:
@@ -435,14 +435,14 @@ def test_dispatch_should_raise_when_explicit_iteration_missing(tmp_path, monkeyp
         ("pr", "view", "7", "--json", "number,headRefName,url"): None,
         ("issue", "view", "7"): "issue body",
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act & assert
     with pytest.raises(ValueError, match="iteration 9 not found"):
         pr_state.dispatch(7, review=9)
 
 
-def test_dispatch_should_convert_when_review_is_a_pr_url(tmp_path, monkeypatch):
+def test_dispatch_should_convert_when_review_is_a_pr_url(tmp_path, monkeypatch, mocker):
     """Test dispatch converts a PR URL into a local document when review is a str.
 
     Given:
@@ -471,7 +471,7 @@ def test_dispatch_should_convert_when_review_is_a_pr_url(tmp_path, monkeypatch):
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload(threads),
         ("pr", "view", "42", "--json", "reviews"): _reviews_payload([]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.dispatch(
@@ -484,7 +484,7 @@ def test_dispatch_should_convert_when_review_is_a_pr_url(tmp_path, monkeypatch):
     assert (tmp_path / ".sdlc" / "reviews" / "issue-#7" / "review-1.md").is_file()
 
 
-def test_dispatch_should_raise_for_malformed_pr_url(monkeypatch):
+def test_dispatch_should_raise_for_malformed_pr_url(mocker):
     """Test dispatch raises ValueError when review is a non-PR-URL string.
 
     Given:
@@ -498,14 +498,14 @@ def test_dispatch_should_raise_for_malformed_pr_url(monkeypatch):
     responses = {
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): _REPO_NOT_FORK,
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act & assert
     with pytest.raises(ValueError, match="not a GitHub PR URL"):
         pr_state.dispatch(42, review="123")
 
 
-def test_dispatch_with_unknown_number(tmp_path, monkeypatch):
+def test_dispatch_with_unknown_number(tmp_path, monkeypatch, mocker):
     """Test dispatch raises when the number does not name an issue or PR.
 
     Given:
@@ -522,14 +522,14 @@ def test_dispatch_with_unknown_number(tmp_path, monkeypatch):
         ("pr", "view", "999", "--json", "number,headRefName,url"): None,
         ("issue", "view", "999"): None,
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act & assert
     with pytest.raises(GhUnavailable):
         pr_state.dispatch(999)
 
 
-def test_dispatch_when_repo_view_fails(tmp_path, monkeypatch):
+def test_dispatch_when_repo_view_fails(tmp_path, monkeypatch, mocker):
     """Test dispatch raises GhUnavailable when gh repo view fails.
 
     Given:
@@ -545,14 +545,14 @@ def test_dispatch_when_repo_view_fails(tmp_path, monkeypatch):
     def fake(args, allow_failure=False):
         raise GhUnavailable("gh repo view failed (canned)")
 
-    monkeypatch.setattr(pr_state, "_run_gh", fake)
+    mocker.patch.object(pr_state, "_run_gh", fake)
 
     # Act & assert
     with pytest.raises(GhUnavailable):
         pr_state.dispatch(42)
 
 
-def test_dispatch_with_fork_repo(tmp_path, monkeypatch):
+def test_dispatch_with_fork_repo(tmp_path, monkeypatch, mocker):
     """Test dispatch routes gh calls to upstream when current repo is a fork.
 
     Given:
@@ -574,7 +574,7 @@ def test_dispatch_with_fork_repo(tmp_path, monkeypatch):
         ): _PR_VIEW_42,
         _closing_graphql_args("upstream", "sdlc", 42): _closing_payload([7]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.dispatch(42)
@@ -584,7 +584,7 @@ def test_dispatch_with_fork_repo(tmp_path, monkeypatch):
     assert result.pr_number == 42
 
 
-def test_closing_issue_should_resolve_via_closing_references(monkeypatch):
+def test_closing_issue_should_resolve_via_closing_references(mocker):
     """Test closing_issue resolves the linked issue from closingIssuesReferences.
 
     Given:
@@ -599,7 +599,7 @@ def test_closing_issue_should_resolve_via_closing_references(monkeypatch):
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): _REPO_NOT_FORK,
         _closing_graphql_args("conradbzura", "sdlc", 42): _closing_payload([7]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.closing_issue(42)
@@ -609,7 +609,7 @@ def test_closing_issue_should_resolve_via_closing_references(monkeypatch):
 
 
 def test_closing_issue_should_fall_back_to_body_keyword_when_references_empty(
-    monkeypatch,
+    mocker,
 ):
     """Test closing_issue parses the PR body when the connection is empty.
 
@@ -629,7 +629,7 @@ def test_closing_issue_should_fall_back_to_body_keyword_when_references_empty(
             "pr", "view", "42", "--json", "body", "--jq", ".body",
         ): "Implements the widget.\n\nCloses #7\n",
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.closing_issue(42)
@@ -638,7 +638,7 @@ def test_closing_issue_should_fall_back_to_body_keyword_when_references_empty(
     assert result == 7
 
 
-def test_closing_issue_should_return_none_when_pr_has_no_linked_issue(monkeypatch):
+def test_closing_issue_should_return_none_when_pr_has_no_linked_issue(mocker):
     """Test closing_issue returns None when neither surface names an issue.
 
     Given:
@@ -657,7 +657,7 @@ def test_closing_issue_should_return_none_when_pr_has_no_linked_issue(monkeypatc
             "pr", "view", "42", "--json", "body", "--jq", ".body",
         ): "A standalone change with no linked issue.\n",
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.closing_issue(42)
@@ -666,7 +666,7 @@ def test_closing_issue_should_return_none_when_pr_has_no_linked_issue(monkeypatc
     assert result is None
 
 
-def test_closing_issue_should_route_to_upstream_when_fork(monkeypatch):
+def test_closing_issue_should_route_to_upstream_when_fork(mocker):
     """Test closing_issue queries upstream when the current repo is a fork.
 
     Given:
@@ -682,7 +682,7 @@ def test_closing_issue_should_route_to_upstream_when_fork(monkeypatch):
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): _REPO_FORK,
         _closing_graphql_args("upstream", "sdlc", 42): _closing_payload([7]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     result = pr_state.closing_issue(42)
@@ -691,7 +691,7 @@ def test_closing_issue_should_route_to_upstream_when_fork(monkeypatch):
     assert result == 7
 
 
-def test_resolve_repo_should_return_no_flag_when_not_a_fork(monkeypatch):
+def test_resolve_repo_should_return_no_flag_when_not_a_fork(mocker):
     """Test resolve_repo signals the current repo when it is not a fork.
 
     Given:
@@ -706,7 +706,7 @@ def test_resolve_repo_should_return_no_flag_when_not_a_fork(monkeypatch):
     responses = {
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): _REPO_NOT_FORK,
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     repo = resolve_repo()
@@ -717,7 +717,7 @@ def test_resolve_repo_should_return_no_flag_when_not_a_fork(monkeypatch):
     assert repo.name == "sdlc"
 
 
-def test_resolve_repo_should_return_upstream_flag_when_a_fork(monkeypatch):
+def test_resolve_repo_should_return_upstream_flag_when_a_fork(mocker):
     """Test resolve_repo targets the upstream when the current repo is a fork.
 
     Given:
@@ -732,7 +732,7 @@ def test_resolve_repo_should_return_upstream_flag_when_a_fork(monkeypatch):
     responses = {
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): _REPO_FORK,
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act
     repo = resolve_repo()
@@ -743,7 +743,7 @@ def test_resolve_repo_should_return_upstream_flag_when_a_fork(monkeypatch):
     assert repo.name == "sdlc"
 
 
-def test_resolve_repo_should_raise_when_gh_unavailable(monkeypatch):
+def test_resolve_repo_should_raise_when_gh_unavailable(mocker):
     """Test resolve_repo propagates GhUnavailable when gh fails.
 
     Given:
@@ -757,14 +757,14 @@ def test_resolve_repo_should_raise_when_gh_unavailable(monkeypatch):
     def fake(args, allow_failure=False):
         raise GhUnavailable("gh repo view failed (canned)")
 
-    monkeypatch.setattr(pr_state, "_run_gh", fake)
+    mocker.patch.object(pr_state, "_run_gh", fake)
 
     # Act & assert
     with pytest.raises(GhUnavailable):
         resolve_repo()
 
 
-def test_resolve_repo_should_raise_when_gh_output_is_malformed(monkeypatch):
+def test_resolve_repo_should_raise_when_gh_output_is_malformed(mocker):
     """Test resolve_repo raises GhUnavailable when gh returns malformed JSON.
 
     Given:
@@ -779,14 +779,14 @@ def test_resolve_repo_should_raise_when_gh_output_is_malformed(monkeypatch):
     responses = {
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): "not json{",
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act & assert
     with pytest.raises(GhUnavailable):
         resolve_repo()
 
 
-def test_resolve_repo_should_raise_when_fork_parent_is_null(monkeypatch):
+def test_resolve_repo_should_raise_when_fork_parent_is_null(mocker):
     """Test resolve_repo raises GhUnavailable when a fork has a null parent.
 
     Given:
@@ -810,7 +810,7 @@ def test_resolve_repo_should_raise_when_fork_parent_is_null(monkeypatch):
     responses = {
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): fork_without_parent,
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
 
     # Act & assert
     with pytest.raises(GhUnavailable):
@@ -3138,7 +3138,7 @@ def test_load_review_findings_should_raise_when_iteration_missing_in_directory(
 
 
 def test_convert_pr_review_to_document_should_write_and_round_trip(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test convert_pr_review_to_document writes a doc and parses it back.
 
@@ -3171,7 +3171,7 @@ def test_convert_pr_review_to_document_should_write_and_round_trip(
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload(threads),
         ("pr", "view", "42", "--json", "reviews"): _reviews_payload(reviews),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
     repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
 
     # Act
@@ -3193,7 +3193,7 @@ def test_convert_pr_review_to_document_should_write_and_round_trip(
 
 
 def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a converted document carries the three load-bearing header lines.
 
@@ -3228,7 +3228,7 @@ def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload(threads),
         ("pr", "view", "42", "--json", "reviews"): _reviews_payload([]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
     repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
 
     # Act
@@ -3245,7 +3245,7 @@ def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
 
 
 def test_convert_pr_review_to_document_should_carry_an_empty_incidental_tier(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a converted document carries all three tier sections.
 
@@ -3266,7 +3266,7 @@ def test_convert_pr_review_to_document_should_carry_an_empty_incidental_tier(
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload([]),
         ("pr", "view", "42", "--json", "reviews"): _reviews_payload(reviews),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
     repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
 
     # Act
@@ -3283,7 +3283,7 @@ def test_convert_pr_review_to_document_should_carry_an_empty_incidental_tier(
 
 
 def test_convert_pr_review_to_document_should_use_the_next_iteration(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test convert_pr_review_to_document writes the next iteration, never over.
 
@@ -3305,7 +3305,7 @@ def test_convert_pr_review_to_document_should_use_the_next_iteration(
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload([]),
         ("pr", "view", "42", "--json", "reviews"): _reviews_payload([]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
     repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
 
     # Act
@@ -3432,7 +3432,7 @@ def test_convert_pr_review_to_document_should_raise_for_non_pr_url(monkeypatch):
 
 
 def test_convert_pr_review_to_document_should_not_leak_separators(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test the converted document's remediation excludes the tier separator.
 
@@ -3471,7 +3471,7 @@ def test_convert_pr_review_to_document_should_not_leak_separators(
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload(threads),
         ("pr", "view", "42", "--json", "reviews"): _reviews_payload([]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
     repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
 
     # Act
@@ -3486,7 +3486,7 @@ def test_convert_pr_review_to_document_should_not_leak_separators(
 
 
 def test_convert_pr_review_to_document_should_round_trip_a_fenced_heading(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a reviewer comment quoting a Markdown heading still converts.
 
@@ -3518,7 +3518,7 @@ def test_convert_pr_review_to_document_should_round_trip_a_fenced_heading(
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload(threads),
         ("pr", "view", "42", "--json", "reviews"): _reviews_payload([]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
     repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
 
     # Act
@@ -3595,7 +3595,7 @@ def test_parse_composition_roles_should_return_empty_when_the_line_ends_at_the_l
 
 
 def test_convert_pr_review_to_document_should_round_trip_an_unfenced_heading(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a reviewer comment containing a bare Markdown heading converts.
 
@@ -3630,7 +3630,7 @@ def test_convert_pr_review_to_document_should_round_trip_an_unfenced_heading(
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload(threads),
         ("pr", "view", "42", "--json", "reviews"): _reviews_payload([]),
     }
-    monkeypatch.setattr(pr_state, "_run_gh", _make_fake_run_gh(responses))
+    mocker.patch.object(pr_state, "_run_gh", _make_fake_run_gh(responses))
     repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
 
     # Act
@@ -5169,7 +5169,7 @@ def test_gates_should_agree_with_finding_gates(finding, iterate, advisory_gates)
     assert core is finding_gates(finding, iterate=iterate, advisory_gates=advisory_gates)
 
 
-def test_fetch_issue_body_should_return_the_issue_body(monkeypatch):
+def test_fetch_issue_body_should_return_the_issue_body(mocker):
     """Test the issue body is fetched through gh against the resolved repo.
 
     Given:
@@ -5184,7 +5184,7 @@ def test_fetch_issue_body_should_return_the_issue_body(monkeypatch):
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): _REPO_NOT_FORK,
         ("issue", "view", "40", "--json", "body", "--jq", ".body"): "## Expected Outcome\n- x\n",
     }
-    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(responses))
+    mocker.patch.object(subprocess, "run", _make_fake_subprocess_run(responses))
 
     # Act
     body = pr_state.fetch_issue_body(40)
@@ -5193,7 +5193,7 @@ def test_fetch_issue_body_should_return_the_issue_body(monkeypatch):
     assert body == "## Expected Outcome\n- x\n"
 
 
-def test_fetch_issue_body_should_address_the_upstream_of_a_fork(monkeypatch):
+def test_fetch_issue_body_should_address_the_upstream_of_a_fork(mocker):
     """Test a fork's issue is read from the upstream repository.
 
     Given:
@@ -5208,7 +5208,7 @@ def test_fetch_issue_body_should_address_the_upstream_of_a_fork(monkeypatch):
     responses = {
         ("issue", "view", "40", "--json", "body", "--jq", ".body", "--repo", "up/sdlc"): "",
     }
-    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(responses))
+    mocker.patch.object(subprocess, "run", _make_fake_subprocess_run(responses))
 
     # Act
     body = pr_state.fetch_issue_body(40, repo)

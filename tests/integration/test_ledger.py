@@ -37,10 +37,9 @@ def _commit(repo: Path, name: str, content: str, message: str) -> str:
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch):
+def repo(tmp_path, mocker):
     """A repository with a base commit and a feature commit after it."""
-    for key, value in GIT_ENV.items():
-        monkeypatch.setenv(key, value)
+    mocker.patch.dict(os.environ, GIT_ENV)
     _git(tmp_path, "init", "-b", "main")
     _commit(tmp_path, "app.py", "a = 1\n", "Initial")
     _commit(tmp_path, "app.py", "a = 2\n", "feat: Add the app")

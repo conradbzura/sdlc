@@ -25,7 +25,7 @@ def workspace(tmp_path):
     return make_workspace(tmp_path)
 
 
-def test_grade_should_run_two_blind_graders_and_write_the_agreement(workspace, monkeypatch):
+def test_grade_should_run_two_blind_graders_and_write_the_agreement(workspace, mocker):
     """Test `grade` runs two graders per issue and records their agreement.
 
     Given:
@@ -47,7 +47,7 @@ def test_grade_should_run_two_blind_graders_and_write_the_agreement(workspace, m
         keys = re.findall(r"^### (\S+)$", kwargs["input"], re.MULTILINE)
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(dict.fromkeys(keys, "correctness")), stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    mocker.patch.object(subprocess, "run", run)
 
     # Act
     cli.main(["grade", "--reviews", str(reviews), "--out", str(out)])
@@ -65,7 +65,7 @@ def test_grade_should_run_two_blind_graders_and_write_the_agreement(workspace, m
     assert run_json["confusions"] == []
 
 
-def test_grade_should_write_the_graders_disagreement_pairs(workspace, monkeypatch):
+def test_grade_should_write_the_graders_disagreement_pairs(workspace, mocker):
     """Test `grade` records the commonest disagreements beside the statistics.
 
     Given:
@@ -88,7 +88,7 @@ def test_grade_should_write_the_graders_disagreement_pairs(workspace, monkeypatc
             answered.append(value)
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(dict.fromkeys(keys, value)), stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    mocker.patch.object(subprocess, "run", run)
 
     # Act
     cli.main(["grade", "--reviews", str(reviews), "--out", str(out)])
@@ -98,7 +98,7 @@ def test_grade_should_write_the_graders_disagreement_pairs(workspace, monkeypatc
     assert run_json["confusions"] == [["correctness", "style", 3]]
 
 
-def test_grade_should_keep_every_answer_when_one_cannot_be_parsed(workspace, monkeypatch):
+def test_grade_should_keep_every_answer_when_one_cannot_be_parsed(workspace, mocker):
     """Test a grader answer that is not valid JSON costs its keys, not the run.
 
     Given:
@@ -122,7 +122,7 @@ def test_grade_should_keep_every_answer_when_one_cannot_be_parsed(workspace, mon
         stdout = json.dumps(dict.fromkeys(keys, "correctness")) if first else "{not json}"
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    mocker.patch.object(subprocess, "run", run)
 
     # Act
     cli.main(["grade", "--reviews", str(reviews), "--out", str(out)])
@@ -134,7 +134,7 @@ def test_grade_should_keep_every_answer_when_one_cannot_be_parsed(workspace, mon
     assert run_json["stats"]["unanswered"] == 3
 
 
-def test_grade_should_keep_the_finished_answers_when_one_grader_fails(workspace, monkeypatch):
+def test_grade_should_keep_the_finished_answers_when_one_grader_fails(workspace, mocker):
     """Test a grader that exits non-zero loses no other grader's answer.
 
     Given:
@@ -159,7 +159,7 @@ def test_grade_should_keep_the_finished_answers_when_one_grader_fails(workspace,
             raise subprocess.CalledProcessError(1, command)
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(dict.fromkeys(keys, "correctness")), stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    mocker.patch.object(subprocess, "run", run)
 
     # Act & assert
     with pytest.raises(subprocess.CalledProcessError):

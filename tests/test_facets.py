@@ -11,6 +11,7 @@ touches only a temporary directory.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -85,7 +86,7 @@ def test_nature_taxonomy_should_be_included_byte_for_byte(copy):
 
 
 @pytest.mark.asyncio
-async def test_nature_taxonomy_should_reach_every_assembled_template(tmp_path, monkeypatch):
+async def test_nature_taxonomy_should_reach_every_assembled_template(tmp_path, monkeypatch, mocker):
     """Test the consolidator is handed the taxonomy in every mode.
 
     Given:
@@ -98,7 +99,8 @@ async def test_nature_taxonomy_should_reach_every_assembled_template(tmp_path, m
         from an ordinary round.
     """
     # Arrange
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     monkeypatch.chdir(tmp_path)
     block = taxonomy_block()
 
@@ -1022,7 +1024,7 @@ def test_resume_suppression_should_leave_a_config_that_no_longer_auto_updates(tm
     assert path.read_text() == '{"autoUpdate": false}'
 
 
-def _refuse_writes_to(path, monkeypatch):
+def _refuse_writes_to(path, mocker):
     """Make writes to ``path`` raise PermissionError; return a callable that undoes it."""
     write_text = Path.write_text
 
@@ -1031,11 +1033,11 @@ def _refuse_writes_to(path, monkeypatch):
             raise PermissionError("read-only")
         return write_text(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", refuse)
-    return lambda: monkeypatch.setattr(Path, "write_text", write_text)
+    mocker.patch.object(Path, "write_text", refuse)
+    return lambda: mocker.patch.object(Path, "write_text", write_text)
 
 
-def test_resume_suppression_should_clear_a_failed_record_once_nothing_needs_suppressing(tmp_path, monkeypatch):
+def test_resume_suppression_should_clear_a_failed_record_once_nothing_needs_suppressing(tmp_path, mocker):
     """Test a failed suppression stops being reported once the config no longer asks for one.
 
     Given:
@@ -1048,7 +1050,7 @@ def test_resume_suppression_should_clear_a_failed_record_once_nothing_needs_supp
     """
     # Arrange
     path = _config(tmp_path, '{"autoUpdate": true}')
-    allow = _refuse_writes_to(path, monkeypatch)
+    allow = _refuse_writes_to(path, mocker)
     failed = facets.suppress_auto_update(tmp_path)
     allow()
     failed.pop("error", None)
@@ -1091,7 +1093,7 @@ def test_resume_suppression_should_return_an_active_or_unconfigured_record_uncha
     assert result == record
 
 
-def test_suppress_auto_update_should_record_failed_when_the_config_cannot_be_written(tmp_path, monkeypatch):
+def test_suppress_auto_update_should_record_failed_when_the_config_cannot_be_written(tmp_path, mocker):
     """Test a suppression that could not be written says so and changes nothing.
 
     Given:
@@ -1104,7 +1106,7 @@ def test_suppress_auto_update_should_record_failed_when_the_config_cannot_be_wri
     """
     # Arrange
     path = _config(tmp_path, '{"autoUpdate": true}')
-    _refuse_writes_to(path, monkeypatch)
+    _refuse_writes_to(path, mocker)
 
     # Act
     failed = facets.suppress_auto_update(tmp_path)
@@ -1115,7 +1117,7 @@ def test_suppress_auto_update_should_record_failed_when_the_config_cannot_be_wri
     assert path.read_text() == '{"autoUpdate": true}'
 
 
-def test_resume_suppression_should_retry_a_failed_suppression(tmp_path, monkeypatch):
+def test_resume_suppression_should_retry_a_failed_suppression(tmp_path, mocker):
     """Test a later save retries a suppression that failed, and it then takes.
 
     Given:
@@ -1129,7 +1131,7 @@ def test_resume_suppression_should_retry_a_failed_suppression(tmp_path, monkeypa
     """
     # Arrange
     path = _config(tmp_path, '{"autoUpdate": true}')
-    allow = _refuse_writes_to(path, monkeypatch)
+    allow = _refuse_writes_to(path, mocker)
     failed = {k: v for k, v in facets.suppress_auto_update(tmp_path).items() if k != "error"}
     allow()
 
