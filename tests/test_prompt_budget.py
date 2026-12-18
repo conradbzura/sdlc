@@ -93,8 +93,14 @@ SERVER = ROOT / "src/sdlc/server.py"
 # facets bullet said what to do on a `Facets not resolved:` refusal, with no
 # `Review metadata:` directive, and for a finding whose reference moved to
 # another file: rules for the facets every round writes, so unfenceable.
+#
+# Re-review raised to 107,100 (measured 107,014) when the pin command's
+# environment rule named the test runner's group and `python -m`: `uv run`
+# falls back to a runner on `PATH` when the runner is outside the groups it
+# syncs, so the corrected rule and the phase-2 example carrying it are
+# closure-path text every re-review needs.
 FRESH_PROMPT_BUDGET = 83_500
-REREVIEW_PROMPT_BUDGET = 107_000
+REREVIEW_PROMPT_BUDGET = 107_100
 
 # The rationale's own size. This REPLACES a combined skill-plus-rationale cap,
 # and the replacement is a real loosening, so here is the argument for it.
@@ -191,7 +197,12 @@ ITERATE_SKILL_BUDGET = 21_100
 # absent-metadata and moved-reference sentences, which every mode carries;
 # the nature-before-origin rule moved into its own fenced bullet at no net
 # cost.
-ITERATE_REREVIEW_PROMPT_BUDGET = 114_600
+#
+# Raised to 115,000 (measured 114,909) for the pin rule's runner clause above,
+# the artifact execution snippet printing its exit status and spelling out its
+# directory and cleanup, and the pending rule saying what confirming a
+# `defect` escalation does to its basis, the last two inside iterate fences.
+ITERATE_REREVIEW_PROMPT_BUDGET = 115_000
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for

@@ -1290,7 +1290,10 @@ def may_report_clean(
     gate (``judgement``, by `basis_may_gate`) is the exception, released only
     when it carries an ``**Escalated:**`` line: removing it from the predicate
     unescalated is the silent demotion the escalation rule forbids, and an
-    escalated one is held by the pending ledger instead.
+    escalated one is held by the pending ledger instead. An escalated
+    ``defect`` (``unconfirmed`` or ``artifact not found``) still gates:
+    confirming it restates its basis as ``judgement``, and only that
+    relabelled finding is released.
 
     An open advisory gates in iterate mode only, and only when its basis is
     ``defect`` or ``criterion``. Role policy is not visible here, but it does

@@ -1078,6 +1078,21 @@ def record_round(
     return state, verdict
 
 
+def confirmation_answers(state: dict) -> dict | None:
+    """Return the batched confirmation's answers the next round must apply.
+
+    The latest ``confirm`` history entry with no round recorded after it, as
+    ``{"confirmed": [...], "declined": [...]}``; ``None`` when there is none.
+    The next round's consolidator reads them from here, not from the agent.
+    """
+    for entry in reversed(state["history"]):
+        if entry["event"] == "round":
+            return None
+        if entry["event"] == "confirm":
+            return {"confirmed": entry["confirmed"], "declined": entry["declined"]}
+    return None
+
+
 def record_confirmation(
     state: dict,
     *,
@@ -1113,14 +1128,11 @@ def record_confirmation(
             "There is no confirmation to answer: the last round's verdict was "
             f"`{verdict}`, not `confirm`."
         )
-    for entry in reversed(state["history"]):
-        if entry["event"] == "round":
-            break
-        if entry["event"] == "confirm":
-            raise ValueError(
-                "The last round's batched confirmation has already been answered; "
-                "a declined answer is resolved by the next review round."
-            )
+    if confirmation_answers(state) is not None:
+        raise ValueError(
+            "The last round's batched confirmation has already been answered; "
+            "a declined answer is resolved by the next review round."
+        )
     answered = set(confirmed) | set(declined)
     missing = [i for i in outstanding(state) if i not in answered]
     if missing:
@@ -1136,21 +1148,6 @@ def record_confirmation(
         {"at": timestamp(now), "event": "confirm", "confirmed": confirmed, "declined": declined}
     )
     return state, "continue" if declined else "clean"
-
-
-def confirmation_answers(state: dict) -> dict | None:
-    """Return the batched confirmation's answers the next round must apply.
-
-    The latest ``confirm`` history entry with no round recorded after it, as
-    ``{"confirmed": [...], "declined": [...]}``; ``None`` when there is none.
-    The next round's consolidator reads them from here, not from the agent.
-    """
-    for entry in reversed(state["history"]):
-        if entry["event"] == "round":
-            return None
-        if entry["event"] == "confirm":
-            return {"confirmed": entry["confirmed"], "declined": entry["declined"]}
-    return None
 
 
 def outstanding(state: dict) -> list[str]:
@@ -1180,11 +1177,9 @@ def check_clean_finish(state: dict) -> None:
     if verdict == "clean":
         return
     if verdict == "confirm":
-        for entry in reversed(state["history"]):
-            if entry["event"] == "confirm" and not entry["declined"]:
-                return
-            if entry["event"] in ("confirm", "round"):
-                break
+        answers = confirmation_answers(state)
+        if answers is not None and not answers["declined"]:
+            return
     raise ValueError(
         f"The run cannot finish clean: the last round's verdict was `{verdict}`"
         + (", and its batched confirmation has not ended clean." if verdict == "confirm" else ".")
