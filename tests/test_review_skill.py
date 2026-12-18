@@ -2193,7 +2193,8 @@ def test_the_pin_command_should_resolve_its_environment_from_the_extracted_tree(
     When:
         Step 8's pin bullet, the text after its block and §R16 are read.
     Then:
-        The bullet should forbid importing an installed or editable copy,
+        The bullet should forbid importing an installed or editable copy
+        or a runner on `PATH`, naming the runner's group and `python -m`,
         the text should name a both-trees pass from that cause as a wrong
         command, and §R16 should no longer claim both halves read committed
         state.
@@ -2204,11 +2205,37 @@ def test_the_pin_command_should_resolve_its_environment_from_the_extracted_tree(
     rationale = RATIONALE.read_text()
 
     # Act & assert
-    assert "build or resolve its environment from the directory it runs in" in pin
-    assert "never import an installed or editable copy of the project" in pin
+    assert "resolve the project and its test runner from the directory it runs in" in pin
+    assert "`uv run --group <group> python -m pytest …`" in pin
+    assert "never an installed or editable copy or a runner on `PATH`" in pin
     assert "its environment imports the live checkout is a wrong command" in tail
     assert "both halves read committed state" not in rationale
     assert "What code a half runs is the command's, not the block's" in rationale
+
+
+def test_the_phase_two_example_pin_should_name_the_runner_group_and_python_m():
+    """Test the example close an agent copies follows the pin command's rule.
+
+    Given:
+        A test runner outside the dependency groups `uv run` syncs resolves
+        from `PATH`, which may be an outer environment's.
+    When:
+        The phase-2 disposition block's sample close is read.
+    Then:
+        Its pin command should name the runner's group and run it as a
+        module, and no sample line should give a bare `uv run pytest`.
+    """
+    # Arrange
+    sample = [
+        line for line in _step7().splitlines() if re.match(r">\s+[A-Z]\d+\s*\|", line)
+    ]
+
+    # Act
+    close = next(line for line in sample if "pin command:" in line)
+
+    # Assert
+    assert "pin command: uv run --group test python -m pytest tests/test_x.py" in close
+    assert not any("uv run pytest" in line for line in sample)
 
 
 def test_the_consolidator_should_confirm_the_pin_exercises_the_defect():
@@ -2278,15 +2305,16 @@ def test_the_brief_should_state_the_defect_artifact_contract():
         The brief's basis item is read.
     Then:
         It should say the artifact runs from the repository top against
-        committed files, resolves its environment there, and exits 1 when
-        the defect is present.
+        committed files, resolves the project and its test runner there
+        through the runner's group and `python -m`, and exits 1 when the
+        defect is present.
     """
     # Arrange
     basis_item = _line(_reviewer_brief(), "> - **Record each finding's basis**")
 
     # Act & assert
     assert "run from the repository top against committed files" in basis_item
-    assert "(`uv run …`)" in basis_item
+    assert "(`uv run --group <group> python -m pytest …`)" in basis_item
     assert "exiting 1 when the defect is present" in basis_item
 
 
@@ -2421,9 +2449,10 @@ def test_the_iterate_rules_should_execute_defect_artifacts_and_escalate_unconfir
         They are read.
     Then:
         They should execute every defect artifact against HEAD's committed
-        files, extracted as the pin block's HEAD half is, count only exit 1
-        as the defect's failure, and escalate, not demote, one that passes or
-        errors, naming which.
+        files, extracted as the pin block's HEAD half is from the repository
+        top into a directory it removes, print the artifact's exit status
+        with its output, count only exit 1 as the defect's failure, and
+        escalate, not demote, one that passes or errors, naming which.
     """
     # Arrange
     rules = _iterate_spans()
@@ -2431,6 +2460,8 @@ def test_the_iterate_rules_should_execute_defect_artifacts_and_escalate_unconfir
     # Act & assert
     assert "Execute every `defect` artifact against HEAD's committed files" in rules
     assert 'out=$(cd "$head" && { <artifact>; } 2>&1); rc=$?' in rules
+    assert 'echo "review: artifact output at HEAD (exit $rc):"' in rules
+    assert 'cd "$(git rev-parse --show-toplevel)"; head=$(mktemp -d); trap \'rm -rf "$head"\' EXIT' in rules
     assert "Only exit 1 showing the defect confirms it" in rules
     assert "`**Escalated:** unconfirmed — <artifact> passed at <sha>`" in rules
     assert "`**Escalated:** unconfirmed — <artifact> errored (exit <n>) at <sha>`" in rules
@@ -2578,14 +2609,19 @@ def test_the_iterate_rules_should_define_an_escalation_entrys_outcomes():
     When:
         The iterate Pending confirmation bullet is read.
     Then:
-        It should say confirming an escalation keeps the finding non-gating
-        in its tier and declining one makes it gate again.
+        It should say confirming a judgement escalation keeps the finding
+        non-gating in its tier, confirming a defect one restates its basis as
+        judgement, and declining one makes it gate again.
     """
     # Arrange
     pending = _line(_iterate_spans(), "- **(iterate)** Nothing stops for the user mid-loop.")
 
     # Act & assert
-    assert "Confirming an escalation accepts that the finding does not gate" in pending
+    assert "Confirming a `judgement` escalation accepts that it does not gate" in pending
+    assert (
+        "confirming a `defect` one (`unconfirmed`, `artifact not found`) restates "
+        "its basis as `judgement`, which `may_report_clean` releases"
+    ) in pending
     assert "declining one makes it gate again" in pending
 
 

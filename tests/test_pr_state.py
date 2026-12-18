@@ -2470,6 +2470,75 @@ def test_iteration_of_should_name_the_review_a_round_document_belongs_to(name, e
     assert result == expected
 
 
+# Directory prefixes of zero or more path segments, as a review path may carry.
+_directory_prefixes = st.lists(
+    st.from_regex(r"[A-Za-z0-9_#.-]{1,8}", fullmatch=True).filter(
+        lambda segment: segment not in (".", "..")
+    ),
+    max_size=4,
+).map(lambda segments: "".join(f"{segment}/" for segment in segments))
+
+
+@given(
+    review=st.integers(min_value=1),
+    round=st.none() | st.integers(min_value=2),
+    prefix=_directory_prefixes,
+)
+@settings(max_examples=100)
+def test_iteration_of_should_recover_the_review_number_from_any_round_document_name(
+    review, round, prefix
+):
+    """Test every round document's name yields the review it belongs to.
+
+    Given:
+        Any review number N >= 1, no round or any round k >= 2, and any
+        directory prefix.
+    When:
+        iteration_of is called on `<prefix>review-N.md` or
+        `<prefix>review-N.k.md`.
+    Then:
+        It should return N.
+    """
+    # Arrange
+    name = f"review-{review}.md" if round is None else f"review-{review}.{round}.md"
+
+    # Act
+    result = pr_state.iteration_of(prefix + name)
+
+    # Assert
+    assert result == review
+
+
+@given(
+    review=st.integers(min_value=1),
+    round=st.none() | st.integers(min_value=2),
+    prefix=_directory_prefixes,
+    ending=st.sampled_from([".meta.json", ".bak", ".md.bak", ".x.md", ".1.2.md"]),
+)
+@settings(max_examples=100)
+def test_iteration_of_should_return_none_for_any_other_ending_of_a_round_stem(
+    review, round, prefix, ending
+):
+    """Test a name that only begins like a round document is not one.
+
+    Given:
+        Any round document stem `review-N` or `review-N.k`, under any
+        directory prefix, ending in something other than `.md`: a metadata
+        suffix, a backup suffix, or an extra dot segment.
+    When:
+        iteration_of is called on it.
+    Then:
+        It should return None.
+    """
+    # Arrange
+    stem = f"review-{review}" if round is None else f"review-{review}.{round}"
+    # Act
+    result = pr_state.iteration_of(prefix + stem + ending)
+
+    # Assert
+    assert result is None
+
+
 def test_iterations_should_be_empty_when_the_directory_is_missing(tmp_path):
     """Test a review directory that does not exist holds no review.
 
@@ -4948,6 +5017,56 @@ def test_may_report_clean_should_hold_an_unescalated_blocking_judgement_finding(
 
     # Act & assert
     assert may_report_clean(document, iterate=True) is False
+
+
+@pytest.mark.parametrize("severity", ["blocking", "advisory"])
+@pytest.mark.parametrize(
+    "escalated",
+    ["unconfirmed — pytest tests/test_x.py passed at abc1234", "artifact not found"],
+)
+def test_may_report_clean_should_hold_an_escalated_defect_finding(severity, escalated):
+    """Test an escalation does not by itself release a defect finding.
+
+    Given:
+        An open blocking or advisory defect finding whose artifact did not
+        confirm it at HEAD, so it carries an unconfirmed or artifact-not-found
+        Escalated line, in iterate mode, with an empty ledger.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return False; only restating its basis as judgement, which
+        confirming the escalation does, releases it.
+    """
+    # Arrange
+    document = _document(findings=[_finding(severity, "defect", escalated=escalated)])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is False
+
+
+@pytest.mark.parametrize("severity", ["blocking", "advisory"])
+def test_may_report_clean_should_release_a_confirmed_defect_escalation_restated_as_judgement(
+    severity,
+):
+    """Test confirming a defect escalation is what releases it.
+
+    Given:
+        The same escalated defect finding after the batched confirmation
+        confirmed it: its basis restated as judgement, its Escalated line and
+        tier kept, and the ledger empty, in iterate mode.
+    When:
+        may_report_clean is called.
+    Then:
+        It should return True.
+    """
+    # Arrange
+    finding = _finding(
+        severity, "judgement", escalated="unconfirmed — pytest tests/test_x.py passed at abc1234"
+    )
+    document = _document(findings=[finding])
+
+    # Act & assert
+    assert may_report_clean(document, iterate=True) is True
 
 
 @pytest.mark.parametrize("iterate", [False, True])

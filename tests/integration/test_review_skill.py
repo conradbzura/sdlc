@@ -11,7 +11,9 @@ working directory that is not the repository top.
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -582,6 +584,133 @@ def test_pin_block_should_route_a_pin_that_errors_at_the_raised_tree(
     assert "pin errored at the raised tree (exit 2)" in result.stderr
     assert "route this close to the user" in result.stderr
     assert "helper" in result.stdout
+    assert CANDIDATE not in result.stdout
+
+
+_PYPROJECT = """\
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "demo"
+version = "0"
+requires-python = ">=3.13"
+
+[dependency-groups]
+test = ["pytest"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/demo"]
+"""
+
+
+@pytest.fixture
+def uv_project(tmp_path):
+    """A src-layout uv project whose test runner is in a non-default group.
+
+    Yields ``(repo, raised tree, env)``: the defect is recorded as raised, the
+    fix and its pin test are committed, and ``env`` puts an outer
+    environment's ``bin`` first on ``PATH`` whose ``pytest`` passes whatever
+    it is asked to run, as one importing the live, fixed checkout would.
+    """
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not installed")
+    outer = tmp_path / "outer" / "bin"
+    outer.mkdir(parents=True)
+    (outer / "pytest").write_text("#!/bin/sh\nexit 0\n")
+    (outer / "pytest").chmod(0o755)
+    env = {
+        **_ENV,
+        "PATH": f"{outer}:{Path(uv).parent}:{_ENV['PATH']}",
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "UV_OFFLINE": "1",
+        "UV_PYTHON": sys.executable,
+        **{k: v for k, v in os.environ.items() if k == "UV_CACHE_DIR"},
+    }
+    repo = _published(tmp_path)
+    (repo / "pyproject.toml").write_text(_PYPROJECT)
+    (repo / "src" / "demo").mkdir(parents=True)
+    (repo / "src" / "demo" / "__init__.py").write_text("VALUE = 2\n")
+    lock = subprocess.run(
+        ["uv", "lock", "-q"], cwd=repo, env=env, capture_output=True, text=True
+    )
+    if lock.returncode != 0:
+        pytest.skip(f"uv cannot resolve pytest and hatchling offline: {lock.stderr}")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "Add the demo project")
+    raised = _raise_at(repo)
+    (repo / "src" / "demo" / "__init__.py").write_text("VALUE = 3\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_pin.py").write_text(
+        "from demo import VALUE\n\n\ndef test_value():\n    assert VALUE == 3\n"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "Fix the value and pin it")
+    return repo, raised, env
+
+
+def _run_with(script: str, cwd: Path, env: dict) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-c", script], cwd=cwd, env=env, capture_output=True, text=True
+    )
+
+
+def test_pin_block_should_verify_a_pin_run_through_its_runner_group_as_a_module(
+    uv_project,
+):
+    """Test the documented pin command shape tests each extracted tree.
+
+    Given:
+        A src-layout project whose pytest is in a non-default `test` group,
+        a committed fix and pin, and an outer environment's `pytest` first on
+        `PATH`.
+    When:
+        The pin block is run with `uv run --group test python -m pytest`.
+    Then:
+        The pin should fail at the raised tree with the defect's assertion,
+        pass at HEAD, and the close should be a candidate.
+    """
+    # Arrange
+    repo, raised, env = uv_project
+    command = "uv run -q --group test python -m pytest -q -p no:cacheprovider tests/test_pin.py"
+
+    # Act
+    result = _run_with(_pin_script(raised, "tests/test_pin.py", command), repo, env)
+
+    # Assert
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pin output at the raised tree (exit 1)" in result.stdout
+    assert "assert 2 == 3" in result.stdout
+    assert CANDIDATE in result.stdout
+
+
+def test_pin_block_should_refuse_a_bare_uv_run_pytest_that_falls_back_to_path(
+    uv_project,
+):
+    """Test the command shape the rule forbids runs the wrong runner.
+
+    Given:
+        The same project, fix, pin and outer `pytest` on `PATH`.
+    When:
+        The pin block is run with a bare `uv run pytest`, whose runner is
+        outside the groups `uv run` syncs.
+    Then:
+        Both halves should run the outer `pytest`, so the block should exit
+        non-zero saying the pin passes at the raised tree and report no
+        candidate.
+    """
+    # Arrange
+    repo, raised, env = uv_project
+    command = "uv run -q pytest -q tests/test_pin.py"
+
+    # Act
+    result = _run_with(_pin_script(raised, "tests/test_pin.py", command), repo, env)
+
+    # Assert
+    assert result.returncode != 0
+    assert "pin passes at the raised tree" in result.stderr
     assert CANDIDATE not in result.stdout
 
 
