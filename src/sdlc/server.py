@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import ValidationError
 
 from sdlc import attribution, facets, guides, ledger, pr_state
 from sdlc import iterate as iterate_state
@@ -21,7 +23,113 @@ REVIEW_RATIONALE_PATH = PACKAGE_DIR / "review-rationale.md"
 
 _state = guides.load_state(cwd=Path.cwd(), package_dir=PACKAGE_DIR)
 
-mcp = FastMCP(
+class Refusal(ValueError):
+    """A call refused for its arguments or its order, rendered as a tool error.
+
+    The first line is stable — `Refused (<code>): <subject>` — so a caller
+    can tell a refusal from an escalation by its shape. After it come the
+    part of the instructions that governs the refusal and the call that
+    gives more, then the instruction to retry once — or, for a code in
+    `ESCALATES`, that retrying does not help. A ``ValueError`` so the
+    callers that already expect one, and the tests that call a tool
+    function directly, keep working.
+    """
+
+    # Every code a refusal may carry; the iterate skill and AGENTS.md list
+    # the same set, and the constructor rejects any other.
+    CODES = frozenset({
+        "missing-arguments", "invalid-arguments", "invalid-findings",
+        "invalid-document", "not-a-round-document", "review-selector",
+        "one-target", "verify-target", "not-frozen", "no-round",
+    })
+    # Codes that depend on the review on disk rather than on the call, so a
+    # corrected call cannot clear them: the loop escalates them to the user.
+    ESCALATES = frozenset({"verify-target"})
+    RETRY = "Correct the call and retry once; a second refusal is reported, not retried."
+    ESCALATE = (
+        "Retrying the same call will not clear this refusal: inside sdlc_iterate, "
+        "escalate it; otherwise report it to the user."
+    )
+    LIMIT = 1_500
+    # The subject and the `Next:` call are cut to these, so the governing
+    # text keeps some room and the `Next:` line, the one part a refusal must
+    # never lose, always fits.
+    SUBJECT_LIMIT = 600
+    NEXT_LIMIT = 300
+
+    def __init__(self, code: str, subject: str, governs: str, next_call: str) -> None:
+        if code not in self.CODES:
+            raise ValueError(f"unknown refusal code {code!r}; Refusal.CODES lists the codes")
+        self.code = code
+        self.subject = subject
+        self.governs = governs
+        self.next_call = next_call
+        super().__init__(self.render())
+
+    def render(self) -> str:
+        subject = _clip(self.subject, self.SUBJECT_LIMIT)
+        head = f"Refused ({self.code}): {subject}"
+        closing = self.ESCALATE if self.code in self.ESCALATES else self.RETRY
+        tail = f"\nNext: {_clip(self.next_call, self.NEXT_LIMIT)}\n{closing}"
+        room = self.LIMIT - len(head) - len(tail) - 1
+        return f"{head}\n{_clip(self.governs, room)}{tail}"
+
+
+def _clip(text: str, limit: int) -> str:
+    """Return ``text`` cut to ``limit`` characters, ending in `…` when cut."""
+    return text if len(text) <= limit else text[: max(limit - 1, 0)] + "…"
+
+
+class _Server(FastMCP):
+    """FastMCP that returns a refusal as an `isError` result with its own text first.
+
+    FastMCP wraps every exception a tool raises as `Error executing tool
+    <name>: …`, which would push the stable `Refused (<code>):` line off the
+    first line. FastMCP also disables the low-level JSON-schema check and
+    validates arguments with pydantic inside the tool call, so a malformed
+    argument surfaces here as a ``ValidationError`` and is refused the same
+    way, as `invalid-arguments`.
+    """
+
+    async def call_tool(self, name, arguments):
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, Refusal):
+                refusal = cause
+            elif isinstance(cause, ValidationError):
+                refusal = self._invalid_arguments(name, cause)
+            else:
+                raise
+            return CallToolResult(
+                content=[TextContent(type="text", text=refusal.render())], isError=True
+            )
+
+    def _invalid_arguments(self, name: str, error: ValidationError) -> Refusal:
+        """Return the refusal for arguments that failed the tool's schema.
+
+        Names the first few problems and counts the rest, so the subject
+        stays short whatever the number of malformed entries.
+        """
+        errors = error.errors()
+        problems = "; ".join(
+            f"{'.'.join(str(p) for p in e.get('loc', ())) or 'arguments'}: {e.get('msg')}"
+            for e in errors[:3]
+        )
+        if len(errors) > 3:
+            problems += f"; … and {len(errors) - 3} more"
+        tool = self._tool_manager.get_tool(name)
+        purpose = (tool.description or "").strip().split("\n\n")[0] if tool else ""
+        return Refusal(
+            "invalid-arguments",
+            f"{name} — {problems}",
+            purpose,
+            f"call {name} again with arguments of the types its schema gives",
+        )
+
+
+mcp = _Server(
     "sdlc",
     instructions=(
         "SDLC pipeline for LLM agents. "
@@ -402,10 +510,15 @@ async def sdlc_implement(
         parts.append(repo_suffix)
         return "".join(parts)
     except ValueError as exc:
-        return (
-            f"Could not load the requested review feedback for #{number}: "
-            f"{exc}"
-        )
+        raise Refusal(
+            "review-selector",
+            f"review={review!r} for #{number}",
+            f"Could not load the requested review feedback for #{number}: {exc}. "
+            "`review` is omitted (the latest local review), an int (that review), "
+            "or a GitHub PR URL whose review comments are converted first.",
+            f"sdlc_implement({number}) or sdlc_implement({number}, review=<an existing review #>)",
+        ) from exc
+
     if state is None:
         skill = _skill("implement", iterate=iterate)
         parts = [f"{skill}\n---\n\nTarget issue: #{number}"]
@@ -546,22 +659,27 @@ def _render_rereview(
             # `unresolved` directive. A re-review cannot: without the issue
             # number there is no `issue-#<N>/` directory to read
             # `review-<verify>.md` from. Stopping is right; stopping with a
-            # bare GhUnavailable is not, because this function's contract —
-            # `sdlc_review`'s docstring and AGENTS.md alike — enumerates its
-            # failures as ValueError, and the two raised just below are.
-            raise ValueError(
-                f"--verify {verify} was requested for PR #{pr_number}, but the "
-                f"closing issue could not be resolved: {exc}. Without it there "
-                "is no .sdlc/reviews/issue-#<N>/ directory to read "
-                f"review-{verify}.md from. Install or authenticate gh, or run "
-                "the review in paths mode."
+            # bare GhUnavailable is not, because every other way this target
+            # can fail is a `verify-target` refusal, and the caller tells a
+            # refusal from an escalation by its first line.
+            raise Refusal(
+                "verify-target",
+                f"--verify {verify} for PR #{pr_number}: the closing issue could "
+                f"not be resolved: {exc}",
+                "Without the closing issue there is no .sdlc/reviews/issue-#<N>/ "
+                f"directory to read review-{verify}.md from.",
+                "install or authenticate gh, or run the review in paths mode",
             ) from exc
         if issue_number is None:
-            raise ValueError(
-                f"--verify {verify} was requested for PR #{pr_number}, but the "
-                "PR closes no issue, so there is no .sdlc/reviews/issue-#<N>/ "
-                "directory to read the review document from."
+            raise Refusal(
+                "verify-target",
+                f"--verify {verify} for PR #{pr_number}: the PR closes no issue",
+                "A re-review reads the review from .sdlc/reviews/issue-#<N>/, "
+                "keyed on the issue the PR closes.",
+                "link the issue (`Closes #<N>` in the PR body), then call "
+                "sdlc_review again",
             )
+
         directory = Path(".sdlc/reviews") / f"issue-#{issue_number}"
         findings = pr_state.load_review_findings(
             issue_number, iteration=verify, directory=directory
@@ -703,9 +821,12 @@ async def sdlc_review(
     if subagents is None:
         subagents = iterate_state.REVIEWERS_PER_ROLE if iterate else 1
     if (pr_number is None) == (paths is None):
-        raise ValueError(
+        raise Refusal(
+            "one-target",
+            "pr_number and paths" if pr_number is not None else "pr_number or paths",
             "sdlc_review requires exactly one target: pass either pr_number "
-            "(PR mode) or paths (paths mode), not both and not neither."
+            "(PR mode) or paths (paths mode), not both and not neither.",
+            "sdlc_review(pr_number=<PR>) or sdlc_review(paths=[<path or glob>, …])",
         )
     if verify is not None:
         # `roles` stays None here on purpose: a re-review inherits the roles the
@@ -889,7 +1010,14 @@ async def sdlc_review_findings(document: str, ids: list[str]) -> str:
     try:
         return pr_state.render_findings(document, ids)
     except (ValueError, OSError) as exc:
-        return f"Error: {exc}"
+        raise Refusal(
+            "invalid-document",
+            f"sdlc_review_findings({document!r}, …)",
+            f"{str(exc).rstrip('.')}. `document` is a review round under .sdlc/reviews/, taken "
+            "verbatim from a `Review document:` or `Seeded from:` line.",
+            "call again with that path and the ids to fetch ([] for the enumeration)",
+        ) from exc
+
 
 
 @_tool("Resolve finding facets", idempotent=True)
@@ -906,7 +1034,13 @@ async def sdlc_review_facets(findings: list[dict], metadata: str | None = None) 
     if not isinstance(findings, list) or not all(
         isinstance(f, dict) and str(f.get("id", "")).strip() for f in findings
     ):
-        return "Facets not resolved: findings must be a list of objects, each with an id and a reference."
+        raise Refusal(
+            "invalid-findings",
+            "findings",
+            "Step 8: pass every finding with no `**Subsystem:**` line, each as "
+            '{"id": "B4", "reference": "src/x.py:12"}, or [] to record only the graph status.',
+            "sdlc_review_facets([{\"id\": …, \"reference\": …}, …], \"<Review metadata>\")",
+        )
     try:
         subsystems = _config_section("subsystems")
     except ValueError as exc:
@@ -1254,7 +1388,13 @@ async def sdlc_iterate_gate(
                 root=Path.cwd(),
             )
         elif approved_files is None:
-            return "Gate not recorded: a new run needs approved_files."
+            raise Refusal(
+                "missing-arguments",
+                "approved_files",
+                "Step 2: the up-front gate records the approved file set, budget and "
+                "push policy together; a new run needs approved_files.",
+                f"sdlc_iterate_gate({issue_number}, approved_files=[…], …)",
+            )
         else:
             budget = caps["budget"]
             state = iterate_state.new_state(
@@ -1272,6 +1412,8 @@ async def sdlc_iterate_gate(
                 token_counts=bool(token_counts),
                 root=Path.cwd(),
             )
+    except Refusal:
+        raise
     except ValueError as exc:
         return f"Gate not recorded: {exc}"
     note = _save(path, state, issue_number)
@@ -1331,12 +1473,9 @@ async def sdlc_iterate_check(issue_number: int, commit: str = "HEAD") -> str:
         state = iterate_state.load(path)
     except ValueError as exc:
         return f"Check could not run: {exc}. Treat it as an escalation."
+    if state["frozen"] is None:
+        raise _not_frozen(issue_number, f"sdlc_iterate_check({issue_number}, {commit!r})")
     try:
-        if state["frozen"] is None:
-            raise ValueError(
-                "the judge is not frozen, so the frozen-judge checks cannot run; "
-                "call sdlc_iterate_freeze after the first round"
-            )
         sha = iterate_state.resolve_commit(Path.cwd(), commit)
         violations = iterate_state.check_remediation(
             Path.cwd(), state, commit=sha, criteria=_issue_criteria(issue_number)
@@ -1396,16 +1535,19 @@ async def sdlc_iterate_round(
     path = iterate_state.state_path(issue_number)
     iteration = pr_state.iteration_of(review_document)
     if iteration is None:
-        return f"Not a review round document: {review_document}"
+        raise Refusal(
+            "not-a-round-document",
+            review_document,
+            "Call after every review round with the document that round wrote: "
+            "review-<#>.md or review-<#>.<k>.md under .sdlc/reviews/issue-#<N>/.",
+            f"sdlc_iterate_round({issue_number}, \"<the round's Review document: path>\")",
+        )
     try:
         state = iterate_state.load(path)
         document = pr_state.parse_review_document(review_document, issue_number, iteration)
         repeat = bool(state["rounds"]) and state["rounds"][-1]["document"] == document.path
         if state["rounds"] and state["frozen"] is None and not repeat:
-            return (
-                "Round not recorded: the judge is not frozen. Call "
-                "sdlc_iterate_freeze after the first round, before any other is recorded."
-            )
+            raise _not_frozen(issue_number, "sdlc_iterate_round again")
         commit_note = ""
         if unchecked := iterate_state.unchecked_commits(Path.cwd(), state):
             state, sha, violations = iterate_state.check_unchecked(
@@ -1422,6 +1564,8 @@ async def sdlc_iterate_round(
             tokens_used=tokens_used,
             head=attribution.round_head(review_document),
         )
+    except Refusal:
+        raise
     except (ValueError, OSError) as exc:
         return f"Round not recorded: {exc}"
     lines = []
@@ -1511,11 +1655,11 @@ async def sdlc_iterate_record(
             )
         if event == "stage":
             if stage is None or passed is None:
-                return "A stage event needs stage and passed."
+                raise _event_refusal(issue_number, "stage", "stage and passed")
             state, outcome = iterate_state.record_stage(state, stage=stage, passed=passed)
         elif event == "escalate":
             if not reason or not resume_step:
-                return "An escalate event needs reason and resume_step."
+                raise _event_refusal(issue_number, "escalate", "reason and resume_step")
             state = iterate_state.escalate(
                 state, reason=reason, resume_step=resume_step, detail=detail or ""
             )
@@ -1526,14 +1670,39 @@ async def sdlc_iterate_record(
             )
         else:
             if not condition:
-                return "A finish event needs condition."
+                raise _event_refusal(issue_number, "finish", "condition")
             if condition == "clean":
                 iterate_state.check_clean_finish(state)
             state = iterate_state.finish(state, condition=condition)
             outcome = "finished"
+    except Refusal:
+        raise
     except ValueError as exc:
         return f"Event not recorded: {exc}"
     return outcome + _save(path, state, issue_number)
+
+
+def _event_refusal(issue_number: int, event: str, needs: str) -> Refusal:
+    """Return the refusal for an iterate event missing its arguments."""
+    article = "An" if event[0] in "aeiou" else "A"
+    return Refusal(
+        "missing-arguments",
+        f"{article} {event} event needs {needs}.",
+        "The iterate skill names each event's arguments where it records it.",
+        f'sdlc_iterate_record({issue_number}, event="{event}", …) with {needs}',
+    )
+
+
+def _not_frozen(issue_number: int, then: str) -> Refusal:
+    """Return the refusal for an iterate call that needs the frozen judge first."""
+    return Refusal(
+        "not-frozen",
+        f"sdlc_iterate_freeze({issue_number}) was never called",
+        "Step 6: freeze the judge once round 1's document is written, before "
+        "any remediation; a round after the first, a remediation check and a "
+        "churn check each need it.",
+        f"sdlc_iterate_freeze({issue_number}), then {then}",
+    )
 
 
 def _record_ledger_event(
@@ -1547,14 +1716,21 @@ def _record_ledger_event(
 ) -> str:
     """Record a `hypothesis` or `finalize` event in the current review's ledger."""
     if event == "hypothesis" and (not finding or not hypothesis):
-        return "A hypothesis event needs finding and hypothesis."
+        raise _event_refusal(issue_number, "hypothesis", "finding and hypothesis")
     if event == "finalize" and not base:
-        return "A finalize event needs base."
+        raise _event_refusal(issue_number, "finalize", "base")
     if state["status"] != "running":
         raise ValueError(f"the run is {state['status']}")
     review = ledger.current_review(state)
     if review is None:
-        raise ValueError("no review round has been recorded, so there is no ledger yet")
+        raise Refusal(
+            "no-round",
+            f"a {event} event before any review round",
+            "The ledger a hypothesis or finalize event writes to is created by the "
+            "first round sdlc_iterate_round records.",
+            f"sdlc_iterate_round({issue_number}, \"<the round's Review document: path>\"), "
+            "then record the event again",
+        )
     path = ledger.ledger_path(issue_number, review)
     recorded = ledger.load_recorded(path)
     if event == "hypothesis":
@@ -1581,9 +1757,18 @@ async def sdlc_iterate_origin(issue_number: int, findings: list[dict]) -> str:
     path = iterate_state.state_path(issue_number)
     try:
         state = iterate_state.load(path)
+    except ValueError as exc:
+        return f"Origin not attributed: {exc}"
+    try:
         requests = [attribution.OriginRequest(**item) for item in findings]
     except (ValueError, TypeError) as exc:
-        return f"Origin not attributed: {exc}"
+        raise Refusal(
+            "invalid-findings",
+            f"findings: {exc}",
+            "Step 8 (iterate): one object per new finding with id, reference, basis, "
+            "artifact, omission and held; resend only the objects whose line was check:.",
+            f"sdlc_iterate_origin({issue_number}, [{{\"id\": …, \"reference\": …, \"basis\": …, \"held\": {{}}}}, …])",
+        ) from exc
     previous = state["rounds"][-1]["document"] if state["rounds"] else None
     head = attribution.round_head(previous) if previous else None
     round = len(state["rounds"]) + 1
@@ -1609,8 +1794,11 @@ async def sdlc_iterate_churn(issue_number: int, finding: str) -> str:
     path = iterate_state.state_path(issue_number)
     try:
         state = iterate_state.load(path)
-        if state["frozen"] is None:
-            raise ValueError("the judge is not frozen; call sdlc_iterate_freeze after round 1")
+    except ValueError as exc:
+        return f"Churn not checked: {exc}. Treat it as an escalation."
+    if state["frozen"] is None:
+        raise _not_frozen(issue_number, f"sdlc_iterate_churn({issue_number}, {finding!r})")
+    try:
         share = state["caps"].get("churn-share", iterate_state.DEFAULT_CHURN_SHARE)
         entries = attribution.churn(Path.cwd(), state["frozen"]["rev"], share=share)
     except ValueError as exc:
