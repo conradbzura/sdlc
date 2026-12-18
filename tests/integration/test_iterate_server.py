@@ -672,7 +672,7 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
 
     # Assert
     data = json.loads(LEDGER.read_text())
-    assert data["schema"] == 2 and data["producer"].startswith("sdlc ")
+    assert data["schema"] == 3 and data["producer"].startswith("sdlc ")
     assert data["baseline"]["findings"] == ["B1"]
     assert data["baseline"]["reviewers_per_role"] == 2
     assert data["baseline"]["under_powered"] is False
@@ -1719,3 +1719,131 @@ async def test_sdlc_iterate_record_should_record_an_unconfigured_auto_update(git
     assert load_state()["graph"]["auto_update"] == "not-configured"
     assert "Graph refresh due:" not in result
     assert not GRAPH_CONFIG.exists()
+
+
+# ---------------------------------------------------------------------------
+# Deferrals
+# ---------------------------------------------------------------------------
+
+_DEFERRED_BASIS = (
+    "defect — `pytest` — 1 failed\n"
+    "**Escalated:** unconfirmed after repair — pytest passed at abc1234; then pytest -k run passed at abc1234"
+)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_carry_a_sole_deferral_to_the_confirmation_and_back(git_repo):
+    """Test a deferral reaches the batched confirmation and, confirmed, gates again.
+
+    Given:
+        A gated run whose round 1 holds only B1, a defect escalated
+        unconfirmed after repair.
+    When:
+        Round 1 is recorded, B1 confirmed, and round 2 recorded with B1
+        carrying Confirmed by user.
+    Then:
+        Round 1 should answer confirm with the Deferred line and B1 to
+        confirm as a deferral; the confirmation should answer continue; and
+        round 2 should answer continue with B1 gating.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    round_1 = _write_attributed_round(git_repo, 1, ("B1", {"basis": _DEFERRED_BASIS}))
+
+    # Act
+    first = await sdlc_iterate_round(40, round_1)
+    await sdlc_iterate_freeze(40)
+    confirmed = await sdlc_iterate_record(40, event="confirm", confirmed=["B1"])
+    round_2 = _write_attributed_round(
+        git_repo, 2, ("B1", {"basis": "defect — `pytest` — 1 failed\n**Confirmed by user:** 1"})
+    )
+    second = await sdlc_iterate_round(40, round_2)
+
+    # Assert
+    lines = first.splitlines()
+    assert lines[0].startswith("confirm — next: step 8:")
+    assert "Deferred (not gating, for the batched confirmation): B1" in lines
+    assert "Confirm: `B1` — deferred (deferral)" in lines
+    assert not any(line.startswith("Gating:") for line in lines)
+    assert confirmed == "continue"
+    assert second.splitlines()[0].startswith("continue — next: step 7:")
+    assert "Gating: B1" in second.splitlines()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_clean_finish_while_a_deferral_is_open(git_repo):
+    """Test the finish door stays shut until a round applies a deferral's answer.
+
+    Given:
+        A gated run whose round 1 holds only deferral B1, confirmed by the
+        batched confirmation.
+    When:
+        A clean finish is attempted before another round.
+    Then:
+        It should be refused, naming the open deferral.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, _write_attributed_round(git_repo, 1, ("B1", {"basis": _DEFERRED_BASIS})))
+    await sdlc_iterate_freeze(40)
+    await sdlc_iterate_record(40, event="confirm", confirmed=["B1"])
+
+    # Act
+    finished = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert finished.startswith("Event not recorded")
+    assert "deferral is open" in finished
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_ledger_the_rounds_deferrals(git_repo):
+    """Test the ledger round lists its deferrals.
+
+    Given:
+        A gated run.
+    When:
+        Round 1, holding deferral B1 beside gating B2, is recorded.
+    Then:
+        The ledger's round should list B1 only as deferred.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    path = _write_attributed_round(git_repo, 1, ("B1", {"basis": _DEFERRED_BASIS}), ("B2", {}))
+
+    # Act
+    await sdlc_iterate_round(40, path)
+
+    # Assert
+    data = json.loads(LEDGER.read_text())
+    assert data["rounds"][0]["deferred"] == ["B1"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_churn_should_escalate_a_confirmed_deferral(git_repo):
+    """Test churn by a defect the user confirmed is escalated, not admitted.
+
+    Given:
+        A frozen run whose round 1 holds B1 and a defect B2 carrying
+        Confirmed by user and no Escalated line, a remediation of B1, and a
+        staged patch for B2 undoing it.
+    When:
+        sdlc_iterate_churn is called for B2.
+    Then:
+        It should escalate churn and record the flag unadmitted, since B2's
+        artifact never failed.
+    """
+    # Arrange
+    confirmed = {"basis": "defect — `pytest` — 1 failed\n**Confirmed by user:** 1"}
+    await _frozen_after_round_1(git_repo, ("B1", {}), ("B2", confirmed))
+    _remediate(git_repo, "def run():\n    return 2\n")
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n")
+    _git(git_repo, "add", "src/app.py")
+
+    # Act
+    result = await sdlc_iterate_churn(40, "B2")
+
+    # Assert
+    state = load_state()
+    assert result.startswith("ESCALATE (churn)")
+    assert [(c["finding"], c["admitted"]) for c in state["churn"]] == [("B2", False)]

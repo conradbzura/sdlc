@@ -4690,6 +4690,48 @@ async def test_sdlc_review_should_carry_no_confirmation_answers_without_a_confir
     assert not re.search(r"^Confirmation answers:", result, re.MULTILINE)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deferral", "confirmed", "declined", "expected"),
+    [
+        (True, ["B1"], ["B3"], "Confirmation answers: confirmed `B1`; declined `B3`; deferrals: `B1`"),
+        (True, [], ["B1", "B3"], "Confirmation answers: confirmed none; declined `B1`, `B3`; deferrals: `B1`"),
+        (False, ["B3"], [], "Confirmation answers: confirmed `B3`; declined none"),
+    ],
+    ids=["confirmed-deferral", "declined-deferral", "no-deferral"],
+)
+async def test_sdlc_review_consolidate_should_name_the_answered_deferrals(
+    tmp_path, mocker, deferral, confirmed, declined, expected
+):
+    """Test the consolidator is told which answered ids were deferrals.
+
+    Given:
+        A gated run whose round 1 held pending removal B3 beside deferral B1,
+        or B3 alone, and whose batched confirmation answered every id.
+    When:
+        The next iterate re-review is consolidated.
+    Then:
+        The consolidate return's Confirmation answers line should end with a
+        deferrals clause naming B1 exactly when B1 was a deferral and was
+        answered.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1, deferral=deferral, pending=[("B3", "close")]))
+    await sdlc_iterate_freeze(40)
+    await sdlc_iterate_record(40, event="confirm", confirmed=confirmed, declined=declined)
+
+    token = _round_token(await sdlc_review(pr_number=45, verify=1, iterate=True))
+    await sdlc_review_register(token, [{"role": "general-purpose", "reviewer": "general-purpose-1"}])
+
+    # Act
+    result = await sdlc_review_consolidate(token)
+
+    # Assert
+    assert expected in result.splitlines()
+
+
 # ---------------------------------------------------------------------------
 # sdlc_review_facets
 # ---------------------------------------------------------------------------

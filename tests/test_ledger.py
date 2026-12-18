@@ -373,7 +373,7 @@ def test_build_should_stamp_the_file_and_every_round(built):
 
     # Assert
     assert stamps == [(ledger.SCHEMA_VERSION, ledger.producer())] * 3
-    assert ledger.SCHEMA_VERSION == 2
+    assert ledger.SCHEMA_VERSION == 3
 
 
 def test_build_should_record_the_baseline_and_flag_an_under_powered_one(built):
@@ -889,7 +889,7 @@ def test_update_recorded_should_create_a_stamped_ledger_or_replace_the_section(t
     replaced = json.loads(path.read_text())
 
     # Assert
-    assert created["schema"] == 2 and created["producer"] == ledger.producer()
+    assert created["schema"] == 3 and created["producer"] == ledger.producer()
     assert created["recorded"] == _recorded()
     assert replaced["rounds"] == ["kept"] and replaced["recorded"] == ledger.empty_recorded()
 
@@ -1118,3 +1118,87 @@ def test_build_should_record_no_auto_update_before_the_first_save(built):
     """
     # Assert
     assert built["graph"] is None
+
+
+def test_build_should_record_no_deferral_for_rounds_without_one(built):
+    """Test the deferred list is present and empty when nothing is deferred.
+
+    Given:
+        Two rounds with no after-repair escalation.
+    When:
+        The ledger is built.
+    Then:
+        Every round should record an empty deferred list.
+    """
+    # Act
+    deferred = [r["deferred"] for r in built["rounds"]]
+
+    # Assert
+    assert deferred == [[], []]
+
+
+def test_build_should_list_a_rounds_deferrals_apart_from_its_open_counts(tmp_path):
+    """Test a deferral is listed on its own and keeps its tier in the counts.
+
+    Given:
+        A one-round review whose blocking B1 is a deferral, beside an
+        advisory and an incidental finding.
+    When:
+        The ledger is built.
+    Then:
+        The round should list B1, and only B1, as deferred, while B1 is still
+        counted open in its tier and the advisory and incidental findings are
+        not deferred.
+    """
+    # Arrange
+    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory.mkdir(parents=True)
+    text = _ROUND_1.replace(
+        "**Basis:** defect — `pytest tests/test_app.py` — 1 failed\n",
+        "**Basis:** defect — `pytest tests/test_app.py` — 1 failed\n"
+        "**Escalated:** unconfirmed after repair — pytest tests/test_app.py passed at abc1234\n",
+        1,
+    )
+    (directory / "review-1.md").write_text(text)
+    (directory / "review-1.meta.json").write_text(json.dumps({"head": "a" * 40}))
+    state = _state([str(directory / "review-1.md")] * 2)
+    state["rounds"] = state["rounds"][:1]
+
+    # Act
+    data = ledger.build(state, issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="s.json")
+
+    # Assert
+    round_1 = data["rounds"][0]
+    assert round_1["deferred"] == ["B1"]
+    assert round_1["open"]["blocking"]["baseline"] == 1
+    assert round_1["findings"]["B1"]["severity"] == "blocking"
+
+
+def test_build_should_keep_a_regression_origin_deferral_in_the_origin_lists(tmp_path):
+    """Test the ledger's regression lists record origin, not gating.
+
+    Given:
+        Round 2 whose new B2, of origin regression of B1, is a deferral with
+        no Nature line.
+    When:
+        The ledger is built.
+    Then:
+        Round 2 should list B2 as deferred and also in regressions and
+        unassigned_natures, which record origin.
+    """
+    # Arrange
+    paths = _write_rounds(tmp_path)
+    origin = "**Origin:** regression of B1@1 (1111111)\n"
+    escalated = "**Escalated:** unconfirmed after repair — pytest tests/test_caller.py passed at abc1234\n"
+    Path(paths[1]).write_text(_ROUND_2.replace(origin, escalated + origin))
+
+    # Act
+    built = ledger.build(
+        _state(paths), issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="state.json"
+    )
+
+    # Assert
+    second = built["rounds"][1]
+    assert second["deferred"] == ["B2"]
+    assert [r["id"] for r in second["regressions"]] == ["B2"]
+    assert second["unassigned_natures"] == ["B2"]
