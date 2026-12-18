@@ -207,7 +207,7 @@ MUST test dunder methods idiomatically, MUST NOT call them directly:
 
 ### 11. Mocking
 
-- MUST use the `mocker` fixture (pytest-mock), not `unittest.mock` directly.
+- MUST use the `mocker` fixture (pytest-mock), not `unittest.mock` directly and not pytest's `monkeypatch` fixture. Patch attributes with `mocker.patch.object` and environment variables with `mocker.patch.dict(os.environ, {...})`; to unset a variable, snapshot with `mocker.patch.dict(os.environ)` and then `os.environ.pop("NAME", None)`. `monkeypatch.chdir` remains acceptable for changing the working directory, which pytest-mock has no equivalent for.
 - MUST mock at system boundaries only: external services, I/O, network.
 - MUST NOT mock internal/private methods.
 - MUST NOT mock the unit under test.

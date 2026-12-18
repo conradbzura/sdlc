@@ -8,6 +8,7 @@ exactly as `sdlc_iterate_check` does.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -50,14 +51,13 @@ def _commit(repo: Path, files: dict[str, str | None], message: str = "Remediate"
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch):
+def repo(tmp_path, mocker):
     """A repository with an app module, its tests, a guide and a user config.
 
     Git's identity comes from the environment, as `sdlc.iterate` runs git
     with the process environment.
     """
-    for key, value in GIT_ENV.items():
-        monkeypatch.setenv(key, value)
+    mocker.patch.dict(os.environ, GIT_ENV)
     work = tmp_path / "work"
     work.mkdir()
     _git(work, "init", "-b", "main")

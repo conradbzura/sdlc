@@ -367,7 +367,7 @@ def test_parse_answer_should_return_every_key_with_an_allowed_value_for_any_text
     assert set(answer.values()) <= set(natures.values()) | {"missing"}
 
 
-def test_grade_should_run_a_toolless_headless_grader_from_the_given_directory(monkeypatch, batch, tmp_path):
+def test_grade_should_run_a_toolless_headless_grader_from_the_given_directory(mocker, batch, tmp_path):
     """Test a grader is a headless CLI run with no built-in tools, launched from the given directory.
 
     Given:
@@ -385,7 +385,7 @@ def test_grade_should_run_a_toolless_headless_grader_from_the_given_directory(mo
         calls.append((command, kwargs))
         return subprocess.CompletedProcess(command, 0, stdout='{"a": "b"}', stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    mocker.patch.object(subprocess, "run", run)
 
     # Act
     answer = natures.grade(batch, 7, model="sonnet", cwd=tmp_path)

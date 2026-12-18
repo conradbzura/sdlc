@@ -42,20 +42,21 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(autouse=True)
-def _isolated_review_config(monkeypatch, tmp_path):
+def _isolated_review_config(monkeypatch, mocker, tmp_path):
     """Run every test from an empty directory carrying no review documents or config."""
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture(autouse=True)
-def _stub_gh_unavailable(monkeypatch):
+def _stub_gh_unavailable(mocker):
     """Default resolve_repo to GhUnavailable so no test reaches the real gh."""
 
     def raise_unavailable():
         raise GhUnavailable("gh stubbed unavailable in tests")
 
-    monkeypatch.setattr(pr_state, "resolve_repo", raise_unavailable)
+    mocker.patch.object(pr_state, "resolve_repo", raise_unavailable)
 
 
 def _git(cwd, *args):
@@ -65,14 +66,13 @@ def _git(cwd, *args):
 
 
 @pytest.fixture
-def git_repo(tmp_path, monkeypatch):
+def git_repo(tmp_path, mocker):
     """The test's working directory as a git repository with one commit.
 
     It holds a source file, a test file and a user config, so the frozen
     judge has a config and a test to hash.
     """
-    for key, value in GIT_ENV.items():
-        monkeypatch.setenv(key, value)
+    mocker.patch.dict(os.environ, GIT_ENV)
     _git(tmp_path, "init", "-b", "main")
     (tmp_path / "src").mkdir()
     (tmp_path / "src/app.py").write_text("def run():\n    return 1\n")
@@ -142,7 +142,7 @@ async def test_sdlc_iterate_freeze_should_freeze_once(git_repo):
 
 @pytest.mark.asyncio
 async def test_sdlc_iterate_freeze_should_hash_the_criteria_when_gh_answers(
-    git_repo, monkeypatch
+    git_repo, mocker
 ):
     """Test the acceptance criteria are frozen when the issue can be fetched.
 
@@ -155,7 +155,7 @@ async def test_sdlc_iterate_freeze_should_hash_the_criteria_when_gh_answers(
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
-    patch_resolve_repo(monkeypatch, current_repo())
+    patch_resolve_repo(mocker, current_repo())
     real_run = subprocess.run
 
     def fake_run(cmd, *args, **kwargs):
@@ -165,7 +165,7 @@ async def test_sdlc_iterate_freeze_should_hash_the_criteria_when_gh_answers(
             )
         return real_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    mocker.patch.object(subprocess, "run", fake_run)
 
     # Act
     result = await sdlc_iterate_freeze(40)
@@ -372,7 +372,7 @@ async def test_sdlc_iterate_round_should_not_recheck_a_checked_commit(git_repo):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_iterate_round_should_list_removals_to_confirm(git_repo, monkeypatch):
+async def test_sdlc_iterate_round_should_list_removals_to_confirm(git_repo):
     """Test a gating finding that vanished without a pin goes to the confirmation.
 
     Given:
@@ -399,9 +399,7 @@ async def test_sdlc_iterate_round_should_list_removals_to_confirm(git_repo, monk
 
 
 @pytest.mark.asyncio
-async def test_sdlc_iterate_record_should_leave_the_run_running_on_a_full_confirmation(
-    git_repo, monkeypatch
-):
+async def test_sdlc_iterate_record_should_leave_the_run_running_on_a_full_confirmation(git_repo):
     """Test the batched confirmation answers clean but only finish ends the run.
 
     Given:
@@ -432,7 +430,7 @@ async def test_sdlc_iterate_record_should_leave_the_run_running_on_a_full_confir
 
 
 @pytest.mark.asyncio
-async def test_sdlc_iterate_record_should_refuse_a_clean_finish_with_a_removal_outstanding(git_repo, monkeypatch):
+async def test_sdlc_iterate_record_should_refuse_a_clean_finish_with_a_removal_outstanding(git_repo):
     """Test a clean finish cannot skip the batched confirmation.
 
     Given:
@@ -458,7 +456,7 @@ async def test_sdlc_iterate_record_should_refuse_a_clean_finish_with_a_removal_o
 
 
 @pytest.mark.asyncio
-async def test_sdlc_iterate_record_should_refuse_an_incomplete_confirmation(git_repo, monkeypatch):
+async def test_sdlc_iterate_record_should_refuse_an_incomplete_confirmation(git_repo):
     """Test a confirm event that answers nothing does not end the run.
 
     Given:
@@ -512,7 +510,7 @@ async def test_sdlc_iterate_check_should_not_pass_before_the_freeze(git_repo):
     assert load_state()["status"] == "escalated"
 
 
-def _fake_gh(monkeypatch, pr_number=45, issue_number=40):
+def _fake_gh(mocker, pr_number=45, issue_number=40):
     """Answer the gh queries that resolve PR ``pr_number`` and the issue it closes.
 
     The repository resolves as the current one (the file's convention, as
@@ -520,7 +518,7 @@ def _fake_gh(monkeypatch, pr_number=45, issue_number=40):
     answered at ``subprocess.run``; any other gh command fails as gh would
     without a remote, and every other command runs for real.
     """
-    patch_resolve_repo(monkeypatch, current_repo())
+    patch_resolve_repo(mocker, current_repo())
     real_run = subprocess.run
     answers = {
         ("pr", "view"): {"number": pr_number, "headRefName": "branch", "url": f"https://github.com/conradbzura/sdlc/pull/{pr_number}"},
@@ -535,12 +533,12 @@ def _fake_gh(monkeypatch, pr_number=45, issue_number=40):
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(answer), stderr="")
         return real_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    mocker.patch.object(subprocess, "run", fake_run)
 
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_carry_the_confirmation_answers_into_the_next_iterate_round(
-    git_repo, monkeypatch
+    git_repo, mocker
 ):
     """Test the round after a declined confirmation receives the answers from the state.
 
@@ -553,7 +551,7 @@ async def test_sdlc_review_should_carry_the_confirmation_answers_into_the_next_i
         and nothing confirmed.
     """
     # Arrange
-    _fake_gh(monkeypatch)
+    _fake_gh(mocker)
     await sdlc_iterate_gate(40, approved_files=["src/**"])
     await sdlc_iterate_round(40, write_round(git_repo, round=1))
     await sdlc_iterate_freeze(40)
@@ -609,10 +607,10 @@ def _write_attributed_round(root, round, *findings, head=None):
 
 
 @pytest.fixture
-def scratch(tmp_path_factory, monkeypatch):
+def scratch(tmp_path_factory, mocker):
     """Throwaway trees go outside the repository, so they never dirty it."""
     directory = tmp_path_factory.mktemp("trees")
-    monkeypatch.setattr(tempfile, "tempdir", str(directory))
+    mocker.patch.object(tempfile, "tempdir", str(directory))
     return directory
 
 
@@ -766,7 +764,7 @@ async def test_sdlc_iterate_gate_should_append_the_note_when_the_ledger_cannot_b
 
 @pytest.mark.asyncio
 async def test_sdlc_iterate_gate_should_keep_the_state_and_return_a_note_when_the_ledger_cannot_be_serialised(
-    git_repo, monkeypatch
+    git_repo, mocker
 ):
     """Test a ledger that cannot be serialised leaves the gate's state saved.
 
@@ -788,7 +786,7 @@ async def test_sdlc_iterate_gate_should_keep_the_state_and_return_a_note_when_th
             raise TypeError("Object of type object is not JSON serializable")
         real_dump(data, handle, **kwargs)
 
-    monkeypatch.setattr(json, "dump", dump)
+    mocker.patch.object(json, "dump", dump)
 
     # Act
     result = await sdlc_iterate_gate(40, push="each-round")
@@ -1018,7 +1016,7 @@ async def _planned_revert(root):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_iterate_revert_should_revert_the_planned_commit(git_repo, monkeypatch):
+async def test_sdlc_iterate_revert_should_revert_the_planned_commit(git_repo, mocker):
     """Test the planned revert is made, recorded, charged and passes the judge.
 
     Given:
@@ -1035,7 +1033,7 @@ async def test_sdlc_iterate_revert_should_revert_the_planned_commit(git_repo, mo
     # Arrange
     sha = await _planned_revert(git_repo)
     attempts = load_state()["attempts"].get("B1", 0)
-    _fake_gh(monkeypatch)
+    _fake_gh(mocker)
 
     # Act
     result = await sdlc_iterate_revert(40)
@@ -1061,7 +1059,7 @@ async def test_sdlc_iterate_revert_should_revert_the_planned_commit(git_repo, mo
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_name_the_reverted_remediations_in_iterate_mode(git_repo, monkeypatch):
+async def test_sdlc_implement_should_name_the_reverted_remediations_in_iterate_mode(git_repo, mocker):
     """Test the remediator is handed the reverted set as injected data.
 
     Given:
@@ -1076,7 +1074,7 @@ async def test_sdlc_implement_should_name_the_reverted_remediations_in_iterate_m
     # Arrange
     sha = await _planned_revert(git_repo)
     await sdlc_iterate_revert(40)
-    _fake_gh(monkeypatch)
+    _fake_gh(mocker)
 
     # Act
     result = await sdlc_implement(45, iterate=True)
@@ -1091,7 +1089,7 @@ async def test_sdlc_implement_should_name_the_reverted_remediations_in_iterate_m
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_name_no_reverted_remediations_before_a_revert(git_repo, monkeypatch):
+async def test_sdlc_implement_should_name_no_reverted_remediations_before_a_revert(git_repo, mocker):
     """Test the reverted-set directive appears only once a revert is recorded.
 
     Given:
@@ -1103,7 +1101,7 @@ async def test_sdlc_implement_should_name_no_reverted_remediations_before_a_reve
     """
     # Arrange
     await _planned_revert(git_repo)
-    _fake_gh(monkeypatch)
+    _fake_gh(mocker)
 
     # Act
     result = await sdlc_implement(45, iterate=True)
@@ -1341,7 +1339,7 @@ async def test_sdlc_iterate_churn_should_refuse_before_the_freeze(git_repo):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_name_no_reverted_remediation_before_a_revert(git_repo, monkeypatch):
+async def test_sdlc_review_should_name_no_reverted_remediation_before_a_revert(git_repo, mocker):
     """Test the next round is told of a revert only once it has been made.
 
     Given:
@@ -1353,7 +1351,7 @@ async def test_sdlc_review_should_name_no_reverted_remediation_before_a_revert(g
     """
     # Arrange
     await _planned_revert(git_repo)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
 
     # Act
     review = await sdlc_review(pr_number=45, verify=1, iterate=True)

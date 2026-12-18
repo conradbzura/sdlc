@@ -2,12 +2,13 @@
 
 import inspect
 import json
+import os
 import re
 import typing
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from sdlc import guides, pr_state, server
@@ -60,7 +61,7 @@ from server_helpers import (
 
 
 @pytest.fixture(autouse=True)
-def _isolated_review_config(monkeypatch, tmp_path):
+def _isolated_review_config(monkeypatch, mocker, tmp_path):
     """Run every test from an empty directory carrying no review documents.
 
     The review directives are resolved by listing ``.sdlc/reviews`` under the
@@ -68,12 +69,13 @@ def _isolated_review_config(monkeypatch, tmp_path):
     which holds real reviews — would decide the review number and round, and
     these tests would assert against the host's files rather than the code.
     """
-    monkeypatch.delenv("SDLC_CONFIG", raising=False)
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
     monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture(autouse=True)
-def _stub_gh_unavailable(monkeypatch):
+def _stub_gh_unavailable(mocker):
     """Default resolve_repo to GhUnavailable so tools degrade deterministically.
 
     Tools whose skills run gh against issues/PRs resolve the target repo at
@@ -85,7 +87,7 @@ def _stub_gh_unavailable(monkeypatch):
     def raise_unavailable():
         raise GhUnavailable("gh stubbed unavailable in tests")
 
-    monkeypatch.setattr(pr_state, "resolve_repo", raise_unavailable)
+    mocker.patch.object(pr_state, "resolve_repo", raise_unavailable)
 
 
 def _fork_repo():
@@ -93,13 +95,13 @@ def _fork_repo():
     return pr_state.Repo(owner="upstream", name="sdlc", repo_flag="upstream/sdlc")
 
 
-def _patch_resolve_repo_unavailable(monkeypatch):
+def _patch_resolve_repo_unavailable(mocker):
     """Patch pr_state.resolve_repo to raise GhUnavailable."""
 
     def raise_unavailable():
         raise GhUnavailable("gh executable not found on PATH")
 
-    monkeypatch.setattr(pr_state, "resolve_repo", raise_unavailable)
+    mocker.patch.object(pr_state, "resolve_repo", raise_unavailable)
 
 
 def _review_directive(result):
@@ -211,7 +213,7 @@ async def test_sdlc_issue_should_append_directive_and_context_when_both_given():
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_with_no_pr(monkeypatch):
+async def test_sdlc_implement_with_no_pr(mocker):
     """Test sdlc_implement returns the fresh skill when no PR is linked.
 
     Given:
@@ -222,7 +224,7 @@ async def test_sdlc_implement_with_no_pr(monkeypatch):
         It should return the fresh implement skill with #42 appended.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: None)
+    mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: None)
 
     # Act
     result = await sdlc_implement(number=42)
@@ -235,7 +237,7 @@ async def test_sdlc_implement_with_no_pr(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_with_no_feedback_pr(monkeypatch):
+async def test_sdlc_implement_with_no_feedback_pr(mocker):
     """Test sdlc_implement returns the continue skill for a PR with no feedback.
 
     Given:
@@ -247,7 +249,7 @@ async def test_sdlc_implement_with_no_feedback_pr(monkeypatch):
     """
     # Arrange
     context = PrContext(pr_number=42, head_ref="feature-x", url="https://example/pr/42")
-    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: context)
+    mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: context)
 
     # Act
     result = await sdlc_implement(number=42)
@@ -259,7 +261,7 @@ async def test_sdlc_implement_with_no_feedback_pr(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_with_review_findings(tmp_path, monkeypatch):
+async def test_sdlc_implement_with_review_findings(tmp_path, monkeypatch, mocker):
     """Test sdlc_implement returns the feedback skill when review findings exist.
 
     Given:
@@ -274,7 +276,7 @@ async def test_sdlc_implement_with_review_findings(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 2)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=2)
-    monkeypatch.setattr(
+    mocker.patch.object(
         pr_state, "dispatch", lambda number, repo=None, review=None: review_findings
     )
 
@@ -291,7 +293,7 @@ async def test_sdlc_implement_with_review_findings(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_thread_int_review_to_dispatch(monkeypatch):
+async def test_sdlc_implement_should_thread_int_review_to_dispatch(mocker):
     """Test sdlc_implement passes an int review selector through to dispatch.
 
     Given:
@@ -308,7 +310,7 @@ async def test_sdlc_implement_should_thread_int_review_to_dispatch(monkeypatch):
         captured["review"] = review
         return None
 
-    monkeypatch.setattr(pr_state, "dispatch", fake_dispatch)
+    mocker.patch.object(pr_state, "dispatch", fake_dispatch)
 
     # Act
     await sdlc_implement(number=7, review=3)
@@ -318,7 +320,7 @@ async def test_sdlc_implement_should_thread_int_review_to_dispatch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_thread_pr_url_review_to_dispatch(monkeypatch):
+async def test_sdlc_implement_should_thread_pr_url_review_to_dispatch(mocker):
     """Test sdlc_implement passes a PR-URL review selector through to dispatch.
 
     Given:
@@ -336,7 +338,7 @@ async def test_sdlc_implement_should_thread_pr_url_review_to_dispatch(monkeypatc
         captured["review"] = review
         return None
 
-    monkeypatch.setattr(pr_state, "dispatch", fake_dispatch)
+    mocker.patch.object(pr_state, "dispatch", fake_dispatch)
 
     # Act
     await sdlc_implement(number=7, review=url)
@@ -346,7 +348,7 @@ async def test_sdlc_implement_should_thread_pr_url_review_to_dispatch(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_report_missing_iteration(monkeypatch):
+async def test_sdlc_implement_should_report_missing_iteration(mocker):
     """Test sdlc_implement returns a diagnostic when dispatch raises ValueError.
 
     Given:
@@ -360,7 +362,7 @@ async def test_sdlc_implement_should_report_missing_iteration(monkeypatch):
     def raise_value_error(number, repo=None, review=None):
         raise ValueError("Review iteration 9 not found for issue #7")
 
-    monkeypatch.setattr(pr_state, "dispatch", raise_value_error)
+    mocker.patch.object(pr_state, "dispatch", raise_value_error)
 
     # Act
     result = await sdlc_implement(number=7, review=9)
@@ -371,7 +373,7 @@ async def test_sdlc_implement_should_report_missing_iteration(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_resolve_repo_exactly_once(tmp_path, monkeypatch):
+async def test_sdlc_implement_should_resolve_repo_exactly_once(tmp_path, monkeypatch, mocker):
     """Test sdlc_implement resolves the target repo exactly once per call.
 
     Given:
@@ -427,8 +429,8 @@ async def test_sdlc_implement_should_resolve_repo_exactly_once(tmp_path, monkeyp
     def fake_run_gh(args, allow_failure=False):
         return responses[tuple(args)]
 
-    monkeypatch.setattr(pr_state, "_run_gh", fake_run_gh)
-    monkeypatch.setattr(pr_state, "resolve_repo", counting_resolve_repo)
+    mocker.patch.object(pr_state, "_run_gh", fake_run_gh)
+    mocker.patch.object(pr_state, "resolve_repo", counting_resolve_repo)
 
     # Act
     result = await sdlc_implement(number=42)
@@ -439,7 +441,7 @@ async def test_sdlc_implement_should_resolve_repo_exactly_once(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_when_gh_unavailable(monkeypatch):
+async def test_sdlc_implement_when_gh_unavailable(mocker):
     """Test sdlc_implement falls back to the fresh skill when gh is unavailable.
 
     Given:
@@ -453,7 +455,7 @@ async def test_sdlc_implement_when_gh_unavailable(monkeypatch):
     def raise_unavailable(_number, repo=None, review=None):
         raise GhUnavailable("gh executable not found on PATH")
 
-    monkeypatch.setattr(pr_state, "dispatch", raise_unavailable)
+    mocker.patch.object(pr_state, "dispatch", raise_unavailable)
 
     # Act
     result = await sdlc_implement(number=42)
@@ -465,7 +467,7 @@ async def test_sdlc_implement_when_gh_unavailable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_omit_target_directive_when_no_target(monkeypatch):
+async def test_sdlc_implement_should_omit_target_directive_when_no_target(mocker):
     """Test sdlc_implement omits the override directive when no target is given.
 
     Given:
@@ -476,7 +478,7 @@ async def test_sdlc_implement_should_omit_target_directive_when_no_target(monkey
         It should return fresh implement skill content without an override directive.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: None)
+    mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: None)
 
     # Act
     result = await sdlc_implement(number=42)
@@ -486,7 +488,7 @@ async def test_sdlc_implement_should_omit_target_directive_when_no_target(monkey
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_append_target_directive_when_target_given(monkeypatch):
+async def test_sdlc_implement_should_append_target_directive_when_target_given(mocker):
     """Test sdlc_implement appends the override directive when a target is given.
 
     Given:
@@ -497,7 +499,7 @@ async def test_sdlc_implement_should_append_target_directive_when_target_given(m
         It should return content with the override directive naming "stable".
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: None)
+    mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: None)
 
     # Act
     result = await sdlc_implement(number=42, target="stable")
@@ -601,7 +603,7 @@ async def test_sdlc_pr_should_append_target_directive_when_target_given():
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_interpolate_pr_number(monkeypatch):
+async def test_sdlc_review_should_interpolate_pr_number(mocker):
     """Test sdlc_review returns skill content with interpolated PR number.
 
     Given:
@@ -612,7 +614,7 @@ async def test_sdlc_review_should_interpolate_pr_number(monkeypatch):
         It should return review skill content with #10 appended.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -624,7 +626,7 @@ async def test_sdlc_review_should_interpolate_pr_number(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_default_to_general_purpose_role_when_roles_omitted(
-    monkeypatch,
+    mocker,
 ):
     """Test sdlc_review applies the general-purpose role default when roles omitted.
 
@@ -636,7 +638,7 @@ async def test_sdlc_review_should_default_to_general_purpose_role_when_roles_omi
         It should name the general-purpose role in the appended composition.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -646,7 +648,7 @@ async def test_sdlc_review_should_default_to_general_purpose_role_when_roles_omi
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_default_reviewers_per_role_to_one(monkeypatch):
+async def test_sdlc_review_should_default_reviewers_per_role_to_one(mocker):
     """Test sdlc_review defaults the per-role reviewer count to one.
 
     Given:
@@ -657,7 +659,7 @@ async def test_sdlc_review_should_default_reviewers_per_role_to_one(monkeypatch)
         It should report one reviewer per role.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -667,7 +669,7 @@ async def test_sdlc_review_should_default_reviewers_per_role_to_one(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_list_all_roles_when_multiple_given(monkeypatch):
+async def test_sdlc_review_should_list_all_roles_when_multiple_given(mocker):
     """Test sdlc_review renders every supplied role in the composition.
 
     Given:
@@ -678,7 +680,7 @@ async def test_sdlc_review_should_list_all_roles_when_multiple_given(monkeypatch
         It should name both roles in the appended composition.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10, roles=["architect", "security"])
@@ -688,7 +690,7 @@ async def test_sdlc_review_should_list_all_roles_when_multiple_given(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_report_subagent_count_when_given(monkeypatch):
+async def test_sdlc_review_should_report_subagent_count_when_given(mocker):
     """Test sdlc_review reports the requested per-role reviewer count.
 
     Given:
@@ -699,7 +701,7 @@ async def test_sdlc_review_should_report_subagent_count_when_given(monkeypatch):
         It should report five reviewers per role.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10, subagents=5)
@@ -709,7 +711,7 @@ async def test_sdlc_review_should_report_subagent_count_when_given(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_inline_review_template(monkeypatch):
+async def test_sdlc_review_should_inline_review_template(mocker):
     """Test sdlc_review inlines the consolidated-review-document template.
 
     Given:
@@ -720,7 +722,7 @@ async def test_sdlc_review_should_inline_review_template(monkeypatch):
         It should include all three of the template's severity-tier headings.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -733,7 +735,7 @@ async def test_sdlc_review_should_inline_review_template(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_append_resolved_issue_directive_when_linked(
-    monkeypatch,
+    mocker,
 ):
     """Test sdlc_review appends the resolved issue and its document directory.
 
@@ -746,7 +748,7 @@ async def test_sdlc_review_should_append_resolved_issue_directive_when_linked(
         document directory.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -757,7 +759,7 @@ async def test_sdlc_review_should_append_resolved_issue_directive_when_linked(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_note_unresolved_when_no_linked_issue(monkeypatch):
+async def test_sdlc_review_should_note_unresolved_when_no_linked_issue(mocker):
     """Test sdlc_review notes an unresolved issue when the PR has no link.
 
     Given:
@@ -768,7 +770,7 @@ async def test_sdlc_review_should_note_unresolved_when_no_linked_issue(monkeypat
         It should append an unresolved notice instead of a document directory.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: None)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: None)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -784,7 +786,7 @@ async def test_sdlc_review_should_note_unresolved_when_no_linked_issue(monkeypat
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_degrade_when_issue_resolution_unavailable(
-    monkeypatch,
+    mocker,
 ):
     """Test sdlc_review degrades gracefully when gh resolution fails.
 
@@ -800,7 +802,7 @@ async def test_sdlc_review_should_degrade_when_issue_resolution_unavailable(
     def raise_unavailable(pr_number):
         raise GhUnavailable("gh missing")
 
-    monkeypatch.setattr(pr_state, "closing_issue", raise_unavailable)
+    mocker.patch.object(pr_state, "closing_issue", raise_unavailable)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -865,7 +867,7 @@ async def test_sdlc_review_paths_mode_should_emit_target_paths_and_skill_header(
 
 @pytest.mark.asyncio
 async def test_sdlc_review_paths_mode_should_omit_target_repo_even_for_fork(
-    monkeypatch,
+    mocker,
 ):
     """Test sdlc_review in paths mode never injects a target-repo directive.
 
@@ -878,7 +880,7 @@ async def test_sdlc_review_paths_mode_should_omit_target_repo_even_for_fork(
         paths mode runs no gh.
     """
     # Arrange
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"])
@@ -1030,7 +1032,7 @@ async def test_sdlc_review_paths_mode_should_emit_hashed_directory_for_glob():
 
 @pytest.mark.asyncio
 async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test sdlc_review injects the first review path for an empty issue dir.
 
@@ -1045,7 +1047,7 @@ async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -1057,7 +1059,7 @@ async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(
 
 @pytest.mark.asyncio
 async def test_sdlc_review_pr_mode_should_inject_next_iteration_without_overwrite(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test sdlc_review injects the next iteration and leaves prior rounds intact.
 
@@ -1071,7 +1073,7 @@ async def test_sdlc_review_pr_mode_should_inject_next_iteration_without_overwrit
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
     seeded = directory / "review-1.md"
@@ -1157,7 +1159,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_with_no_target():
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_raise_when_rereviewing_a_pr_that_closes_no_issue(
-    monkeypatch,
+    mocker,
 ):
     """Test re-review PR mode raises when the PR closes no issue.
 
@@ -1169,7 +1171,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_that_closes_no_iss
         It should raise ValueError — there is no issue directory to read from.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: None)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: None)
 
     # Act / Assert
     with pytest.raises(ValueError):
@@ -1178,7 +1180,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_that_closes_no_iss
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_raise_when_rereviewing_a_pr_and_gh_is_unavailable(
-    monkeypatch,
+    mocker,
 ):
     """Test a re-review fails as ValueError, not GhUnavailable, when gh is down.
 
@@ -1198,7 +1200,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_and_gh_is_unavaila
     def raise_unavailable(pr_number):
         raise GhUnavailable("gh executable not found on PATH")
 
-    monkeypatch.setattr(pr_state, "closing_issue", raise_unavailable)
+    mocker.patch.object(pr_state, "closing_issue", raise_unavailable)
 
     # Act / Assert
     with pytest.raises(ValueError, match="gh executable not found") as raised:
@@ -1209,7 +1211,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_and_gh_is_unavaila
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_raise_when_rereviewing_a_pr_with_no_review_document(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test re-review PR mode raises when the target has no review document.
 
@@ -1223,7 +1225,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_with_no_review_doc
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act / Assert
     with pytest.raises(ValueError):
@@ -1232,7 +1234,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_with_no_review_doc
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_raise_when_rereviewing_a_missing_iteration(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test re-review PR mode raises when the requested iteration is absent.
 
@@ -1245,7 +1247,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_missing_iteration(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act / Assert
@@ -1276,7 +1278,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_paths_with_no_document(
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_inline_the_template_when_rereviewing(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a re-review still inlines the consolidated-review-document template.
 
@@ -1289,7 +1291,7 @@ async def test_sdlc_review_should_inline_the_template_when_rereviewing(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
@@ -1303,7 +1305,7 @@ async def test_sdlc_review_should_inline_the_template_when_rereviewing(
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_omit_the_rereview_directive_when_verify_is_unset(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test sdlc_review without verify emits no re-review or seeded block.
 
@@ -1317,7 +1319,7 @@ async def test_sdlc_review_should_omit_the_rereview_directive_when_verify_is_uns
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -1410,7 +1412,7 @@ async def test_sdlc_understand_chat_should_interpolate_query():
 
 
 @pytest.mark.asyncio
-async def test_sdlc_issue_should_inject_upstream_target_repo_when_fork(monkeypatch):
+async def test_sdlc_issue_should_inject_upstream_target_repo_when_fork(mocker):
     """Test sdlc_issue injects the upstream target-repo directive for a fork.
 
     Given:
@@ -1421,7 +1423,7 @@ async def test_sdlc_issue_should_inject_upstream_target_repo_when_fork(monkeypat
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_issue()
@@ -1432,7 +1434,7 @@ async def test_sdlc_issue_should_inject_upstream_target_repo_when_fork(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_sdlc_issue_should_inject_current_repo_directive_when_not_fork(monkeypatch):
+async def test_sdlc_issue_should_inject_current_repo_directive_when_not_fork(mocker):
     """Test sdlc_issue injects the current-repo directive when not a fork.
 
     Given:
@@ -1443,7 +1445,7 @@ async def test_sdlc_issue_should_inject_current_repo_directive_when_not_fork(mon
         It should append a current-repo directive instructing to omit --repo.
     """
     # Arrange
-    patch_resolve_repo(monkeypatch, current_repo())
+    patch_resolve_repo(mocker, current_repo())
 
     # Act
     result = await sdlc_issue()
@@ -1453,7 +1455,7 @@ async def test_sdlc_issue_should_inject_current_repo_directive_when_not_fork(mon
 
 
 @pytest.mark.asyncio
-async def test_sdlc_issue_should_omit_target_repo_when_gh_unavailable(monkeypatch):
+async def test_sdlc_issue_should_omit_target_repo_when_gh_unavailable(mocker):
     """Test sdlc_issue appends no target-repo directive when gh is unavailable.
 
     Given:
@@ -1464,7 +1466,7 @@ async def test_sdlc_issue_should_omit_target_repo_when_gh_unavailable(monkeypatc
         It should still return the skill content with no "Target repo" directive.
     """
     # Arrange
-    _patch_resolve_repo_unavailable(monkeypatch)
+    _patch_resolve_repo_unavailable(mocker)
 
     # Act
     result = await sdlc_issue()
@@ -1476,7 +1478,7 @@ async def test_sdlc_issue_should_omit_target_repo_when_gh_unavailable(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_inject_upstream_target_repo_when_fork(monkeypatch):
+async def test_sdlc_implement_should_inject_upstream_target_repo_when_fork(mocker):
     """Test sdlc_implement injects the upstream target-repo directive for a fork.
 
     Given:
@@ -1487,8 +1489,8 @@ async def test_sdlc_implement_should_inject_upstream_target_repo_when_fork(monke
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: None)
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: None)
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1498,7 +1500,7 @@ async def test_sdlc_implement_should_inject_upstream_target_repo_when_fork(monke
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_inject_target_repo_on_continue_path(monkeypatch):
+async def test_sdlc_implement_should_inject_target_repo_on_continue_path(mocker):
     """Test sdlc_implement injects the target-repo directive on the continue path.
 
     Given:
@@ -1510,8 +1512,8 @@ async def test_sdlc_implement_should_inject_target_repo_on_continue_path(monkeyp
     """
     # Arrange
     context = PrContext(pr_number=42, head_ref="feature-x", url="https://example/pr/42")
-    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: context)
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: context)
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1523,7 +1525,7 @@ async def test_sdlc_implement_should_inject_target_repo_on_continue_path(monkeyp
 
 @pytest.mark.asyncio
 async def test_sdlc_implement_should_inject_target_repo_on_feedback_path(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test sdlc_implement injects the target-repo directive on the feedback path.
 
@@ -1538,10 +1540,10 @@ async def test_sdlc_implement_should_inject_target_repo_on_feedback_path(
     monkeypatch.chdir(tmp_path)
     path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=1)
-    monkeypatch.setattr(
+    mocker.patch.object(
         pr_state, "dispatch", lambda number, repo=None, review=None: review_findings
     )
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1552,7 +1554,7 @@ async def test_sdlc_implement_should_inject_target_repo_on_feedback_path(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_inject_target_repo_when_gh_state_unavailable(monkeypatch):
+async def test_sdlc_implement_should_inject_target_repo_when_gh_state_unavailable(mocker):
     """Test sdlc_implement still injects the target repo on the diagnostic path.
 
     Given:
@@ -1567,8 +1569,8 @@ async def test_sdlc_implement_should_inject_target_repo_when_gh_state_unavailabl
     def raise_unavailable(_number, repo=None, review=None):
         raise GhUnavailable("gh state probe failed")
 
-    monkeypatch.setattr(pr_state, "dispatch", raise_unavailable)
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    mocker.patch.object(pr_state, "dispatch", raise_unavailable)
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1580,7 +1582,7 @@ async def test_sdlc_implement_should_inject_target_repo_when_gh_state_unavailabl
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_omit_target_repo_when_resolve_unavailable(monkeypatch):
+async def test_sdlc_implement_should_omit_target_repo_when_resolve_unavailable(mocker):
     """Test sdlc_implement omits the target-repo directive when resolve fails.
 
     Given:
@@ -1591,8 +1593,8 @@ async def test_sdlc_implement_should_omit_target_repo_when_resolve_unavailable(m
         It should return the fresh skill with no "Target repo" directive.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: None)
-    _patch_resolve_repo_unavailable(monkeypatch)
+    mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: None)
+    _patch_resolve_repo_unavailable(mocker)
 
     # Act
     result = await sdlc_implement(number=42)
@@ -1604,7 +1606,7 @@ async def test_sdlc_implement_should_omit_target_repo_when_resolve_unavailable(m
 
 
 @pytest.mark.asyncio
-async def test_sdlc_test_should_inject_target_repo_directive(monkeypatch):
+async def test_sdlc_test_should_inject_target_repo_directive(mocker):
     """Test sdlc_test injects the upstream target-repo directive for a fork.
 
     Given:
@@ -1615,7 +1617,7 @@ async def test_sdlc_test_should_inject_target_repo_directive(monkeypatch):
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_test(issue_number=42)
@@ -1626,7 +1628,7 @@ async def test_sdlc_test_should_inject_target_repo_directive(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_test_should_omit_target_repo_when_gh_unavailable(monkeypatch):
+async def test_sdlc_test_should_omit_target_repo_when_gh_unavailable(mocker):
     """Test sdlc_test appends no target-repo directive when gh is unavailable.
 
     Given:
@@ -1637,7 +1639,7 @@ async def test_sdlc_test_should_omit_target_repo_when_gh_unavailable(monkeypatch
         It should return the skill content with no "Target repo" directive.
     """
     # Arrange
-    _patch_resolve_repo_unavailable(monkeypatch)
+    _patch_resolve_repo_unavailable(mocker)
 
     # Act
     result = await sdlc_test(issue_number=42)
@@ -1649,7 +1651,7 @@ async def test_sdlc_test_should_omit_target_repo_when_gh_unavailable(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_sdlc_commit_should_inject_target_repo_directive(monkeypatch):
+async def test_sdlc_commit_should_inject_target_repo_directive(mocker):
     """Test sdlc_commit injects the upstream target-repo directive for a fork.
 
     Given:
@@ -1660,7 +1662,7 @@ async def test_sdlc_commit_should_inject_target_repo_directive(monkeypatch):
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_commit()
@@ -1671,7 +1673,7 @@ async def test_sdlc_commit_should_inject_target_repo_directive(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_commit_should_omit_target_repo_when_gh_unavailable(monkeypatch):
+async def test_sdlc_commit_should_omit_target_repo_when_gh_unavailable(mocker):
     """Test sdlc_commit appends no target-repo directive when gh is unavailable.
 
     Given:
@@ -1682,7 +1684,7 @@ async def test_sdlc_commit_should_omit_target_repo_when_gh_unavailable(monkeypat
         It should return the skill content with no "Target repo" directive.
     """
     # Arrange
-    _patch_resolve_repo_unavailable(monkeypatch)
+    _patch_resolve_repo_unavailable(mocker)
 
     # Act
     result = await sdlc_commit()
@@ -1694,7 +1696,7 @@ async def test_sdlc_commit_should_omit_target_repo_when_gh_unavailable(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_sdlc_pr_should_inject_target_repo_directive(monkeypatch):
+async def test_sdlc_pr_should_inject_target_repo_directive(mocker):
     """Test sdlc_pr injects the upstream target-repo directive for a fork.
 
     Given:
@@ -1705,7 +1707,7 @@ async def test_sdlc_pr_should_inject_target_repo_directive(monkeypatch):
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_pr(issue_number=42)
@@ -1716,7 +1718,7 @@ async def test_sdlc_pr_should_inject_target_repo_directive(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_pr_should_inject_target_repo_alongside_target_branch(monkeypatch):
+async def test_sdlc_pr_should_inject_target_repo_alongside_target_branch(mocker):
     """Test sdlc_pr injects the target repo together with the branch override.
 
     Given:
@@ -1728,7 +1730,7 @@ async def test_sdlc_pr_should_inject_target_repo_alongside_target_branch(monkeyp
         directive.
     """
     # Arrange
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_pr(issue_number=42, target="master")
@@ -1739,7 +1741,7 @@ async def test_sdlc_pr_should_inject_target_repo_alongside_target_branch(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_sdlc_pr_should_omit_target_repo_when_gh_unavailable(monkeypatch):
+async def test_sdlc_pr_should_omit_target_repo_when_gh_unavailable(mocker):
     """Test sdlc_pr appends no target-repo directive when gh is unavailable.
 
     Given:
@@ -1750,7 +1752,7 @@ async def test_sdlc_pr_should_omit_target_repo_when_gh_unavailable(monkeypatch):
         It should return the skill content with no "Target repo" directive.
     """
     # Arrange
-    _patch_resolve_repo_unavailable(monkeypatch)
+    _patch_resolve_repo_unavailable(mocker)
 
     # Act
     result = await sdlc_pr(issue_number=42)
@@ -1762,7 +1764,7 @@ async def test_sdlc_pr_should_omit_target_repo_when_gh_unavailable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_inject_target_repo_directive(monkeypatch):
+async def test_sdlc_review_should_inject_target_repo_directive(mocker):
     """Test sdlc_review injects the upstream target-repo directive for a fork.
 
     Given:
@@ -1773,7 +1775,7 @@ async def test_sdlc_review_should_inject_target_repo_directive(monkeypatch):
         It should append a "Target repo: upstream/sdlc" directive.
     """
     # Arrange
-    patch_resolve_repo(monkeypatch, _fork_repo())
+    patch_resolve_repo(mocker, _fork_repo())
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -1784,7 +1786,7 @@ async def test_sdlc_review_should_inject_target_repo_directive(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_omit_target_repo_when_gh_unavailable(monkeypatch):
+async def test_sdlc_review_should_omit_target_repo_when_gh_unavailable(mocker):
     """Test sdlc_review appends no target-repo directive when gh is unavailable.
 
     Given:
@@ -1795,7 +1797,7 @@ async def test_sdlc_review_should_omit_target_repo_when_gh_unavailable(monkeypat
         It should return the skill content with no "Target repo" directive.
     """
     # Arrange
-    _patch_resolve_repo_unavailable(monkeypatch)
+    _patch_resolve_repo_unavailable(mocker)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -2020,7 +2022,7 @@ async def test_review_template_should_serve_the_iterate_fields_without_their_fen
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_append_the_iterate_template_fields_only_in_iterate_mode(monkeypatch):
+async def test_sdlc_review_should_append_the_iterate_template_fields_only_in_iterate_mode(mocker):
     """Test a fresh round's prompt does not pay for the iterate template fields.
 
     Given:
@@ -2032,7 +2034,7 @@ async def test_sdlc_review_should_append_the_iterate_template_fields_only_in_ite
         only with iterate, and no fence marker in either.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
 
     # Act
     plain = await sdlc_review(pr_number=45)
@@ -2384,7 +2386,7 @@ async def test_sdlc_review_should_omit_the_branch_directive_when_nothing_sets_on
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_emit_the_resolved_issue_when_rereviewing_a_pr(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a PR-mode re-review names the linked issue like a fresh round does.
 
@@ -2398,7 +2400,7 @@ async def test_sdlc_review_should_emit_the_resolved_issue_when_rereviewing_a_pr(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
@@ -2487,7 +2489,7 @@ async def test_sdlc_review_should_omit_the_issue_line_when_rereviewing_paths(
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewing_a_pr(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test the mode-selecting directive precedes the seeded findings block.
 
@@ -2502,7 +2504,7 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
@@ -2736,7 +2738,7 @@ async def test_sdlc_review_should_warn_when_roles_miss_the_seeded_set(
 
 @pytest.mark.asyncio
 async def test_sdlc_review_rereview_should_emit_the_target_repo_directive(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a PR-mode re-review injects the target-repo directive too.
 
@@ -2756,8 +2758,8 @@ async def test_sdlc_review_rereview_should_emit_the_target_repo_directive(
     monkeypatch.chdir(tmp_path)
     directory = ".sdlc/reviews/issue-#7"
     write_review_doc(tmp_path, directory, 1)
-    patch_resolve_repo(monkeypatch, _fork_repo())
-    monkeypatch.setattr(
+    patch_resolve_repo(mocker, _fork_repo())
+    mocker.patch.object(
         pr_state, "_find_closing_issue", lambda repo, number: 7
     )
 
@@ -2896,7 +2898,7 @@ async def test_sdlc_review_findings_should_name_an_id_the_document_lacks(
 
 @pytest.mark.asyncio
 async def test_sdlc_implement_should_say_so_when_the_document_cannot_be_reread(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a document that vanished degrades loudly, not silently.
 
@@ -2916,7 +2918,7 @@ async def test_sdlc_implement_should_say_so_when_the_document_cannot_be_reread(
     path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
     review_findings = pr_state.parse_review_document(path, issue_number=7, iteration=1)
     path.unlink()
-    monkeypatch.setattr(
+    mocker.patch.object(
         pr_state, "dispatch", lambda number, repo=None, review=None: review_findings
     )
 
@@ -2994,7 +2996,7 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_paths(
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mocker
 ):
     """Test a PR-mode re-review writes a new round in the issue directory.
 
@@ -3008,7 +3010,7 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
     write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
 
     # Act
@@ -3169,7 +3171,7 @@ async def test_sdlc_review_should_place_the_seeded_block_after_the_template(
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_omit_the_round_directives_when_the_issue_is_unresolved(
-    monkeypatch,
+    mocker,
 ):
     """Test an unresolved linked issue yields no write-target directives.
 
@@ -3182,7 +3184,7 @@ async def test_sdlc_review_should_omit_the_round_directives_when_the_issue_is_un
         document will be written.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: None)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: None)
 
     # Act
     result = await sdlc_review(pr_number=10)
@@ -3225,9 +3227,9 @@ _FENCE_MARKERS = {
 }
 
 
-def _synthetic_skill(monkeypatch, tmp_path, text):
+def _synthetic_skill(mocker, tmp_path, text):
     (tmp_path / "review.md").write_text(text)
-    monkeypatch.setattr(server, "SKILLS_DIR", tmp_path)
+    mocker.patch.object(server, "SKILLS_DIR", tmp_path)
 
 
 _NESTED_SKILL = (
@@ -3245,7 +3247,7 @@ _NESTED_SKILL = (
 )
 
 
-def test_review_skill_should_strip_iterate_spans_by_default(monkeypatch, tmp_path):
+def test_review_skill_should_strip_iterate_spans_by_default(mocker, tmp_path):
     """Test an ordinary review pays nothing for the loop's rules.
 
     Given:
@@ -3256,7 +3258,7 @@ def test_review_skill_should_strip_iterate_spans_by_default(monkeypatch, tmp_pat
         It should drop the iterate span and every fence line, keeping the rest.
     """
     # Arrange
-    _synthetic_skill(monkeypatch, tmp_path, _NESTED_SKILL)
+    _synthetic_skill(mocker, tmp_path, _NESTED_SKILL)
 
     # Act
     result = review_skill(rereview=True)
@@ -3265,7 +3267,7 @@ def test_review_skill_should_strip_iterate_spans_by_default(monkeypatch, tmp_pat
     assert result == "shared\nrereview only\ntail\n"
 
 
-def test_review_skill_should_keep_iterate_spans_when_iterate(monkeypatch, tmp_path):
+def test_review_skill_should_keep_iterate_spans_when_iterate(mocker, tmp_path):
     """Test an iterate assembly carries the iterate rules without their fences.
 
     Given:
@@ -3277,7 +3279,7 @@ def test_review_skill_should_keep_iterate_spans_when_iterate(monkeypatch, tmp_pa
         emit no fence line.
     """
     # Arrange
-    _synthetic_skill(monkeypatch, tmp_path, _NESTED_SKILL)
+    _synthetic_skill(mocker, tmp_path, _NESTED_SKILL)
 
     # Act
     result = review_skill(rereview=False, iterate=True)
@@ -3296,7 +3298,7 @@ def test_review_skill_should_keep_iterate_spans_when_iterate(monkeypatch, tmp_pa
     ],
 )
 def test_review_skill_should_keep_an_iterate_span_nested_in_a_rereview_span_only_when_both_are_kept(
-    monkeypatch, tmp_path, rereview, iterate, kept
+    mocker, tmp_path, rereview, iterate, kept
 ):
     """Test a nested span needs both of its modes.
 
@@ -3309,7 +3311,7 @@ def test_review_skill_should_keep_an_iterate_span_nested_in_a_rereview_span_only
         are kept, since each marker type keeps its own depth.
     """
     # Arrange
-    _synthetic_skill(monkeypatch, tmp_path, _NESTED_SKILL)
+    _synthetic_skill(mocker, tmp_path, _NESTED_SKILL)
 
     # Act
     result = review_skill(rereview=rereview, iterate=iterate)
@@ -3327,7 +3329,7 @@ def test_review_skill_should_keep_an_iterate_span_nested_in_a_rereview_span_only
     ],
 )
 def test_review_skill_should_raise_on_an_unbalanced_iterate_fence(
-    monkeypatch, tmp_path, text, message
+    mocker, tmp_path, text, message
 ):
     """Test a malformed iterate fence is refused rather than truncating.
 
@@ -3342,7 +3344,7 @@ def test_review_skill_should_raise_on_an_unbalanced_iterate_fence(
         ordinary assembly.
     """
     # Arrange
-    _synthetic_skill(monkeypatch, tmp_path, text)
+    _synthetic_skill(mocker, tmp_path, text)
 
     # Act & assert
     with pytest.raises(ValueError, match=message):
@@ -3383,14 +3385,18 @@ def _render_fenced(nodes):
     return "".join(f"{line}\n" for line in lines), modes
 
 
-@settings(max_examples=100, deadline=None)
+@settings(
+    max_examples=100,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
 @given(
     nodes=st.lists(_fenced_nodes(), max_size=5),
     rereview=st.booleans(),
     iterate=st.booleans(),
 )
 def test_review_skill_should_keep_a_line_only_when_every_enclosing_span_is_kept(
-    nodes, rereview, iterate, tmp_path_factory
+    nodes, rereview, iterate, tmp_path_factory, mocker
 ):
     """Test the single strip pass keeps exactly the lines its modes admit.
 
@@ -3416,9 +3422,8 @@ def test_review_skill_should_keep_a_line_only_when_every_enclosing_span_is_kept(
     directory = tmp_path_factory.mktemp("skill")
 
     # Act
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        _synthetic_skill(monkeypatch, directory, text)
-        result = review_skill(rereview=rereview, iterate=iterate)
+    _synthetic_skill(mocker, directory, text)
+    result = review_skill(rereview=rereview, iterate=iterate)
 
     # Assert
     assert result == expected
@@ -3432,15 +3437,15 @@ def test_review_skill_should_keep_a_line_only_when_every_enclosing_span_is_kept(
 _ITERATE_DIRECTIVE_LINE = re.compile(r"^Iterate mode: on$", re.MULTILINE)
 
 
-async def _stage(name, monkeypatch, tmp_path, iterate):
+async def _stage(name, mocker, tmp_path, iterate):
     """Call one stage tool, routing sdlc_implement to the skill ``name`` names."""
     if name == "implement":
-        monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: None)
+        mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: None)
         return await sdlc_implement(number=40, iterate=iterate)
     if name == "implement-feedback":
         path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#40", 1)
         findings = pr_state.parse_review_document(path, issue_number=40, iteration=1)
-        monkeypatch.setattr(
+        mocker.patch.object(
             pr_state, "dispatch", lambda number, repo=None, review=None: findings
         )
         return await sdlc_implement(number=40, iterate=iterate)
@@ -3457,7 +3462,7 @@ _STAGES = ["implement", "implement-feedback", "test", "commit", "pr"]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", _STAGES)
 async def test_stage_tools_should_omit_the_iterate_waivers_without_iterate(
-    name, monkeypatch, tmp_path
+    name, mocker, tmp_path
 ):
     """Test an ordinary stage call carries no waiver and no directive.
 
@@ -3470,7 +3475,7 @@ async def test_stage_tools_should_omit_the_iterate_waivers_without_iterate(
         `Iterate mode:` directive should appear.
     """
     # Act
-    result = await _stage(name, monkeypatch, tmp_path, iterate=False)
+    result = await _stage(name, mocker, tmp_path, iterate=False)
 
     # Assert
     assert "## Iterate mode" not in result
@@ -3481,7 +3486,7 @@ async def test_stage_tools_should_omit_the_iterate_waivers_without_iterate(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", _STAGES)
 async def test_stage_tools_should_keep_the_iterate_waivers_with_iterate(
-    name, monkeypatch, tmp_path
+    name, mocker, tmp_path
 ):
     """Test a loop's stage call carries its waivers and the directive.
 
@@ -3494,7 +3499,7 @@ async def test_stage_tools_should_keep_the_iterate_waivers_with_iterate(
         and the `Iterate mode: on` directive appended once.
     """
     # Act
-    result = await _stage(name, monkeypatch, tmp_path, iterate=True)
+    result = await _stage(name, mocker, tmp_path, iterate=True)
 
     # Assert
     assert result.count("## Iterate mode\n") == 1
@@ -3504,7 +3509,7 @@ async def test_stage_tools_should_keep_the_iterate_waivers_with_iterate(
 
 @pytest.mark.asyncio
 async def test_sdlc_implement_should_except_its_kept_approval_from_the_directive(
-    monkeypatch, tmp_path
+    mocker, tmp_path
 ):
     """Test implement's iterate directive does not override its kept planning gate.
 
@@ -3518,7 +3523,7 @@ async def test_sdlc_implement_should_except_its_kept_approval_from_the_directive
         section keeps from its escalate-instead rule.
     """
     # Act
-    result = await _stage("implement", monkeypatch, tmp_path, iterate=True)
+    result = await _stage("implement", mocker, tmp_path, iterate=True)
 
     # Assert
     directive = result[_ITERATE_DIRECTIVE_LINE.search(result).start() :]
@@ -3527,7 +3532,7 @@ async def test_sdlc_implement_should_except_its_kept_approval_from_the_directive
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_omit_the_directive_on_the_continue_path(monkeypatch):
+async def test_sdlc_implement_should_omit_the_directive_on_the_continue_path(mocker):
     """Test a skill with no Iterate mode section is not handed a waiver claim.
 
     Given:
@@ -3540,7 +3545,7 @@ async def test_sdlc_implement_should_omit_the_directive_on_the_continue_path(mon
     """
     # Arrange
     context = PrContext(pr_number=45, head_ref="40-x", url="https://example/pr/45")
-    monkeypatch.setattr(pr_state, "dispatch", lambda number, repo=None, review=None: context)
+    mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: context)
 
     # Act
     result = await sdlc_implement(number=45, iterate=True)
@@ -3551,7 +3556,7 @@ async def test_sdlc_implement_should_omit_the_directive_on_the_continue_path(mon
 
 
 @pytest.mark.asyncio
-async def test_sdlc_implement_should_keep_the_waivers_when_gh_state_is_unavailable(monkeypatch):
+async def test_sdlc_implement_should_keep_the_waivers_when_gh_state_is_unavailable(mocker):
     """Test the degraded implement path still honours iterate mode.
 
     Given:
@@ -3565,7 +3570,7 @@ async def test_sdlc_implement_should_keep_the_waivers_when_gh_state_is_unavailab
     def unavailable(number, repo=None, review=None):
         raise GhUnavailable("offline")
 
-    monkeypatch.setattr(pr_state, "dispatch", unavailable)
+    mocker.patch.object(pr_state, "dispatch", unavailable)
 
     # Act
     result = await sdlc_implement(number=40, iterate=True)
@@ -3578,7 +3583,7 @@ async def test_sdlc_implement_should_keep_the_waivers_when_gh_state_is_unavailab
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("iterate", "subagents", "expected"), [(False, None, 1), (True, None, 2), (True, 3, 3)])
 async def test_sdlc_review_should_default_reviewers_per_role_by_mode(
-    monkeypatch, iterate, subagents, expected
+    mocker, iterate, subagents, expected
 ):
     """Test iterate mode defaults the review to two reviewers per role.
 
@@ -3591,7 +3596,7 @@ async def test_sdlc_review_should_default_reviewers_per_role_by_mode(
         explicit count unchanged.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
 
     # Act
     result = await sdlc_review(pr_number=45, subagents=subagents, iterate=iterate)
@@ -3601,7 +3606,7 @@ async def test_sdlc_review_should_default_reviewers_per_role_by_mode(
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_keep_the_iterate_spans_only_in_iterate_mode(monkeypatch):
+async def test_sdlc_review_should_keep_the_iterate_spans_only_in_iterate_mode(mocker):
     """Test the review skill's iterate rules reach only a loop's round.
 
     Given:
@@ -3613,7 +3618,7 @@ async def test_sdlc_review_should_keep_the_iterate_spans_only_in_iterate_mode(mo
         policy directive should appear only with iterate.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
 
     # Act
     plain = await sdlc_review(pr_number=45)
@@ -3627,7 +3632,7 @@ async def test_sdlc_review_should_keep_the_iterate_spans_only_in_iterate_mode(mo
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_give_an_iterate_round_its_own_directive(monkeypatch):
+async def test_sdlc_review_should_give_an_iterate_round_its_own_directive(mocker):
     """Test the review's iterate directive points at its spans, not a missing section.
 
     Given:
@@ -3640,7 +3645,7 @@ async def test_sdlc_review_should_give_an_iterate_round_its_own_directive(monkey
         Iterate mode section, which the review skill does not have.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
 
     # Act
     result = await sdlc_review(pr_number=45, iterate=True)
@@ -3659,7 +3664,7 @@ def _with_iterate_config(**section):
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_read_the_push_policy_from_the_config(monkeypatch):
+async def test_sdlc_review_should_read_the_push_policy_from_the_config(mocker):
     """Test a round with no run state takes the config's push policy as it is now.
 
     Given:
@@ -3672,7 +3677,7 @@ async def test_sdlc_review_should_read_the_push_policy_from_the_config(monkeypat
     """
     # Arrange
     _with_iterate_config(push="each-round")
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
 
     # Act
     result = await sdlc_review(pr_number=45, iterate=True)
@@ -3682,7 +3687,7 @@ async def test_sdlc_review_should_read_the_push_policy_from_the_config(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_prefer_the_run_state_push_policy(monkeypatch):
+async def test_sdlc_review_should_prefer_the_run_state_push_policy(mocker):
     """Test the push policy the user approved beats the config default.
 
     Given:
@@ -3695,7 +3700,7 @@ async def test_sdlc_review_should_prefer_the_run_state_push_policy(monkeypatch):
     """
     # Arrange
     _with_iterate_config(push="never")
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
     await sdlc_iterate_gate(40, approved_files=["src/**"], push="each-round")
 
     # Act
@@ -4705,7 +4710,7 @@ async def test_sdlc_iterate_round_should_refuse_a_second_round_before_the_freeze
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_carry_no_confirmation_answers_without_a_confirmation(tmp_path, monkeypatch):
+async def test_sdlc_review_should_carry_no_confirmation_answers_without_a_confirmation(tmp_path, mocker):
     """Test an iterate round with no answered confirmation carries no answers line.
 
     Given:
@@ -4716,7 +4721,7 @@ async def test_sdlc_review_should_carry_no_confirmation_answers_without_a_confir
         It should carry no `Confirmation answers:` line.
     """
     # Arrange
-    monkeypatch.setattr(pr_state, "closing_issue", lambda pr_number: 40)
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
     await sdlc_iterate_gate(40, approved_files=["src/**"])
     await sdlc_iterate_round(40, write_round(tmp_path, round=1))
 

@@ -9,6 +9,7 @@ can show.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -29,10 +30,9 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch):
+def repo(tmp_path, mocker):
     """A repository whose graph config, enabling auto-update, is committed."""
-    for key, value in GIT_ENV.items():
-        monkeypatch.setenv(key, value)
+    mocker.patch.dict(os.environ, GIT_ENV)
     _git(tmp_path, "init", "-b", "main")
     config = tmp_path / ".understand-anything/config.json"
     config.parent.mkdir()
@@ -87,7 +87,7 @@ def test_restore_auto_update_should_unmark_a_tracked_config_and_restore_it(repo)
     assert restored["refresh"] == "due"
 
 
-def test_suppress_auto_update_should_leave_skip_worktree_unset_when_the_write_fails(repo, monkeypatch):
+def test_suppress_auto_update_should_leave_skip_worktree_unset_when_the_write_fails(repo, mocker):
     """Test a failed suppression leaves nothing half-done.
 
     Given:
@@ -108,7 +108,7 @@ def test_suppress_auto_update_should_leave_skip_worktree_unset_when_the_write_fa
             raise PermissionError("read-only")
         return write_text(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", refuse)
+    mocker.patch.object(Path, "write_text", refuse)
 
     # Act
     record = facets.suppress_auto_update(repo)
