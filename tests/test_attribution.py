@@ -659,23 +659,23 @@ def test_displaced_problem_should_fire_on_the_same_nature_at_a_new_reference():
     """Test a regression of its remediated finding's nature elsewhere is displacement.
 
     Given:
-        B1 of nature `contract` at src/a.py, and a new regression B2 of B1
-        with nature `contract` at src/b.py.
+        B1 of nature `correctness` at src/a.py, and a new regression B2 of B1
+        with nature `correctness` at src/b.py.
     When:
         displaced_problem is called.
     Then:
         It should name B2, its nature and both references.
     """
     # Act
-    detail = attribution.displaced_problem(_displacement("contract", "contract"))
+    detail = attribution.displaced_problem(_displacement("correctness", "correctness"))
 
     # Assert
-    assert detail == "B2 (contract) at `src/b.py:3` displaces B1 at `src/a.py:1`"
+    assert detail == "B2 (correctness) at `src/b.py:3` displaces B1 at `src/a.py:1`"
 
 
 @pytest.mark.parametrize(
     ("before", "after", "reference"),
-    [("contract", "naming", "`src/b.py:3`"), ("contract", "contract", "`src/a.py:1`")],
+    [("correctness", "naming", "`src/b.py:3`"), ("correctness", "correctness", "`src/a.py:1`")],
 )
 def test_displaced_problem_should_ignore_another_nature_or_the_same_reference(before, after, reference):
     """Test a different nature, or the same reference, is not displacement.

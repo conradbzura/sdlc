@@ -27,6 +27,7 @@ test = [
 packages = ["src/sdlc"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 asyncio_mode = "auto"
 markers = [
     "integration: exercises real git subprocesses and the skill's own command blocks",

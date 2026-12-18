@@ -106,12 +106,22 @@ NATURE_NONE = "none"
 # What a finding with no `**Nature:**` line (or an unrecognised value) reads
 # as: nobody assigned one, which is not the same as "no category fits".
 NATURE_UNASSIGNED = "unassigned"
+
+
+# Sits among the taxonomy constants, not with the functions, because `NATURES`
+# below is computed from it at import (the Python Style Guide's topic-interleaved
+# exception).
+def nature_values(path: Path = NATURE_TAXONOMY_PATH) -> tuple[str, ...]:
+    """Return the nature values the taxonomy file at ``path`` defines, in order, without `NATURE_NONE`."""
+    return tuple(
+        match.group("value")
+        for match in map(_NATURE_ENTRY.match, path.read_text().splitlines())
+        if match is not None and match.group("value") != NATURE_NONE
+    )
+
+
 # The closed nature taxonomy, in its defined order; `none` is not in it.
-NATURES: tuple[str, ...] = tuple(
-    match.group("value")
-    for match in map(_NATURE_ENTRY.match, NATURE_TAXONOMY_PATH.read_text().splitlines())
-    if match is not None and match.group("value") != NATURE_NONE
-)
+NATURES: tuple[str, ...] = nature_values()
 
 
 @dataclass(frozen=True)
@@ -653,7 +663,7 @@ def reviews_dir(issue_number: int) -> Path:
     return _REVIEWS_ROOT / f"issue-#{issue_number}"
 
 
-def _iterations(
+def iterations(
     issue_number: int, directory: Path | None = None
 ) -> list[int]:
     """Return the sorted iteration numbers present for the review directory.
@@ -670,8 +680,8 @@ def _iterations(
         return []
     # A later round, `review-<N>.<k>.md`, belongs to review `<N>` and is not a
     # review of its own, so it contributes `<N>` and nothing else.
-    iterations = {iteration_of(path) for path in directory.glob("review-*.md")}
-    return sorted(i for i in iterations if i is not None)
+    found = {iteration_of(path) for path in directory.glob("review-*.md")}
+    return sorted(i for i in found if i is not None)
 
 
 def iteration_of(path: str | Path) -> int | None:
@@ -688,8 +698,8 @@ def _latest_iteration(
     issue_number: int, directory: Path | None = None
 ) -> int | None:
     """Return the highest iteration for the review directory, or ``None``."""
-    iterations = _iterations(issue_number, directory)
-    return iterations[-1] if iterations else None
+    found = iterations(issue_number, directory)
+    return found[-1] if found else None
 
 
 def _next_iteration(
@@ -702,8 +712,8 @@ def _next_iteration(
     server supplies); when ``None``, behavior is keyed on the issue-keyed
     ``reviews_dir(issue_number)`` location.
     """
-    iterations = _iterations(issue_number, directory)
-    return (iterations[-1] if iterations else 0) + 1
+    found = iterations(issue_number, directory)
+    return (found[-1] if found else 0) + 1
 
 
 def _round_of(path: str | Path) -> int:
@@ -746,7 +756,7 @@ def round_path(directory: Path, iteration: int, round: int) -> Path:
     return directory / name
 
 
-def _rounds(directory: Path, iteration: int) -> list[int]:
+def rounds(directory: Path, iteration: int) -> list[int]:
     """Return the sorted rounds present on disk for review ``iteration``.
 
     ``review-<N>.1.md`` is deliberately not a round: round 1 has exactly one
@@ -754,20 +764,20 @@ def _rounds(directory: Path, iteration: int) -> list[int]:
     """
     if not directory.is_dir():
         return []
-    rounds: list[int] = []
+    found: list[int] = []
     if (directory / f"review-{iteration}.md").is_file():
-        rounds.append(1)
+        found.append(1)
     for path in directory.glob(f"review-{iteration}.*.md"):
         match = re.fullmatch(rf"review-{iteration}\.(\d+)", path.stem)
         if match and int(match.group(1)) >= 2:
-            rounds.append(int(match.group(1)))
-    return sorted(rounds)
+            found.append(int(match.group(1)))
+    return sorted(found)
 
 
 def latest_round(directory: Path, iteration: int) -> int | None:
     """Return the highest round on disk for review ``iteration``, or ``None``."""
-    rounds = _rounds(directory, iteration)
-    return rounds[-1] if rounds else None
+    found = rounds(directory, iteration)
+    return found[-1] if found else None
 
 
 def _extract_field(block: str, label: str) -> str | None:
@@ -1654,7 +1664,7 @@ def load_review_findings(
     latest = latest_round(directory, iteration)
     if latest is None:
         path = round_path(directory, iteration, 1)
-        available = _iterations(issue_number, directory)
+        available = iterations(issue_number, directory)
         raise ValueError(
             f"Review iteration {iteration} not found: {path} does not exist. "
             f"Available iterations: {available or 'none'}."

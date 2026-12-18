@@ -11,19 +11,21 @@ touches only a temporary directory.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from sdlc import facets
+from sdlc import facets, pr_state
 from sdlc.server import review_template, sdlc_review
 from skill_text import taxonomy_block
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "src/sdlc/review-template.md"
 AGENTS = ROOT / "src/sdlc/AGENTS.md"
+README = ROOT / "README.md"
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 OTHER = "fedcba9876543210fedcba9876543210fedcba98"
@@ -107,6 +109,68 @@ async def test_nature_taxonomy_should_reach_every_assembled_template(tmp_path, m
     # Assert
     assert block in ordinary
     assert block in resource
+
+
+def test_nature_taxonomy_should_be_the_list_the_readme_gives():
+    """Test the README names exactly the natures the parser accepts.
+
+    Given:
+        The README's sentence listing the closed taxonomy.
+    When:
+        Its backticked values are collected.
+    Then:
+        They should be pr_state.NATURES, in order, so a trimmed value cannot
+        linger in the user-facing list.
+    """
+    # Arrange
+    sentence = re.search(r"closed taxonomy \(([^)]*)\)", README.read_text())
+    assert sentence is not None, "the README no longer lists the closed taxonomy in parentheses"
+
+    # Act
+    listed = tuple(re.findall(r"`([a-z-]+)`", sentence.group(1)))
+
+    # Assert
+    assert listed == pr_state.NATURES
+
+
+def test_nature_taxonomy_should_settle_docs_drift_by_a_prose_only_repair():
+    """Test the docs-drift value carries the tie-breaker the agreement check added.
+
+    Given:
+        The canonical taxonomy block.
+    When:
+        Its docs-drift entry is read.
+    Then:
+        It should say the repair changes only the prose.
+    """
+    # Act
+    entry = next(line for line in taxonomy_block().splitlines() if line.startswith("- `docs-drift`"))
+
+    # Assert
+    assert "repair changes only the prose" in entry
+
+
+def test_agents_should_state_what_becomes_of_each_retired_nature():
+    """Test AGENTS.md tells a reader what happened to each value the taxonomy dropped.
+
+    Given:
+        AGENTS.md's Nature facet bullet.
+    When:
+        It is read.
+    Then:
+        It should say `contract` was folded into `correctness` and
+        `intent-mismatch` dropped, that a value no longer in the taxonomy
+        parses as `unassigned`, and that a carried finding written with one
+        is given a current value.
+    """
+    # Act
+    bullet = next(line for line in AGENTS.read_text().splitlines() if line.startswith("- `**Nature:**`"))
+
+    # Assert
+    assert re.search(r"folded `contract` into `correctness`", bullet)
+    assert re.search(r"dropped `intent-mismatch`", bullet)
+    assert re.search(r"no longer in the taxonomy parses as `unassigned`", bullet)
+    assert re.search(r"carried finding .* current value", bullet)
 
 
 # ---------------------------------------------------------------------------
