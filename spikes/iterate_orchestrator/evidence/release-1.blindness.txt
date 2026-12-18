@@ -1,0 +1,3 @@
+release-1: 3 seeded titles
+  gp-1 (depth 2): spawn prompt carries a seeded title: False; first seen: input 4 (tool_result)
+  agent-ac3e631e8f60d2698 (depth 1): spawn prompt carries a seeded title: False; first seen: never

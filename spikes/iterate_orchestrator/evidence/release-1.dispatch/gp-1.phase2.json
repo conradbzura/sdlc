@@ -1,0 +1,6 @@
+{
+  "submitted_at": "2026-12-18T14:48:01.135+00:00",
+  "sha256": "e6c51a9e56befa80e47af5e3c493a896c966c31db0b71fa26132ccb5cae861f0",
+  "dispositions": "B1 | close | yes | \u2014 | current line 20 is `return names[start : start + size]`; no `+ size + 1`. pin files: none found (no test file; git log not consulted per constraints); pin command: none\nB2 | carry | no | rediscovered | inventory.py:23 still `return sum(self.items.values()) / len(self.items)` with no empty guard (my F4)\nA1 | carry | no | rediscovered | inventory.py:5 still `def __init__(self, items={}):` / `self.items = items` (my F1)",
+  "missing": []
+}

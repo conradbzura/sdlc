@@ -1,0 +1,65 @@
+{
+  "run": "escalate-orch",
+  "agents": [
+    {
+      "name": "main",
+      "depth": 0,
+      "requests": 7,
+      "weighted": 79885,
+      "peak_context": 34391,
+      "cache_written": 20379,
+      "rebuilds": 0
+    },
+    {
+      "name": "agent-a775a6ec5725ceace",
+      "depth": 1,
+      "requests": 10,
+      "weighted": 168024,
+      "peak_context": 70652,
+      "cache_written": 70650,
+      "rebuilds": 0
+    },
+    {
+      "name": "agent-aacb01bb698a372cf",
+      "depth": 1,
+      "requests": 19,
+      "weighted": 294870,
+      "peak_context": 98599,
+      "cache_written": 87970,
+      "rebuilds": 0
+    },
+    {
+      "name": "agent-abf72f2090ca5d8c6",
+      "depth": 1,
+      "requests": 5,
+      "weighted": 43465,
+      "peak_context": 30810,
+      "cache_written": 20181,
+      "rebuilds": 0
+    },
+    {
+      "name": "agent-afa081855e0f62661",
+      "depth": 2,
+      "requests": 5,
+      "weighted": 57451,
+      "peak_context": 24475,
+      "cache_written": 24473,
+      "rebuilds": 0
+    },
+    {
+      "name": "agent-afcc68433ac70b788",
+      "depth": 2,
+      "requests": 2,
+      "weighted": 29504,
+      "peak_context": 22451,
+      "cache_written": 11822,
+      "rebuilds": 0
+    }
+  ],
+  "weighted_total": 673199,
+  "main_peak_context": 34391,
+  "main_rebuilds": 0,
+  "main_weighted": 79885,
+  "usd": 1.1250588,
+  "duration_ms": 215972
+}

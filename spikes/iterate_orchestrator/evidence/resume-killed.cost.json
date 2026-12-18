@@ -1,0 +1,38 @@
+{
+  "run": "resume-killed",
+  "agents": [
+    {
+      "name": "main",
+      "depth": 0,
+      "requests": 2,
+      "weighted": 37622,
+      "peak_context": 28394,
+      "cache_written": 14382,
+      "rebuilds": 0
+    },
+    {
+      "name": "reviewer-gp",
+      "depth": 2,
+      "requests": 0,
+      "weighted": 0,
+      "peak_context": 0,
+      "cache_written": 0,
+      "rebuilds": 0
+    },
+    {
+      "name": "agent-a46a56ae822542979",
+      "depth": 1,
+      "requests": 7,
+      "weighted": 135575,
+      "peak_context": 79782,
+      "cache_written": 69153,
+      "rebuilds": 0
+    }
+  ],
+  "weighted_total": 173197,
+  "main_peak_context": 28394,
+  "main_rebuilds": 0,
+  "main_weighted": 37622,
+  "usd": null,
+  "duration_ms": null
+}

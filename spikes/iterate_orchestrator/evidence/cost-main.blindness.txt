@@ -1,0 +1,4 @@
+cost-main: 7 seeded titles
+  agent-a09651b549bcb74dc (depth 1): spawn prompt carries a seeded title: False; first seen: never
+  agent-a178ffb3af4dec9c0 (depth 1): spawn prompt carries a seeded title: False; first seen: input 3 (prompt)
+  agent-a8384676293e2c428 (depth 1): spawn prompt carries a seeded title: False; first seen: input 3 (prompt)

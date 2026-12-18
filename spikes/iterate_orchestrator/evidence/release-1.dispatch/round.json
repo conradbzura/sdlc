@@ -1,0 +1,17 @@
+{
+  "token": "cfdfa64cfe54e305",
+  "document": ".sdlc/reviews/inventory/review-1.2.md",
+  "seeded_document": ".sdlc/reviews/inventory/review-1.md",
+  "registered_at": "2026-12-18T14:47:44.583+00:00",
+  "reviewers": [
+    {
+      "reviewer": "gp-1",
+      "role": "general-purpose",
+      "seeded_ids": [
+        "B1",
+        "B2",
+        "A1"
+      ]
+    }
+  ]
+}
