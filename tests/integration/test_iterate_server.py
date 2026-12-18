@@ -672,7 +672,7 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
 
     # Assert
     data = json.loads(LEDGER.read_text())
-    assert data["schema"] == 4 and data["producer"].startswith("sdlc ")
+    assert data["schema"] == 5 and data["producer"].startswith("sdlc ")
     assert data["baseline"]["findings"] == ["B1"]
     assert data["baseline"]["reviewers_per_role"] == 2
     assert data["baseline"]["under_powered"] is False

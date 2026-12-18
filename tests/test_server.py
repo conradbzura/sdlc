@@ -5,6 +5,7 @@ import json
 import os
 import re
 import typing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from hypothesis import strategies as st
 
 from mcp.server.fastmcp.exceptions import ToolError
 
-from sdlc import dispatch_record, guides, pr_state, server
+from sdlc import dispatch_record, guides, iterate, pr_state, server
 from sdlc.pr_state import (
     GhUnavailable,
     PrContext,
@@ -3983,6 +3984,7 @@ async def test_sdlc_iterate_gate_should_start_an_uncapped_run_on_a_yes():
         "tokens": None,
         "uncapped": True,
         "token_counts": False,
+        "transcripts": False,
         "control-round": False,
     }
 
@@ -4269,7 +4271,8 @@ async def test_sdlc_iterate_round_should_continue_while_a_finding_gates(tmp_path
         sdlc_iterate_round is called with it and a token count.
     Then:
         It should answer continue with the next step (step 7), name the
-        gating finding, and record the round and the tokens.
+        reported token count and the gating finding, and record the round
+        and the tokens.
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
@@ -4284,7 +4287,7 @@ async def test_sdlc_iterate_round_should_continue_while_a_finding_gates(tmp_path
     assert first.startswith("continue — next: step 7: sdlc_implement(<PR>, iterate=True)")
     assert "sdlc_commit(iterate=True)" in first
     assert "sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True)" in first
-    assert rest == ["Gating: B1"]
+    assert rest == ["tokens: 1234 (reported)", "Gating: B1"]
     assert len(state["rounds"]) == 1
     assert state["tokens_used"] == 1_234
 
@@ -4413,6 +4416,438 @@ async def test_sdlc_iterate_round_should_note_an_unenforced_token_cap(tmp_path):
 
     # Assert
     assert "Note: The 5000-token cap is not being enforced" in result
+
+
+_SESSION_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+
+def _transcript_append(*records, session=_SESSION_ID):
+    """Append ``records`` to ``session``'s transcript under the fixture's CLAUDE_CONFIG_DIR."""
+    projects = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects"
+    path = projects / iterate.project_folder(Path.cwd().resolve()) / f"{session}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        handle.writelines(json.dumps(record) + "\n" for record in records)
+    return path
+
+
+def _transcript_now():
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _gate_call():
+    """Return the session's call to the run's gate, made now."""
+    return {
+        "type": "assistant",
+        "timestamp": _transcript_now(),
+        "message": {"content": [{"type": "tool_use", "name": "mcp__sdlc__sdlc_iterate_gate", "input": {"issue_number": 40}}]},
+    }
+
+
+def _spent(request, **usage):
+    """Return one request's usage, made now."""
+    return {"type": "assistant", "timestamp": _transcript_now(), "requestId": request, "message": {"usage": usage}}
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_accept_a_tokens_only_budget_when_the_transcript_is_readable():
+    """Test a token cap is enforceable without an explicit yes when the session's transcript is readable.
+
+    Given:
+        A session whose transcript exists under CLAUDE_CONFIG_DIR.
+    When:
+        sdlc_iterate_gate is called with a tokens-only budget and that
+        session_id, without token counts or uncapped.
+    Then:
+        It should record the run with the session and transcripts, and
+        render the cap as enforced from the transcripts.
+    """
+    # Arrange
+    _transcript_append(_gate_call())
+
+    # Act
+    result = await sdlc_iterate_gate(
+        40, approved_files=["src/**"], wall_clock="none", tokens=500, session_id=_SESSION_ID
+    )
+
+    # Assert
+    state = load_state()
+    assert result.startswith("Gate recorded")
+    assert "tokens 500 (enforced from the session transcripts, weighted)" in result
+    assert f"Sessions: {_SESSION_ID}" in result
+    assert state["sessions"] == [_SESSION_ID]
+    assert state["budget"]["transcripts"] is True
+    assert state["budget"]["uncapped"] is False
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_refuse_a_tokens_only_budget_without_a_readable_transcript():
+    """Test a token cap still needs the explicit yes when no transcript can be read.
+
+    Given:
+        A session_id with no transcript under CLAUDE_CONFIG_DIR.
+    When:
+        sdlc_iterate_gate is called with a tokens-only budget and that session_id.
+    Then:
+        It should refuse, saying the cap cannot be enforced, and write no state.
+    """
+    # Act
+    result = await sdlc_iterate_gate(
+        40, approved_files=["src/**"], wall_clock="none", tokens=500, session_id=_SESSION_ID
+    )
+
+    # Assert
+    assert result.startswith("Gate not recorded")
+    assert "no readable session transcript" in result
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_fall_back_to_the_servers_session_id(mocker):
+    """Test the server's own CLAUDE_CODE_SESSION_ID is used when the agent passes none.
+
+    Given:
+        CLAUDE_CODE_SESSION_ID in the server's environment, with a transcript.
+    When:
+        sdlc_iterate_gate is called without session_id.
+    Then:
+        It should record that session and the transcript as readable.
+    """
+    # Arrange
+    mocker.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": _SESSION_ID})
+    _transcript_append(_gate_call())
+
+    # Act
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    state = load_state()
+    assert state["sessions"] == [_SESSION_ID]
+    assert state["budget"]["transcripts"] is True
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_prefer_the_agents_session_id_to_the_servers(mocker):
+    """Test the id the agent passes wins over the server's environment.
+
+    Given:
+        A server environment naming one session.
+    When:
+        sdlc_iterate_gate is called with another session_id.
+    Then:
+        It should record only the agent's session.
+    """
+    # Arrange
+    mocker.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "server-session"})
+
+    # Act
+    await sdlc_iterate_gate(40, approved_files=["src/**"], session_id=_SESSION_ID)
+
+    # Assert
+    assert load_state()["sessions"] == [_SESSION_ID]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_add_a_new_session_at_an_amendment():
+    """Test a gate call from a later session records it beside the first.
+
+    Given:
+        A run gated in one session.
+    When:
+        sdlc_iterate_gate is called again with only another session_id.
+    Then:
+        It should record both sessions, in order.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], session_id="first")
+
+    # Act
+    result = await sdlc_iterate_gate(40, session_id="second")
+
+    # Assert
+    assert result.startswith("Gate recorded")
+    assert load_state()["sessions"] == ["first", "second"]
+    assert "Sessions: first, second" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_add_the_resuming_session():
+    """Test a resume records the session that resumed the run.
+
+    Given:
+        A run gated in one session and escalated.
+    When:
+        sdlc_iterate is called with resume=True and another session_id.
+    Then:
+        It should record both sessions and render them.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], session_id="first")
+    await sdlc_iterate_record(40, event="escalate", reason="max-rounds", resume_step="remediate")
+
+    # Act
+    result = await sdlc_iterate(40, resume=True, session_id="second")
+
+    # Assert
+    assert load_state()["sessions"] == ["first", "second"]
+    assert "Sessions: first, second" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_count_the_tokens_from_the_transcripts(tmp_path):
+    """Test a round with no reported count is counted from the session transcripts.
+
+    Given:
+        A run gated with a token cap in a session whose transcript then
+        records one request twice and a reviewer subagent's request.
+    When:
+        sdlc_iterate_round is called without tokens_used.
+    Then:
+        It should name the weighted transcript count on its tokens line,
+        note nothing about the cap, and record the count by role.
+    """
+    # Arrange
+    main = _transcript_append(_gate_call())
+    await sdlc_iterate_gate(40, approved_files=["src/**"], tokens=1_000_000, session_id=_SESSION_ID)
+    _transcript_append(_spent("r1", input_tokens=10, output_tokens=1), _spent("r1", input_tokens=10, output_tokens=2))
+    reviewer = main.with_suffix("") / "subagents" / "agent-1.jsonl"
+    reviewer.parent.mkdir(parents=True)
+    reviewer.write_text(json.dumps(_spent("q1", cache_read_input_tokens=200)) + "\n")
+    reviewer.with_suffix(".meta.json").write_text(json.dumps({"description": "general-purpose-1 phase 1"}))
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    state = load_state()
+    assert result.splitlines()[1:] == ["tokens: 30 weighted (transcripts)", "Gating: B1"]
+    assert "Note:" not in result
+    assert (state["tokens_used"], state["tokens_source"]) == (30, "transcripts")
+    assert state["rounds"][-1]["by_role"] == {"main": 20, "reviewers": 10, "other": 0}
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_stop_on_the_token_cap_from_the_transcripts(tmp_path):
+    """Test the budget stop trips on a transcript count.
+
+    Given:
+        A tokens-only budget of 1,000 gated in a session whose transcript
+        then records 300 output tokens (1,500 weighted), and a gating finding.
+    When:
+        sdlc_iterate_round is called without tokens_used.
+    Then:
+        It should stop on budget, naming the weighted transcript count, and
+        escalate the run.
+    """
+    # Arrange
+    _transcript_append(_gate_call())
+    await sdlc_iterate_gate(40, approved_files=["src/**"], wall_clock="none", tokens=1_000, session_id=_SESSION_ID)
+    _transcript_append(_spent("r1", output_tokens=300))
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    assert result.startswith("stop: budget")
+    assert "tokens 1500 weighted (transcripts) reached the 1000 budget" in result
+    assert load_state()["status"] == "escalated"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_note_why_a_transcript_count_was_unavailable(tmp_path):
+    """Test a count that cannot be made is reported, never recorded as zero.
+
+    Given:
+        A run gated with a token cap in a session that has no transcript.
+    When:
+        sdlc_iterate_round is called without tokens_used.
+    Then:
+        It should note the cap is not enforced this round and why, print no
+        tokens line, and record no count.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], tokens=5_000, session_id=_SESSION_ID)
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    assert "Note: The 5000-token cap is not being enforced this round" in result
+    assert f"(no transcript of session {_SESSION_ID}" in result
+    assert "tokens:" not in result
+    assert load_state()["tokens_used"] is None
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_stop_when_a_tokens_only_runs_transcript_is_lost(tmp_path):
+    """Test a run capped only by its transcripts escalates when they are lost.
+
+    Given:
+        A tokens-only budget gated without uncapped because the session's
+        transcript was readable, and the transcript then removed.
+    When:
+        sdlc_iterate_round is called without tokens_used.
+    Then:
+        It should stop on budget naming why the count is unavailable, and
+        escalate the run.
+    """
+    # Arrange
+    transcript = _transcript_append(_gate_call())
+    await sdlc_iterate_gate(40, approved_files=["src/**"], wall_clock="none", tokens=1_000, session_id=_SESSION_ID)
+    transcript.unlink()
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    assert result.startswith("stop: budget")
+    assert f"token count unavailable: no transcript of session {_SESSION_ID}" in result
+    assert load_state()["status"] == "escalated"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_continue_on_a_lost_transcript_with_a_wall_clock(tmp_path):
+    """Test a lost transcript only notes when the wall clock still caps the run.
+
+    Given:
+        A budget of a wall clock and tokens gated in a session whose
+        transcript is then removed, and a gating finding.
+    When:
+        sdlc_iterate_round is called without tokens_used.
+    Then:
+        It should continue, noting that the token cap is not enforced and
+        why.
+    """
+    # Arrange
+    transcript = _transcript_append(_gate_call())
+    await sdlc_iterate_gate(40, approved_files=["src/**"], wall_clock="2h", tokens=1_000, session_id=_SESSION_ID)
+    transcript.unlink()
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    assert result.startswith("continue")
+    assert "Note: The 1000-token cap is not being enforced this round: " in result
+    assert f"(no transcript of session {_SESSION_ID}" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_name_the_session_whose_transcript_is_gone(tmp_path):
+    """Test an amendment refused for an unreadable transcript says whose.
+
+    Given:
+        A tokens-only run gated in a session whose transcript is then
+        removed.
+    When:
+        sdlc_iterate_gate is called again changing only push.
+    Then:
+        It should refuse the amendment, naming that session.
+    """
+    # Arrange
+    transcript = _transcript_append(_gate_call())
+    await sdlc_iterate_gate(40, approved_files=["src/**"], wall_clock="none", tokens=1_000, session_id=_SESSION_ID)
+    transcript.unlink()
+
+    # Act
+    result = await sdlc_iterate_gate(40, push="each-round", session_id=_SESSION_ID)
+
+    # Assert
+    assert result.startswith("Gate not recorded")
+    assert f"missing or unreadable: session {_SESSION_ID}" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", ["*", "a?", "[0-9]*", "../x"])
+async def test_sdlc_iterate_gate_should_refuse_a_session_id_that_is_not_one(session_id):
+    """Test an id that could match other sessions never enters the state.
+
+    Given:
+        A session_id holding a glob metacharacter or a path.
+    When:
+        sdlc_iterate_gate is called with it for a new run.
+    Then:
+        It should refuse the gate and write no state.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"], session_id=session_id)
+
+    # Assert
+    assert result.startswith("Gate not recorded")
+    assert "is not a Claude Code session id" in result
+    assert not iterate.state_path(40).exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_name_a_resumes_session_from_the_servers_environment(mocker):
+    """Test a resume with no session_id says which session it assumed.
+
+    Given:
+        A run gated and escalated in the session the server's environment
+        names.
+    When:
+        sdlc_iterate is called with resume=True and no session_id.
+    Then:
+        It should print the session it took from the environment and how
+        to record another, and record no second session.
+    """
+    # Arrange
+    mocker.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": _SESSION_ID})
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_record(40, event="escalate", reason="max-rounds", resume_step="remediate")
+
+    # Act
+    result = await sdlc_iterate(40, resume=True)
+
+    # Assert
+    assert f"Session: {_SESSION_ID}, from the server's environment (no session_id passed)" in result
+    assert "sdlc_iterate_gate(40, session_id=…)" in result
+    assert load_state()["sessions"] == [_SESSION_ID]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_not_name_the_session_when_one_is_passed(mocker):
+    """Test the assumed-session line is only for a resume without an id.
+
+    Given:
+        A run gated and escalated, and a server environment naming a
+        session.
+    When:
+        sdlc_iterate is called with resume=True and a session_id.
+    Then:
+        It should print no assumed-session line.
+    """
+    # Arrange
+    mocker.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": _SESSION_ID})
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_record(40, event="escalate", reason="max-rounds", resume_step="remediate")
+
+    # Act
+    result = await sdlc_iterate(40, resume=True, session_id="second")
+
+    # Assert
+    assert "from the server's environment" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_not_note_an_unavailable_count_without_a_token_cap(tmp_path):
+    """Test a run with no token cap is not told about a count it does not need.
+
+    Given:
+        A run gated with no token cap in a session that has no transcript.
+    When:
+        sdlc_iterate_round is called without tokens_used.
+    Then:
+        It should print no note.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], tokens=0, session_id=_SESSION_ID)
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    assert "Note:" not in result
 
 
 @pytest.mark.asyncio
@@ -5426,7 +5861,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
         tools/list is dumped as compact JSON.
     Then:
         Every description should be at most 1,200 characters, averaging at
-        most 400, and the whole listing at most 20,250 characters.
+        most 400, and the whole listing at most 20,650 characters.
     """
     # Act
     tools = await _listing()
@@ -5435,7 +5870,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
     sizes = {t["name"]: len(t["description"]) for t in tools}
     assert max(sizes.values()) <= 1_200, sizes
     assert sum(sizes.values()) / len(sizes) <= 400, sizes
-    assert len(json.dumps(tools, separators=(",", ":"))) <= 20_250
+    assert len(json.dumps(tools, separators=(",", ":"))) <= 20_650
 
 
 @pytest.mark.asyncio

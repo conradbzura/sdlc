@@ -3773,6 +3773,31 @@ def test_the_claude_code_spawn_should_name_the_agent_by_its_registered_name(pref
     assert "registered `<stem>-<n>`" in paragraph
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    ["**Claude Code:** Spawn each reviewer", "**Claude Code:** spawn a **`general-purpose`** subagent"],
+    ids=["fresh", "rereview"],
+)
+def test_the_claude_code_spawn_should_describe_the_agent_by_its_registered_name(prefix):
+    """Test a reviewer's Agent description carries its stem-n.
+
+    Given:
+        The iterate loop's token count tells a reviewer subagent from
+        another by its Agent description.
+    When:
+        The Claude Code spawn paragraph of the fresh dispatch or of the
+        re-review dispatch protocol is read.
+    Then:
+        It should describe the agent, as well as name it, by its
+        registered stem-n.
+    """
+    # Act
+    paragraph = _line(_skill_text(), prefix)
+
+    # Assert
+    assert "named and described by its registered `<stem>-<n>`" in paragraph
+
+
 _REVIEWER_FOLLOW_UP = "> - **(iterate)** One follow-up may ask for a corrected `defect` artifact"
 
 

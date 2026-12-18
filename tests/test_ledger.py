@@ -373,7 +373,7 @@ def test_build_should_stamp_the_file_and_every_round(built):
 
     # Assert
     assert stamps == [(ledger.SCHEMA_VERSION, ledger.producer())] * 3
-    assert ledger.SCHEMA_VERSION == 4
+    assert ledger.SCHEMA_VERSION == 5
 
 
 def test_build_should_record_the_baseline_and_flag_an_under_powered_one(built):
@@ -573,11 +573,57 @@ def test_build_should_record_heads_reverts_frozen_inputs_budget_and_stop(built):
     # Assert
     assert (first["head"], second["head"]) == ("a" * 40, "b" * 40)
     assert first["reverts"] == [] and [r["guard"] for r in second["reverts"]] == ["revert-on-regression"]
-    assert second["budget"] == {"elapsed": 120, "tokens_used": 5_000}
+    assert second["budget"] == {
+        "elapsed": 120,
+        "tokens_used": 5_000,
+        "tokens_source": None,
+        "tokens_weighted": None,
+        "tokens_raw": None,
+        "rebuilds": None,
+        "by_role": None,
+    }
     assert first["stop"] is None
     assert second["stop"] == {"condition": "max-rounds", "detail": "2 rounds"}
     assert first["frozen"]["rev"] == "f" * 40 and first["frozen"]["tests"] == 1
     assert len(first["frozen"]["digest"]) == 64
+
+
+def test_build_should_record_a_transcript_counts_breakdown_in_the_rounds_budget(tmp_path):
+    """Test a round counted from the transcripts carries its breakdown into the ledger.
+
+    Given:
+        A state whose round 2 summary records a transcript count: its source,
+        weighted total, raw totals per usage field, rebuilds and per-role totals.
+    When:
+        The ledger is built.
+    Then:
+        Round 2's budget should carry each of them, and round 1's should
+        carry them as null.
+    """
+    # Arrange
+    paths = _write_rounds(tmp_path)
+    state = _state(paths)
+    raw = {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 300, "output_tokens": 4}
+    by_role = {"main": 40, "reviewers": 30, "other": 0}
+    state["rounds"][1].update(
+        tokens_used=70, tokens_source="transcripts", tokens_weighted=70, tokens_raw=raw, rebuilds=2, by_role=by_role
+    )
+
+    # Act
+    built = ledger.build(state, issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="state.json")
+
+    # Assert
+    first, second = built["rounds"]
+    assert second["budget"] == {
+        "elapsed": 120,
+        "tokens_used": 70,
+        "tokens_source": "transcripts",
+        "tokens_weighted": 70,
+        "tokens_raw": raw,
+        "rebuilds": 2,
+        "by_role": by_role,
+    }
+    assert [first["budget"][k] for k in ("tokens_source", "tokens_weighted", "tokens_raw", "rebuilds", "by_role")] == [None] * 5
 
 
 def test_build_should_carry_the_resume_state_and_churn(built):
@@ -889,7 +935,7 @@ def test_update_recorded_should_create_a_stamped_ledger_or_replace_the_section(t
     replaced = json.loads(path.read_text())
 
     # Assert
-    assert created["schema"] == 4 and created["producer"] == ledger.producer()
+    assert created["schema"] == 5 and created["producer"] == ledger.producer()
     assert created["recorded"] == _recorded()
     assert replaced["rounds"] == ["kept"] and replaced["recorded"] == ledger.empty_recorded()
 
