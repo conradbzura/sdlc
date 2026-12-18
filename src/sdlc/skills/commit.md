@@ -59,10 +59,11 @@ This skill MAY be executed in an isolated subagent to preserve parent context. W
 - MUST spawn a general-purpose subagent using the Agent tool with this brief:
   > You are executing the **`commit`** skill from the SDLC pipeline (`issue` → `implement` → `test` → `commit` → `pr` → `review`).
   > 1. Read the project instructions in `AGENTS.md`
-  > 2. Read and execute the complete workflow defined in this skill's markdown
+  > 2. Call `sdlc_commit(<the arguments this tool was called with, verbatim>)` and execute the workflow it returns
   > 3. Follow every step faithfully, especially the Invariants section
   > 4. Return a structured summary: accomplishments, key artifacts (commit SHAs, commit messages, branch names), and the next pipeline step prompt from the skill
 
+- Replace the placeholder with the arguments before spawning.
 - When the subagent returns, reproduce its full output to the user exactly as written — do not summarize, condense, paraphrase, or omit sections. The user needs to review the complete output to give informed approval. Do not repeat work or add your own commentary.
 
 **Other LLM assistants:**

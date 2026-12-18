@@ -11,7 +11,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ValidationError
 
-from sdlc import attribution, facets, guides, ledger, pr_state
+from sdlc import attribution, dispatch_record, facets, guides, ledger, pr_state
 from sdlc import iterate as iterate_state
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -22,6 +22,33 @@ REVIEW_TEMPLATE_PATH = PACKAGE_DIR / "review-template.md"
 REVIEW_RATIONALE_PATH = PACKAGE_DIR / "review-rationale.md"
 
 _state = guides.load_state(cwd=Path.cwd(), package_dir=PACKAGE_DIR)
+
+# Kept under the 4,096 characters a client may cap server instructions at,
+# and led by the stage names and keywords tool search matches on.
+INSTRUCTIONS = (
+    "SDLC pipeline for LLM agents: issue, implement, test, commit, pr, review "
+    "(GitHub issues, feature branches, tests, atomic commits, draft pull "
+    "requests, local review documents under .sdlc/reviews/). Stages run in "
+    "that order: sdlc_issue → sdlc_implement → sdlc_test → sdlc_commit → "
+    "sdlc_pr → sdlc_review. sdlc_iterate drives an issue through the pipeline "
+    "and then repeated review and remediation rounds until it terminates "
+    "clean or escalates.\n\n"
+    "Instructions are disclosed in phases. A stage tool returns the workflow "
+    "for the phase you are in, and the next phase arrives in the return of a "
+    "call that phase names, which you cannot skip because it returns "
+    "something the next step needs. The review runs in four calls: "
+    "sdlc_review (dispatch: steps 1-7, with a round token), "
+    "sdlc_review_register (before any reviewer is spawned), "
+    "sdlc_review_consolidate (step 8) and sdlc_review_finalize (steps 9-11 "
+    "and the document template). Execute each return step by step, respecting its "
+    "human-in-the-loop approval gates.\n\n"
+    "A call refused for its arguments, or made out of order, is a tool error "
+    "whose first line is `Refused (<code>): …`, followed by the governing "
+    "instruction and the call to make. Correct it and retry once, unless its "
+    "last line says retrying does not help. Any tool may refuse; AGENTS.md "
+    "and the iterate skill list every code."
+)
+
 
 class Refusal(ValueError):
     """A call refused for its arguments or its order, rendered as a tool error.
@@ -41,10 +68,12 @@ class Refusal(ValueError):
         "missing-arguments", "invalid-arguments", "invalid-findings",
         "invalid-document", "not-a-round-document", "review-selector",
         "one-target", "verify-target", "not-frozen", "no-round",
+        "invalid-reviewers", "unregistered", "not-consolidated",
+        "already-consolidated", "unknown-token", "unsealed-round",
     })
     # Codes that depend on the review on disk rather than on the call, so a
     # corrected call cannot clear them: the loop escalates them to the user.
-    ESCALATES = frozenset({"verify-target"})
+    ESCALATES = frozenset({"verify-target", "unsealed-round"})
     RETRY = "Correct the call and retry once; a second refusal is reported, not retried."
     ESCALATE = (
         "Retrying the same call will not clear this refusal: inside sdlc_iterate, "
@@ -65,6 +94,28 @@ class Refusal(ValueError):
         self.governs = governs
         self.next_call = next_call
         super().__init__(self.render())
+
+    @classmethod
+    def unsealed(cls, exc: "dispatch_record.UnsealedRound", subject: str, then: str) -> "Refusal":
+        """Return the refusal for a phased round its header does not seal.
+
+        Its next step branches on the cause, and either way an earlier round
+        is the user's to edit: a round that went through every phase and
+        lacks only its header line may have the user add the line, then
+        ``then``; any other was written outside phases 2-3, and sealing it
+        now would seal content they never governed.
+        """
+        if exc.stampable:
+            next_call = (
+                f"stop and tell the user, who may add the header line **Round token:** "
+                f"{exc.stampable} (the round went through every phase), then {then}"
+            )
+        else:
+            next_call = (
+                "the round was written outside phases 2-3 and cannot be sealed after the "
+                "fact: stop and tell the user, who removes it or reviews again"
+            )
+        return cls("unsealed-round", subject, str(exc), next_call)
 
     def render(self) -> str:
         subject = _clip(self.subject, self.SUBJECT_LIMIT)
@@ -129,18 +180,7 @@ class _Server(FastMCP):
         )
 
 
-mcp = _Server(
-    "sdlc",
-    instructions=(
-        "SDLC pipeline for LLM agents. "
-        "Tools follow the pipeline: issue → implement → test → commit → pr → review. "
-        "sdlc_iterate drives an issue through that pipeline and then repeated "
-        "review and remediation rounds until it terminates clean or escalates. "
-        "Each tool returns the full workflow instructions for that stage. "
-        "The LLM reads these instructions and executes them step-by-step, "
-        "respecting human-in-the-loop approval gates."
-    ),
-)
+mcp = _Server("sdlc", instructions=INSTRUCTIONS)
 
 
 def _tool(
@@ -151,7 +191,6 @@ def _tool(
     idempotent: bool = False,
     gh: bool = False,
     prose: bool = True,
-    meta: dict | None = None,
 ):
     """Register a tool with its title and the annotations that apply to it.
 
@@ -178,7 +217,6 @@ def _tool(
         title=title,
         annotations=annotations,
         structured_output=False if prose else None,
-        meta=meta,
     )
 
 
@@ -208,10 +246,33 @@ _REREVIEW_END = "<!-- rereview:end -->"
 _ITERATE_BEGIN = "<!-- iterate:begin -->"
 _ITERATE_END = "<!-- iterate:end -->"
 
+# Whole blocks only one target mode runs — step 1 and the PR acquisition,
+# or the paths acquisition — so the other mode is not handed them. Mode
+# references inline in shared paragraphs stay unfenced.
+_PR_BEGIN = "<!-- pr:begin -->"
+_PR_END = "<!-- pr:end -->"
+_PATHS_BEGIN = "<!-- paths:begin -->"
+_PATHS_END = "<!-- paths:end -->"
+
 _FENCES = {
     "re-review": (_REREVIEW_BEGIN, _REREVIEW_END),
     "iterate": (_ITERATE_BEGIN, _ITERATE_END),
+    "pr": (_PR_BEGIN, _PR_END),
+    "paths": (_PATHS_BEGIN, _PATHS_END),
 }
+
+# The review is disclosed in three phases, each returned by its own call:
+# `sdlc_review` (dispatch), `sdlc_review_consolidate` and
+# `sdlc_review_finalize`. A re-review adds a fourth span, `register`: the
+# re-review dispatch protocol `sdlc_review_register` returns, kept out of
+# the `--verify` dispatch so that return fits 50,000 characters. A phase
+# fence names the phases its span belongs to — `<!-- phase: consolidate,
+# finalize -->` … `<!-- phase:end -->` — and text outside every phase fence
+# belongs to all of them. Phase fences do not nest; the other axes may sit
+# inside them.
+PHASES = ("dispatch", "register", "consolidate", "finalize")
+_PHASE_BEGIN = re.compile(r"<!-- phase: ([a-z]+(?:, [a-z]+)*) -->")
+_PHASE_END = "<!-- phase:end -->"
 
 # Appended to a skill assembled in iterate mode, the same way `Target repo:` is.
 _ITERATE_DIRECTIVE = (
@@ -240,6 +301,8 @@ def _strip_fences(
     keep_rereview: bool = False,
     keep_iterate: bool = False,
     source: str = "review.md",
+    mode: str | None = None,
+    phase: str | None = None,
 ) -> str:
     """Return ``text`` with the fence lines and every fenced span not kept removed.
 
@@ -250,12 +313,33 @@ def _strip_fences(
     fence lines themselves are always dropped. Phase-1 reviewer briefs are
     built from the assembled text, so an iterate rule that is not fenced
     reaches them. ``source`` is the file the text came from, for the errors.
+
+    ``mode`` (`pr` or `paths`) drops the other target mode's whole blocks,
+    and ``phase`` keeps only the spans fenced for that phase plus the text
+    outside every phase fence; ``None`` keeps both modes, or every phase.
     """
-    keep = {"re-review": keep_rereview, "iterate": keep_iterate}
+    keep = {
+        "re-review": keep_rereview,
+        "iterate": keep_iterate,
+        "pr": mode in (None, "pr"),
+        "paths": mode in (None, "paths"),
+    }
     depth = {name: 0 for name in _FENCES}
+    phases: tuple[str, ...] | None = None
     out = []
     for line in text.splitlines(keepends=True):
         marker = line.strip()
+        opened = _PHASE_BEGIN.fullmatch(marker)
+        if opened or marker == _PHASE_END:
+            if opened and phases is not None:
+                raise ValueError(f"{source}: phase fence opened inside another")
+            if not opened and phases is None:
+                raise ValueError(f"{source}: unbalanced phase fence")
+            phases = tuple(opened.group(1).split(", ")) if opened else None
+            unknown = set(phases or ()) - set(PHASES)
+            if unknown:
+                raise ValueError(f"{source}: unknown phase(s) {sorted(unknown)}")
+            continue
         fence = next(
             (
                 (name, marker == begin)
@@ -270,42 +354,53 @@ def _strip_fences(
             if depth[name] < 0:
                 raise ValueError(f"{source}: unbalanced {name} fence")
             continue
-        if all(keep[name] or depth[name] == 0 for name in _FENCES):
+        in_phase = phase is None or phases is None or phase in phases
+        if in_phase and all(keep[name] or depth[name] == 0 for name in _FENCES):
             out.append(line)
     for name, open_spans in depth.items():
         if open_spans:
             raise ValueError(f"{source}: {name} fence opened and never closed")
+    if phases is not None:
+        raise ValueError(f"{source}: phase fence opened and never closed")
     return "".join(out)
 
 
-def review_skill(rereview: bool, iterate: bool = False) -> str:
-    """Return the review skill assembled for the active mode.
+def _strip_front_matter(text: str) -> str:
+    """Return ``text`` without its leading YAML front matter, if any."""
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            return text[end + len("\n---\n"):].lstrip("\n")
+    return text
 
-    The `Re-review:` directive is known here, before the skill body is ever
-    concatenated, so a fresh round need not carry the re-review protocol.
-    Every fence line is dropped; the re-review spans are kept only on a
-    re-review and the iterate spans only when ``iterate`` is set; all other
-    text is byte identical to the file on disk. ``iterate`` is False for
-    every ordinary `sdlc_review`, so an ordinary round pays nothing for the
-    loop's rules.
 
-    Both modes go through one pass so they cannot disagree about what a
-    marker IS: an earlier form assembled the re-review by exact `str.replace`
-    of the marker plus its newline, which required column 0 and no trailing
-    whitespace, while the fresh path matched on `line.strip()`. A marker that
-    drifted by one space would then have been honoured on one path and
-    emitted literally on the other, and only the fresh path ran the balance
-    check that catches an unclosed opener — whose failure mode is silently
-    deleting the rest of the prompt.
+def review_phase(
+    phase: str | None, *, rereview: bool, iterate: bool = False, mode: str | None = None
+) -> str:
+    """Return one phase of the review skill, assembled for the active modes.
 
-    The review endpoint renders its own `Iterate mode:` directive, with the
-    run's push policy, so none is appended here.
+    `dispatch` for `sdlc_review`, `register` for a re-review's
+    `sdlc_review_register`, `consolidate` for `sdlc_review_consolidate` and
+    `finalize` for `sdlc_review_finalize`; ``None`` for the whole file,
+    front matter included, which only the tests read. ``mode`` is the
+    target mode (`pr` or `paths`); ``None`` keeps both. The review endpoint
+    renders its own `Iterate mode:` directive, so none is appended here.
     """
-    return _skill("review", rereview=rereview, iterate=iterate, directive=False)
+    if phase is not None and phase not in PHASES:
+        raise ValueError(f"unknown review phase {phase!r}; expected one of {PHASES}")
+    return _skill(
+        "review", rereview=rereview, iterate=iterate, directive=False, mode=mode, phase=phase
+    )
 
 
 def _skill(
-    name: str, *, rereview: bool = False, iterate: bool = False, directive: bool = True
+    name: str,
+    *,
+    rereview: bool = False,
+    iterate: bool = False,
+    directive: bool = True,
+    mode: str | None = None,
+    phase: str | None = None,
 ) -> str:
     """Return a skill assembled for the active mode — the one assembly step.
 
@@ -316,10 +411,22 @@ def _skill(
     ordinary run; inside it the `Iterate mode:` directive is appended, the
     same way `Target repo:` is, unless ``directive`` is False or the skill
     has no iterate section — a waiver claim with nothing behind it.
+
+    ``mode`` and ``phase`` select the review's target-mode blocks and its
+    phase (see `_strip_fences`). A phase return drops the front matter: it
+    describes the skill to a registry, repeats the tool's description, and
+    would cost the dispatch phase its 50,000-character fit.
     """
     source = _read_skill(name)
+    if phase is not None:
+        source = _strip_front_matter(source)
     text = _strip_fences(
-        source, keep_rereview=rereview, keep_iterate=iterate, source=f"{name}.md"
+        source,
+        keep_rereview=rereview,
+        keep_iterate=iterate,
+        source=f"{name}.md",
+        mode=mode,
+        phase=phase,
     )
     if iterate and directive and _ITERATE_BEGIN in source:
         return f"{text}\n---\n\n{_ITERATE_DIRECTIVE}\n"
@@ -336,9 +443,11 @@ def _read_file(path: Path) -> str:
 def _review_template(iterate: bool) -> str:
     """Return the review-document template with its iterate spans kept or stripped.
 
-    The template is appended to every review prompt, so the fields only an
-    iterate round writes — a finding's origin, the dispositions section —
-    are fenced like the skill's iterate rules and cost a fresh round nothing.
+    It reaches the agent with phase 3 (`sdlc_review_finalize`) and through
+    the `sdlc://review-template` resource; the fields only an iterate round
+    writes — a finding's origin, the dispositions section — are fenced like
+    the skill's iterate rules, so an ordinary round's template does not
+    carry them.
     """
     return _strip_fences(
         _read_file(REVIEW_TEMPLATE_PATH),
@@ -371,10 +480,13 @@ def _review_round_directives(document: str, round: int) -> list[str]:
     seeded document and increment: it is a fact about the filenames on disk,
     which this endpoint has just listed, and a number the agent derives is a
     number that can disagree with the name of the file it is written to.
+
+    Returns bare lines; a caller concatenating them into a return adds its
+    own separators.
     """
     return [
-        f"\n\nReview round: {round}",
-        f"\n\nReview metadata: {pr_state.metadata_path(document)}",
+        f"Review round: {round}",
+        f"Review metadata: {pr_state.metadata_path(document)}",
     ]
 
 
@@ -481,13 +593,14 @@ async def sdlc_implement(
     """Implement a GitHub issue, continue its PR, or remediate a review's findings.
 
     Call when the user asks to implement #N or to address review feedback.
-    Pass an issue number to start fresh, or a PR number to continue it.
-    Returns one of three workflows: fresh, continue, or feedback, sourced from
-    the latest local review under `.sdlc/reviews/issue-#<N>/`. `review`: omit
-    it for the latest review, an int for that review, or a GitHub PR URL to
-    convert that PR's review comments into a new local review first. `target`
-    bases a fresh branch on another branch. `iterate` is set by the
-    `sdlc_iterate` loop only.
+    Pass an issue number to start fresh or a PR number to continue it.
+    Returns the fresh, continue or feedback workflow, the last from the
+    latest local review under `.sdlc/reviews/issue-#<N>/`. `review`: omit
+    for the latest review, an int for that review, or a GitHub PR URL whose
+    review comments become a new local review first. `target` bases a fresh
+    branch on another. `iterate` is for `sdlc_iterate`
+    only. Refused as `review-selector` (a review it cannot load) or
+    `unsealed-round`.
     """
     try:
         repo = pr_state.resolve_repo()
@@ -509,6 +622,12 @@ async def sdlc_implement(
             parts.append(f"\n{_target_branch_directive(target)}")
         parts.append(repo_suffix)
         return "".join(parts)
+    except dispatch_record.UnsealedRound as exc:
+        raise Refusal.unsealed(
+            exc,
+            f"the review for #{number}",
+            f"call sdlc_implement({number}) again",
+        ) from exc
     except ValueError as exc:
         raise Refusal(
             "review-selector",
@@ -518,7 +637,6 @@ async def sdlc_implement(
             "or a GitHub PR URL whose review comments are converted first.",
             f"sdlc_implement({number}) or sdlc_implement({number}, review=<an existing review #>)",
         ) from exc
-
     if state is None:
         skill = _skill("implement", iterate=iterate)
         parts = [f"{skill}\n---\n\nTarget issue: #{number}"]
@@ -529,10 +647,14 @@ async def sdlc_implement(
     if isinstance(state, pr_state.ReviewFindings):
         skill = _skill("implement-feedback", iterate=iterate)
         reverted = _implement_reverted_directive(state.issue_number) if iterate else ""
-        return (
-            f"{skill}\n---\n\nTarget: #{number}\n"
-            f"{state.disclose()}{reverted}{repo_suffix}"
-        )
+        head = f"{skill}\n---\n\nTarget: #{number}\n"
+        tail = f"{reverted}{repo_suffix}"
+        block = state.disclose()
+        # The skill stays whole, so the outline is what gives: past the limit
+        # the walk still names every id and fetches each body as it goes.
+        if len(head) + len(block) + len(tail) > pr_state.RETURN_LIMIT:
+            block = state.enumeration()
+        return f"{head}{block}{tail}"
     skill = _skill("implement-continue", iterate=iterate)
     return (
         f"{skill}\n---\n\n"
@@ -628,21 +750,23 @@ def _render_rereview(
     renders the same directive set a fresh review does, with two differences:
     the write target is the NEXT round of that review —
     `review-<verify>.<k>.md`, a new file, so no earlier round is ever
-    overwritten — and the loaded findings are appended for the reviewers to
-    close, reject, or carry.
+    overwritten — and the loaded findings are parsed into the round's
+    dispatch record rather than rendered here: this return names only their
+    count and the seeded document, and `sdlc_review_register` returns their
+    enumeration and routing.
 
-    Raises ``ValueError`` when a PR target closes no issue, or when the target
-    has no round of review `<verify>` (surfaced by `load_review_findings`).
+    Raises `Refusal` — ``verify-target`` when a PR target's closing issue
+    cannot be resolved or there is none, or the target has no round of
+    review `<verify>` it can parse; ``unsealed-round`` when that round is
+    phased and its header does not seal it.
     """
-    skill = review_skill(rereview=True, iterate=iterate)
-    template = _review_template(iterate)
+    mode = "paths" if paths is not None else "pr"
+    skill = review_phase("dispatch", rereview=True, iterate=iterate, mode=mode)
     issue_number = None
     if paths is not None:
         slug = _paths_slug(paths)
-        directory = Path(".sdlc/reviews") / slug
-        findings = pr_state.load_review_findings(
-            0, iteration=verify, directory=directory
-        )
+        directory = dispatch_record.REVIEWS_ROOT / slug
+        findings = _load_seeded(0, verify, directory)
         paths_block = "\n".join(paths)
         target_directive = f"Target paths:\n{paths_block}"
         mode_note = (
@@ -679,11 +803,8 @@ def _render_rereview(
                 "link the issue (`Closes #<N>` in the PR body), then call "
                 "sdlc_review again",
             )
-
-        directory = Path(".sdlc/reviews") / f"issue-#{issue_number}"
-        findings = pr_state.load_review_findings(
-            issue_number, iteration=verify, directory=directory
-        )
+        directory = pr_state.reviews_dir(issue_number)
+        findings = _load_seeded(issue_number, verify, directory)
         target_directive = (
             f"Target PR: #{pr_number}\n"
             f"Resolved issue: #{issue_number}"
@@ -752,10 +873,7 @@ def _render_rereview(
             )
     roles_line = ", ".join(roles)
     # The target directive selects the mode, and in paths mode a miss means
-    # running `gh` in a mode that forbids it. It therefore leads, as on a fresh
-    # round, rather than trailing the seeded block — a rendered dump of an
-    # entire prior review document, routinely thousands of tokens, and exactly
-    # the kind of long distractor-dense span that buries what follows it.
+    # running `gh` in a mode that forbids it, so it leads, as on a fresh round.
     parts = [
         f"{skill}\n---\n\n"
         f"{target_directive}\n"
@@ -773,33 +891,40 @@ def _render_rereview(
     if repo_directive is not None:
         parts.append(f"\n\n{repo_directive}")
     if iterate:
-        parts.append(f"\n\n{_review_iterate_directive(issue_number, rereview=True)}")
-    parts.extend(_review_round_directives(document, round))
-    parts.append(f"\n\nReview document template:\n\n{template}")
-    # The seeded block goes LAST. It is a rendered dump of an entire prior
-    # review document — routinely thousands of tokens — and it is bulk context
-    # rather than a directive: nothing above it depends on it, while the
-    # write-target and round directives above ARE consumed by steps 2 and 10,
-    # and their failure mode is a document written over an earlier round.
-    # Keeping every directive in the leading span and the largest distractor in
-    # the trailing one is the whole point of the ordering.
+        # The confirmation answers and reverted remediations a re-review's
+        # directive adds are step 8's, and arrive with consolidate.
+        parts.append(f"\n\n{_review_iterate_directive(issue_number)}")
+    parts.extend(f"\n\n{d}" for d in _review_round_directives(document, round))
+    token = _mint_round(
+        document,
+        round=round,
+        mode=mode,
+        target=pr_number if paths is None else paths,
+        issue=issue_number,
+        review=verify,
+        seeded_document=str(findings.path),
+        # Parsed once, here: registration routes these to the reviewers it
+        # records without reading the seeded document again.
+        seeded=_seeded_findings(findings, roles),
+        roles=roles,
+        reviewers_per_role=subagents,
+        iterate=iterate,
+    )
+    parts.append(f"\n\n{_round_token_directive(token)}")
+    # The seeded findings are not in this return. Their enumeration, their
+    # routing and the re-review dispatch protocol arrive with
+    # `sdlc_review_register`, which the round cannot skip, so this return —
+    # whose skill text a phase-1 reviewer brief is built from — carries no
+    # seeded-finding text at all and fits 50,000 characters.
     parts.append(
-        "\n\nSeeded findings — the authoritative FINDING-SET enumeration for "
-        "this pass: a finding absent here is absent from this pass, and the "
-        "set is not re-derived from the file. This is the document's own "
-        "structure with each finding's issue text and remediation checklist "
-        "elided; step 7(0) is the one enumeration of what else is and is not "
-        "carried. The seeded document itself is never modified — this round "
-        "is written to a new file. Fetch the bodies you act "
-        "on with `sdlc_review_findings` — a disposition is judged against a "
-        "body, so applying one to a finding you have not fetched is applying "
-        "it to text you never read.\n"
-        f"{findings.disclose(label='Seeded from')}"
+        f"\nSeeded findings: {len(findings.findings)} in {findings.path}; "
+        "their enumeration, routing and the re-review dispatch protocol arrive "
+        f"in the return of sdlc_review_register({token}, …)."
     )
     return "".join(parts)
 
 
-@_tool("Review a PR or files", gh=True)
+@_tool("Review a PR or files (phase 1)", gh=True)
 async def sdlc_review(
     pr_number: int | None = None,
     paths: list[str] | None = None,
@@ -808,15 +933,18 @@ async def sdlc_review(
     verify: int | None = None,
     iterate: bool = False,
 ) -> str:
-    """Review a PR, or local files, into a consolidated document under `.sdlc/reviews/`.
+    """Review a PR, or local files, into a document under `.sdlc/reviews/` (phase 1 of 3).
 
     Call when the user asks to review a PR or files. Pass exactly one of
-    `pr_number` or `paths`. Returns the review workflow to execute.
-    `verify=<#>` continues review <#> as its next round, seeded with its
-    findings and inheriting its roles. `roles` (default general-purpose) and
-    `subagents` (reviewers per role; 1, or 2 when iterating) set the
-    composition. Posts nothing to GitHub. `iterate` is set by the
-    `sdlc_iterate` loop only.
+    `pr_number` or `paths`. Returns the dispatch phase (steps 1-7) and a
+    `Round token:` (none for a PR linking no issue), writing the round's
+    dispatch record; then call `sdlc_review_register`, `sdlc_review_consolidate`
+    and `sdlc_review_finalize` with it, in order. `verify=<#>` continues
+    review <#>, seeded with its findings and roles. `roles` (default
+    general-purpose) and `subagents` (reviewers per role; 1, or 2 when
+    iterating) set the composition. Posts nothing to GitHub. `iterate` is
+    for `sdlc_iterate` only. Refused as `one-target`, `verify-target` or
+    `unsealed-round`.
     """
     if subagents is None:
         subagents = iterate_state.REVIEWERS_PER_ROLE if iterate else 1
@@ -835,13 +963,14 @@ async def sdlc_review(
         return _render_rereview(pr_number, paths, roles, subagents, verify, iterate)
     if not roles:
         roles = ["general-purpose"]
-    skill = review_skill(rereview=False, iterate=iterate)
-    template = _review_template(iterate)
+    mode = "paths" if paths is not None else "pr"
+    skill = review_phase("dispatch", rereview=False, iterate=iterate, mode=mode)
     roles_line = ", ".join(roles)
+    fields = {"mode": mode, "roles": roles, "reviewers_per_role": subagents, "iterate": iterate}
     if paths is not None:
         slug = _paths_slug(paths)
         paths_block = "\n".join(paths)
-        directory = Path(".sdlc/reviews") / slug
+        directory = dispatch_record.REVIEWS_ROOT / slug
         iteration = pr_state._next_iteration(0, directory=directory)
         document = f".sdlc/reviews/{slug}/review-{iteration}.md"
         parts = [
@@ -857,15 +986,16 @@ async def sdlc_review(
         ]
         if iterate:
             parts.append(f"\n\n{_review_iterate_directive(None)}")
-        parts.extend(_review_round_directives(document, 1))
-        parts.append(f"\n\nReview document template:\n\n{template}")
+        parts.extend(f"\n\n{d}" for d in _review_round_directives(document, 1))
+        token = _mint_round(document, round=1, target=paths, issue=None, review=iteration, **fields)
+        parts.append(f"\n\n{_round_token_directive(token)}")
         return "".join(parts)
     try:
         issue_number = pr_state.closing_issue(pr_number)
     except pr_state.GhUnavailable:
         issue_number = None
     if issue_number is not None:
-        directory = Path(".sdlc/reviews") / f"issue-#{issue_number}"
+        directory = pr_state.reviews_dir(issue_number)
         iteration = pr_state._next_iteration(issue_number, directory=directory)
         document = (
             f".sdlc/reviews/issue-#{issue_number}/review-{iteration}.md"
@@ -896,8 +1026,11 @@ async def sdlc_review(
     if iterate:
         parts.append(f"\n\n{_review_iterate_directive(issue_number)}")
     if document is not None:
-        parts.extend(_review_round_directives(document, 1))
-    parts.append(f"\n\nReview document template:\n\n{template}")
+        parts.extend(f"\n\n{d}" for d in _review_round_directives(document, 1))
+        token = _mint_round(
+            document, round=1, target=pr_number, issue=issue_number, review=iteration, **fields
+        )
+        parts.append(f"\n\n{_round_token_directive(token)}")
     return "".join(parts)
 
 
@@ -943,6 +1076,249 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
             )
         )
     return "\n".join(lines)
+
+
+def _load_seeded(issue_number: int, verify: int, directory: Path) -> pr_state.ReviewFindings:
+    """Load the latest round of review ``verify``, refusing what cannot seed a round."""
+    try:
+        return pr_state.load_review_findings(issue_number, iteration=verify, directory=directory)
+    except dispatch_record.UnsealedRound as exc:
+        raise Refusal.unsealed(
+            exc,
+            f"review-{verify} in {directory.as_posix()}",
+            "call sdlc_review again with the same arguments",
+        ) from exc
+    except ValueError as exc:
+        raise Refusal(
+            "verify-target",
+            f"--verify {verify}",
+            f"{exc} The seeded round is the user's to repair — a hand-edited finding "
+            "heading (an en dash or a hyphen where `### <id> — <title>` needs a spaced "
+            "em dash) or a review that does not exist — and starting another review "
+            "does not repair it: its blocking findings would leave the termination "
+            "predicate unexamined (sdlc://review-rationale §R12.3).",
+            "the seeded round is the user's to repair; stop and tell the user",
+        ) from exc
+
+
+def _seeded_findings(findings: pr_state.ReviewFindings, roles: list[str]) -> list[dict]:
+    """Return the seeded set a re-review's record routes: id, severity and recorded roles.
+
+    A finding naming a stem that is neither a known role nor one this pass
+    runs — the tail of a title read as an attribution — is recorded with no
+    roles, so it is routed to every reviewer instead of to none. A known
+    role absent from this pass is kept: that finding carries unexamined, as
+    the coverage warning says.
+    """
+    known = set(guides.list_roles(_state.discovered)) | set(roles)
+    return [
+        {"id": f.id, "severity": f.severity, "roles": list(f.roles) if set(f.roles) <= known else []}
+        for f in findings.findings
+    ]
+
+
+def _mint_round(document: str, **fields) -> str:
+    """Mint the round token for ``document`` and write its dispatch record beside it."""
+    return dispatch_record.mint(
+        Path(document).parent,
+        at=iterate_state.timestamp(),
+        document=document,
+        directory=f"{Path(document).parent.as_posix()}/",
+        metadata=pr_state.metadata_path(document),
+        **fields,
+    )
+
+
+def _round_token_directive(token: str, *, next_calls: bool = True) -> str:
+    """Render the `Round token:` directive, bare.
+
+    Phase 1 ends its directives with it and the ``Next calls:`` line naming
+    the three calls that follow; the later phases repeat only the token line
+    (``next_calls=False``), since each names its own next call.
+    """
+    line = f"Round token: {token}"
+    if not next_calls:
+        return line
+    return (
+        f"{line}\n"
+        f"Next calls: sdlc_review_register({token}, reviewers=[…]) before any reviewer "
+        f"is spawned (step 7); sdlc_review_consolidate({token}) once every reviewer "
+        f"has returned (step 8); then sdlc_review_finalize({token}) (steps 9–11)."
+    )
+
+
+def _round_record(token: str) -> tuple[Path, dict]:
+    """Return the dispatch record for ``token``, refusing an unknown or unreadable one."""
+    path = dispatch_record.locate(token)
+    if path is None:
+        raise Refusal(
+            "unknown-token",
+            f"round token {token!r}",
+            "A round token is minted by sdlc_review and printed on its `Round token:` "
+            "line; its dispatch record lives under .sdlc/reviews/<dir>/dispatch/<token>/.",
+            "pass the `Round token:` value sdlc_review returned for this round, "
+            "or call sdlc_review again to start the round",
+        )
+    try:
+        record = dispatch_record.load(path)
+    except ValueError as exc:
+        raise Refusal(
+            "unknown-token", f"round token {token!r}", str(exc), "call sdlc_review again to start the round"
+        ) from exc
+    if record.get("superseded_by"):
+        raise Refusal(
+            "unknown-token",
+            f"round token {token!r} was superseded ({record['superseded_by']})",
+            "A later sdlc_review for the same document, or a PR-review conversion "
+            "written to it, released this round's claim on its path.",
+            "continue the round that superseded it, or call sdlc_review again",
+        )
+    return path, record
+
+
+@_tool("Register a review round's reviewers", idempotent=True)
+async def sdlc_review_register(token: str, reviewers: list[dict]) -> str:
+    """Record which reviewers a review round dispatches, before any is spawned.
+
+    Call only from `sdlc_review`'s step 7, with the `Round token:` it
+    returned. Each reviewer is `{"role": "<stem>", "reviewer": "<name>"}`;
+    on a re-review the server routes the seeded ids to them and returns the
+    re-review dispatch protocol with the routing. Re-registering a name
+    replaces it. Refused after consolidation.
+    """
+    path, record = _round_record(token)
+    if record.get("consolidated_at"):
+        raise Refusal(
+            "already-consolidated",
+            f"sdlc_review_register({token})",
+            "Reviewers are registered before any is spawned (step 7); this round was "
+            "consolidated already, so its dispatch is closed.",
+            "call sdlc_review again to dispatch a new round",
+        )
+    try:
+        record = dispatch_record.register(record, reviewers, at=iterate_state.timestamp())
+    except ValueError as exc:
+        raise Refusal(
+            "invalid-reviewers",
+            str(exc),
+            "Step 7: register every reviewer you are about to spawn, each as "
+            '{"role": "<stem>", "reviewer": "<stem>-<n>"}, with a role this round runs; '
+            "on a re-review the server routes the seeded ids itself.",
+            f"sdlc_review_register({token}, reviewers=[…]) with the entry corrected",
+        ) from exc
+    dispatch_record.save(path, record)
+    names = ", ".join(f"{r['reviewer']} ({r['role']})" for r in record["reviewers"])
+    registered = f"Registered {len(record['reviewers'])} reviewer(s) for round {token}: {names}."
+    if not record.get("seeded_document"):
+        return (
+            f"{registered}\n"
+            f"Next: spawn them (step 7); when every one has returned, sdlc_review_consolidate({token})."
+        )
+    skill = _record_phase(record, "register")
+    return (
+        f"{skill}\n---\n\n{registered}\n"
+        f"{_round_token_directive(token, next_calls=False)}\n"
+        f"Seeded document: {record['seeded_document']}\n\n"
+        f"{dispatch_record.render_routing(record)}\n\n"
+        f"Next: spawn them in two turns (step 7); when every one has returned, "
+        f"sdlc_review_consolidate({token})."
+    )
+
+
+@_tool("Consolidate a review round (phase 2)", idempotent=True)
+async def sdlc_review_consolidate(token: str) -> str:
+    """Return a review round's phase 2: step 8, consolidating the reviewers' findings.
+
+    Call only after `sdlc_review` and `sdlc_review_register`, once every
+    reviewer has returned, with the round's `Round token:`. Returns the
+    document invariants, step 8 and the dispatch record the server holds.
+    Refused for an unknown token or a round with no registered reviewer.
+    Next: `sdlc_review_finalize`.
+    """
+    path, record = _round_record(token)
+    if not record["reviewers"]:
+        raise Refusal(
+            "unregistered",
+            f"sdlc_review_register({token}, reviewers=[…]) was never called",
+            "Step 7: register the dispatch before spawning any reviewer. The record, "
+            "not the metadata file, is the evidence a round was dispatched, and step 8 "
+            "counts the reviewers dispatched each finding from it.",
+            f"sdlc_review_register({token}, reviewers=[…]) naming the reviewers you "
+            f"spawned, then sdlc_review_consolidate({token})",
+        )
+    record = dispatch_record.advance(path, record, "consolidated", at=iterate_state.timestamp())
+    skill = _record_phase(record, "consolidate")
+    directives = [
+        _round_token_directive(token, next_calls=False),
+        f"Review document: {record.get('document')}",
+        *_review_round_directives(record["document"], record.get("round")),
+        dispatch_record.render(record),
+    ]
+    parts = [f"{skill}\n---\n\nDispatch record ({path.as_posix()}):\n" + "\n".join(directives)]
+    # Step 8 assigns each finding a nature from the template's legend, and the
+    # template itself arrives only with phase 3, so the legend comes here.
+    parts.append(f"\n\nThe template's Nature legend, for step 8:\n\n{_read_file(pr_state.NATURE_TAXONOMY_PATH).strip()}")
+    if record.get("iterate"):
+        rereview = _record_rereview(record)
+        parts.append(f"\n\n{_review_iterate_directive(record.get('issue'), rereview=rereview)}")
+    parts.append(f"\n\nNext: sdlc_review_finalize({token}) once step 8 is done.")
+    return "".join(parts)
+
+
+@_tool("Finalize a review round (phase 3)", idempotent=True)
+async def sdlc_review_finalize(token: str) -> str:
+    """Return a review round's phase 3: steps 9–11 and the review-document template.
+
+    Call only after `sdlc_review_consolidate` for the same `Round token:`,
+    once step 8 is done. The document's header carries the token; a round
+    whose token was never finalized is refused by `sdlc_implement --review`,
+    `sdlc_review --verify` and `sdlc_iterate_round`. Refused before
+    consolidation.
+    """
+    path, record = _round_record(token)
+    if not record.get("consolidated_at"):
+        raise Refusal(
+            "not-consolidated",
+            f"sdlc_review_consolidate({token}) was never called",
+            "Step 8 consolidates the reviewers' findings and arrives in the return of "
+            "sdlc_review_consolidate; steps 9–11 finish what it built.",
+            f"sdlc_review_consolidate({token}), then step 8, then sdlc_review_finalize({token})",
+        )
+    record = dispatch_record.advance(path, record, "finalized", at=iterate_state.timestamp())
+    # The metadata step 2 wrote carries the seal too, so a round stays
+    # readable if its `dispatch/` directory is not kept with the review.
+    if meta := pr_state.read_metadata(record["metadata"]):
+        pr_state.write_metadata(
+            record["metadata"], {**meta, "round_token": token, "finalized_at": record["finalized_at"]}
+        )
+    skill = _record_phase(record, "finalize")
+    directives = [
+        f"Review document directory: {record.get('directory')}",
+        f"Review document: {record.get('document')}",
+        *_review_round_directives(record["document"], record.get("round")),
+        _round_token_directive(token, next_calls=False),
+    ]
+    if record.get("seeded_document"):
+        directives.append(f"Seeded document: {record['seeded_document']}")
+    return (
+        f"{skill}\n---\n\n" + "\n".join(directives)
+        + f"\n\nReview document template:\n\n{_review_template(bool(record.get('iterate')))}"
+    )
+
+
+def _record_phase(record: dict, phase: str) -> str:
+    """Return the skill text of ``phase`` for the round a dispatch record describes."""
+    return review_phase(
+        phase,
+        rereview=_record_rereview(record),
+        iterate=bool(record.get("iterate")),
+        mode=record.get("mode"),
+    )
+
+
+def _record_rereview(record: dict) -> bool:
+    """Return whether the round a dispatch record describes is a re-review."""
+    return bool(record.get("seeded_document"))
 
 
 @_tool("Ask the knowledge graph", read_only=True)
@@ -999,13 +1375,13 @@ async def sdlc_role_scope(paths: list[str], role: str) -> list[str]:
 async def sdlc_review_findings(document: str, ids: list[str]) -> str:
     """Return the full text of findings from a review document.
 
-    Call whenever you act on a finding from an injected outline (a
-    disposition, a remediation, a phase-2 message): the outline elides
-    bodies, so this fetch is required, not optional. `document` is the path
-    from `Review document:` or `Seeded from:`; `ids` such as `["B1", "A7"]`,
-    batched. Empty `ids` returns the enumeration instead: one id / severity /
-    reference / title line per finding, then `Outside any tier:` and `Ids:`
-    lines.
+    Call before acting on a finding known only from an outline or an
+    enumeration (a disposition, a remediation, a phase-2 message); it is
+    required. `document`: the `Review document:` or `Seeded document:` path;
+    `ids` such as `["B1", "A7"]`, batched. A batch past 50,000 characters is
+    cut, its `Not rendered (return limit):` line naming the call for the
+    rest. Empty `ids` returns the enumeration: an id / severity / reference /
+    title line per finding, then `Outside any tier:` and `Ids:`.
     """
     try:
         return pr_state.render_findings(document, ids)
@@ -1014,10 +1390,9 @@ async def sdlc_review_findings(document: str, ids: list[str]) -> str:
             "invalid-document",
             f"sdlc_review_findings({document!r}, …)",
             f"{str(exc).rstrip('.')}. `document` is a review round under .sdlc/reviews/, taken "
-            "verbatim from a `Review document:` or `Seeded from:` line.",
+            "verbatim from a `Review document:` or `Seeded document:` line.",
             "call again with that path and the ids to fetch ([] for the enumeration)",
         ) from exc
-
 
 
 @_tool("Resolve finding facets", idempotent=True)
@@ -1060,7 +1435,7 @@ async def sdlc_review_facets(findings: list[dict], metadata: str | None = None) 
         if meta:
             meta["graph"] = graph.record()
             try:
-                Path(metadata).write_text(json.dumps(meta, indent=2) + "\n")
+                pr_state.write_metadata(metadata, meta)
             except OSError as exc:
                 note = f"\nNote: the graph status was not recorded in {metadata}: {exc}"
         else:
@@ -1531,6 +1906,7 @@ async def sdlc_iterate_round(
 
     Only from the iterate skill, after every review round, with the round's
     document path; `tokens_used` when known. The verdict names the next step.
+    Refused as `not-a-round-document`, `not-frozen` or `unsealed-round`.
     """
     path = iterate_state.state_path(issue_number)
     iteration = pr_state.iteration_of(review_document)
@@ -1564,6 +1940,12 @@ async def sdlc_iterate_round(
             tokens_used=tokens_used,
             head=attribution.round_head(review_document),
         )
+    except dispatch_record.UnsealedRound as exc:
+        raise Refusal.unsealed(
+            exc,
+            review_document,
+            "call sdlc_iterate_round again",
+        ) from exc
     except Refusal:
         raise
     except (ValueError, OSError) as exc:

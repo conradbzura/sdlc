@@ -4,7 +4,7 @@ It imports the shipped server unchanged and registers four more tools on the
 same `FastMCP` instance, so a client configured with this entry point sees
 every shipped `sdlc_*` tool plus:
 
-- `sdlc_review_register` — the dispatcher registers a round: the round
+- `sdlc_spike_register` — the dispatcher registers a round: the round
   document, the seeded document, and each reviewer's id, role and seeded ids.
   Returns the round token.
 - `sdlc_review_submit` — a reviewer submits its phase-1 findings; the server
@@ -43,7 +43,7 @@ def _registry(document: str) -> Registry:
 
 
 @mcp.tool()
-async def sdlc_review_register(document: str, reviewers: list[dict], seeded_document: str | None = None) -> str:
+async def sdlc_spike_register(document: str, reviewers: list[dict], seeded_document: str | None = None) -> str:
     """Register a review round's dispatch before spawning any reviewer (spike).
 
     Call once per round, after the round's `Review document:` path is known and

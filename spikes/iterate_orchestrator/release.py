@@ -291,9 +291,9 @@ class Registry:
             return f"{receipt}\nNo seeded findings are routed to you. Your review is complete; return your phase-1 findings."
         bodies = pr_state.render_findings(record["seeded_document"], entry["seeded_ids"])
         message = phase2_message()
-        message = message.replace("`<the seeded findings for this role>`", "the findings under **Seeded findings** below")
+        message = message.replace("`<the findings routed to this reviewer, as sdlc_review_findings returned them>`", "the findings under **Seeded findings** below")
         message = message.replace(
-            "`<the Rejected in earlier passes ledger>`", "the ledger under **Rejected in earlier passes** below"
+            "`<the Rejected in earlier passes ledger, read from the Seeded document file>`", "the ledger under **Rejected in earlier passes** below"
         )
         return (
             f"{receipt}\n\n{message}\n\n"

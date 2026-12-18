@@ -7,9 +7,16 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Callable
 from typing import Literal, get_args
 
 from sdlc import dispatch_record, guides
+
+
+# Past this many characters Claude Code saves a tool result to a file and
+# hands the agent a path, so every return is held under it. Defined here, not
+# in `server`, because `render_findings` bounds its own return by it.
+RETURN_LIMIT = 50_000
 
 
 class GhUnavailable(Exception):
@@ -275,13 +282,20 @@ def _render_finding(index: int, finding: ReviewFinding) -> list[str]:
 
 
 def _render_enumeration(
-    findings: list[ReviewFinding], orphaned_ids: list[str] | None = None
+    findings: list[ReviewFinding],
+    orphaned_ids: list[str] | None = None,
+    *,
+    last: Callable[[ReviewFinding], str] = lambda f: f.title,
 ) -> list[str]:
     """Render every finding as one line: id, severity, reference, title.
 
+    ``last`` chooses the final column: the title by default, or another field
+    for a caller whose consumer reads the title elsewhere —
+    `ReviewFindings.enumeration` lists the touched commit there.
+
     The enumeration half of the fetch tool. A consumer that needs to know
-    WHICH findings a document holds — reconciling a seeded block against the
-    file, or listing a walk's work — needs no body, and paying for 41 bodies
+    WHICH findings a document holds — reconciling a seeded enumeration against
+    the file, or listing a walk's work — needs no body, and paying for 41 bodies
     to learn 41 ids is the cost incremental disclosure exists to avoid.
 
     The trailing ``Ids:`` line is the reconciliation surface: a caller
@@ -301,7 +315,7 @@ def _render_enumeration(
     ordered = _by_severity(findings)
     lines = [""]
     lines.extend(
-        f"  {f.id}\t{f.severity}\t{f.reference}\t{f.title}" for f in ordered
+        f"  {f.id}\t{f.severity}\t{f.reference}\t{last(f)}" for f in ordered
     )
     outside = " ".join(orphaned_ids) if orphaned_ids else "none"
     lines += [
@@ -361,15 +375,12 @@ class ReviewFindings:
     rejected: list[str] = field(default_factory=list)
     dispositions: dict[str, dict[str, str]] = field(default_factory=dict)
 
-    def format(self, label: str = "Review document") -> str:
+    def format(self) -> str:
         """Render the review document as a human-readable feedback block.
 
         The header carries the document's actual path (``self.path``), the
         issue number, and iteration so the agent can re-read the document.
-        ``label`` names that first header line: a re-review passes
-        ``"Seeded from"`` so this provenance line cannot be confused with the
-        ``Review document:`` write-target directive rendered above it. The
-        path is emitted verbatim rather than reconstructed, so a paths-mode
+        The path is emitted verbatim rather than reconstructed, so a paths-mode
         ``<slug>/review-<#>.md`` document renders correctly (in the
         issue-keyed case ``self.path`` already equals that reconstruction).
         Findings are emitted blocking first, then advisory, then
@@ -378,23 +389,16 @@ class ReviewFindings:
         is numbered with its id, severity, reference, title, basis,
         escalation, issue, and pre-selected remediation block.
         """
-        lines = [f"{label}: {self.path}"]
-        if self.issue_number:
-            lines.append(f"Issue: #{self.issue_number}")
-        lines += [
-            f"Iteration: {self.iteration}",
-            f"Round: {self.round}",
-            f"Path: {self.path}",
-            f"Findings ({len(self.findings)}):",
-        ]
+        lines = self._header(f"Findings ({len(self.findings)}):")
         for index, finding in enumerate(_by_severity(self.findings), start=1):
             lines.extend(_render_finding(index, finding))
         return "\n".join(lines)
 
-    def disclose(self, label: str = "Review document") -> str:
+    def disclose(self) -> str:
         """Render the document for injection, with every finding body elided.
 
-        What both endpoints inject. The header is `format`'s, so the
+        The elided view an endpoint injects in place of the full bodies,
+        with `enumeration` as its fallback past the return limit. The header is `format`'s, so the
         provenance lines a consumer reads are unchanged; the body is
         `render_outline` over the document on disk rather than a re-render of
         parsed fields.
@@ -411,22 +415,15 @@ class ReviewFindings:
         Only each finding's issue text and remediation checklist are held
         back, behind a per-finding marker naming `sdlc_review_findings`.
         """
-        header = [f"{label}: {self.path}"]
-        if self.issue_number:
-            header.append(f"Issue: #{self.issue_number}")
-        header += [
-            f"Iteration: {self.iteration}",
-            f"Round: {self.round}",
-            f"Path: {self.path}",
+        header = self._header(
             f"Findings ({len(self.findings)}): every finding's heading, "
             "reference and touched commit are below, in the document's own "
             "structure. Each body is elided behind a marker — fetch the ones "
             "you act on with `sdlc_review_findings`, and do not act on a "
-            "finding whose body you have not read.",
-            "",
-        ]
+            "finding whose body you have not read."
+        )
         try:
-            return "\n".join(header) + render_outline(self.path)
+            return "\n".join(header) + "\n" + render_outline(self.path)
         except OSError as exc:
             # The document was parsed from disk, so it existed a moment ago;
             # if it does not now, the outline cannot be built. Fall back to
@@ -435,7 +432,7 @@ class ReviewFindings:
             # believes it holds the ledgers when it does not will rewrite the
             # document over them.
             return "\n".join(
-                header[:-1]
+                header
                 + [
                     f"NOTE: {self.path} could not be re-read ({exc.strerror}), "
                     "so the full rendering follows instead of the document "
@@ -443,7 +440,56 @@ class ReviewFindings:
                     "ledgers or the cross-cutting sections — read them off "
                     "disk before rewriting the document.",
                 ]
-            ) + "\n" + self.format(label=label)
+            ) + "\n" + self.format()
+
+    def enumeration(self) -> str:
+        """Render the document's findings as one line each, for a return `disclose` would overflow.
+
+        `sdlc_implement` injects this in place of the outline when the skill
+        and the outline together would pass the 50,000 characters past which
+        a client saves a result to a file. Every id stays inline, with its
+        severity, reference and touched commit — `_render_enumeration`'s
+        lines with the touched commit as the last column — followed by the
+        ledgers' ids; titles and bodies are fetched with
+        `sdlc_review_findings`.
+        """
+        lines = self._header(
+            f"Findings ({len(self.findings)}): the document's outline would not fit "
+            "this return, so each finding is listed on one tab-separated line: id, "
+            "severity, reference, touched commit. Read titles with "
+            "`sdlc_review_findings(<Path>, [])` and bodies with "
+            "`sdlc_review_findings(<Path>, [<ids>])`, and do not act on a finding "
+            "whose body you have not read."
+        )
+        lines += _render_enumeration(
+            self.findings,
+            self.orphaned_ids,
+            last=lambda f: f.touched_commit or "none",
+        )
+        for label, ids in (
+            ("Closed this round", self.closed),
+            ("Rejected in earlier passes", self.rejected),
+            ("Pending confirmation", self.pending_confirmation),
+        ):
+            lines.append(f"{label}: {', '.join(ids) or 'none'}")
+        return "\n".join(lines)
+
+    def _header(self, findings_line: str) -> list[str]:
+        """Return the provenance lines every rendering opens with, then ``findings_line``.
+
+        Shared by `format`, `disclose` and `enumeration`, so a provenance
+        field is added once and the three renderings cannot drift apart.
+        """
+        lines = [f"Review document: {self.path}"]
+        if self.issue_number:
+            lines.append(f"Issue: #{self.issue_number}")
+        lines += [
+            f"Iteration: {self.iteration}",
+            f"Round: {self.round}",
+            f"Path: {self.path}",
+            findings_line,
+        ]
+        return lines
 
 
 @dataclass(frozen=True)
@@ -790,7 +836,7 @@ def _extract_field(block: str, label: str) -> str | None:
     ``Touched commit``, and a finding whose prose quotes a template sample
     carries those very labels inside a fence — so an unmasked leftmost search
     reads the sample rather than the finding. Both values are written back into
-    the seeded block a re-review rewrites the document from, so a fabricated
+    the seeded set a re-review rewrites the document from, so a fabricated
     reference becomes the document's own citation on the next pass and a
     fabricated sha drives `git commit --fixup` through the fixup mapping.
     """
@@ -1129,8 +1175,9 @@ def parse_review_document(
         # An opener still open at EOF marks every later line as fenced, so each
         # remaining finding is appended to the current finding's body and
         # vanishes — the same silent deletion the unparsed-heading guard below
-        # raises on, and worse, because `_render_rereview` declares the parsed
-        # enumeration authoritative and step 10 rewrites the document from it.
+        # raises on, and worse, because `sdlc_review_register`'s enumeration of
+        # the parsed set is authoritative and step 10 rewrites the document
+        # from it.
         raise ValueError(
             f"{path}: unclosed code fence opened at line {unclosed_at}: "
             f"{lines[unclosed_at - 1]!r}. Every finding below it would be "
@@ -1503,7 +1550,9 @@ def render_outline(path: str | Path) -> str:
     cross-cutting sections and the fixup mapping — passes through byte for
     byte.
 
-    This is what the endpoints inject in place of ``ReviewFindings.format()``.
+    This is the elided view an endpoint injects in place of the full bodies
+    of ``ReviewFindings.format()``.
+
     Two properties make it safe to substitute, and both are tested:
 
     * The **enumeration is whole.** Every id, severity, reference and title
@@ -1603,8 +1652,9 @@ def render_outline(path: str | Path) -> str:
 def render_findings(path: str | Path, ids: list[str]) -> str:
     """Return the full bodies of the findings ``ids`` names, in severity order.
 
-    The fetch half of incremental disclosure: the endpoints inject
-    ``render_outline``'s elided view, and a consumer calls this when it
+    The fetch half of incremental disclosure: an endpoint injects
+    ``render_outline``'s elided view or an enumeration in place of the full
+    bodies, and a consumer calls this when it
     reaches a finding it actually has to act on. Each finding renders exactly
     as ``ReviewFindings.format`` would have rendered it — both go through
     ``_render_finding`` — so what a consumer reads does not depend on when it
@@ -1614,6 +1664,13 @@ def render_findings(path: str | Path, ids: list[str]) -> str:
     silently omitted. A short answer returned without comment is how a
     consumer ends up dispositioning a finding it was never shown, which is the
     failure the whole enumeration discipline in this module guards against.
+
+    The return is **bounded** by ``RETURN_LIMIT``: bodies are rendered in
+    severity order until the next would carry the result past it, and a
+    trailing ``Not rendered (return limit):`` line names the ids left out and
+    the call that returns them. A caller may therefore batch any number of
+    ids — a whole reviewer's routed set — and fetch the remainder with a
+    second call, rather than receive a result a client saves to a file.
 
     An **empty** ``ids`` returns the enumeration instead: every finding as one
     ``id / severity / reference / title`` line, no bodies, with a trailing
@@ -1651,12 +1708,9 @@ def render_findings(path: str | Path, ids: list[str]) -> str:
     found = {f.id: f for f in parsed.findings}
     ordered = [f for f in _by_severity(parsed.findings) if f.id in wanted]
 
-    lines = [f"Findings from {parsed.path} ({len(ordered)} of {len(wanted)} requested):"]
-    for index, finding in enumerate(ordered, start=1):
-        lines.extend(_render_finding(index, finding))
     missing = [i for i in wanted if i not in found]
-    if missing:
-        lines += [
+    not_found = (
+        [
             "",
             f"  NOT FOUND in this document: {', '.join(missing)}. The document "
             "holds "
@@ -1664,6 +1718,52 @@ def render_findings(path: str | Path, ids: list[str]) -> str:
             "that is absent here is absent from the round — do not act on it "
             "from recollection.",
         ]
+        if missing
+        else []
+    )
+
+    def heading(rendered: int) -> str:
+        return (
+            f"Findings from {parsed.path} ({rendered} of {len(wanted)} requested"
+            f"{'' if rendered == len(ordered) else ', cut at the return limit'}):"
+        )
+
+    def remainder(rest: list[ReviewFinding]) -> list[str]:
+        if not rest:
+            return []
+        ids_left = ", ".join(f.id for f in rest)
+        quoted = ", ".join(f'"{f.id}"' for f in rest)
+        return [
+            "",
+            f"  Not rendered (return limit): {ids_left}. Call "
+            f"sdlc_review_findings({str(parsed.path)!r}, [{quoted}]) for them.",
+        ]
+
+    # Bodies are added while the whole return — heading, bodies, the
+    # not-found line and the line naming what was cut — stays under
+    # RETURN_LIMIT, so a batch of any size returns inline. At least one body
+    # is always rendered, so a caller fetching the remainder makes progress
+    # even past a single finding too large to fit.
+    body: list[str] = []
+    rendered = 0
+    for index, finding in enumerate(ordered, start=1):
+        block = _render_finding(index, finding)
+        candidate = body + block
+        size = len(
+            "\n".join(
+                # The cut heading is the longer of the two, so the bound
+                # holds whichever one the return ends up carrying.
+                [heading(index) + ", cut at the return limit"]
+                + candidate
+                + not_found
+                + remainder(ordered[index:])
+            )
+        )
+        if rendered and size > RETURN_LIMIT:
+            break
+        body = candidate
+        rendered = index
+    lines = [heading(rendered)] + body + not_found + remainder(ordered[rendered:])
     return "\n".join(lines)
 
 
