@@ -18,6 +18,9 @@ less reliable. A run with a same-code control round records it in
 ``rounds`` with ``"control": true`` and its measurement as the top-level
 ``noise_floor``, and marks each later round's new latents ``within noise``
 or ``above noise`` (``noise``) against a floor of the same composition.
+Each round's ``budget`` records the token count's source and, for a count
+read from the session transcripts, its weighted and raw totals, rebuilds
+and per-role totals.
 
 Everything in it is derived except two fields recorded at the moment they
 are made (`RECORDED_FIELDS`): the remediator's hypotheses, which exist
@@ -49,7 +52,12 @@ from sdlc import attribution, guides, iterate, pr_state
 # 4: each round records whether it is the same-code control round
 # (`control`) and its new latents' noise mark (`noise`); a run with a control
 # round records its `noise_floor`.
-SCHEMA_VERSION = 4
+# 5: each round's `budget` records where its token count came from
+# (`tokens_source`) and, for a count read from the transcripts, the
+# weighted total, the raw total per usage field, the rebuilds and the
+# weighted total per role (`tokens_weighted`, `tokens_raw`, `rebuilds`,
+# `by_role`).
+SCHEMA_VERSION = 5
 
 # The fields recorded at the moment they are made and carried over by every
 # rebuild, since neither the documents, git nor the run's state hold them.
@@ -248,7 +256,7 @@ def build(
                 "attempts": attempts,
                 "reverts": [] if is_control else [r for r in reverts if r.get("round") == loop_round],
                 "frozen": frozen,
-                "budget": {"elapsed": summary.get("elapsed"), "tokens_used": summary.get("tokens_used")},
+                "budget": _budget(summary),
                 "verdict": verdict.get("verdict"),
                 "stop": (
                     {"condition": verdict.get("condition"), "detail": verdict.get("detail", "")}
@@ -377,6 +385,23 @@ def parse_round(document: str, issue_number: int, review: int) -> pr_state.Revie
         return pr_state.parse_review_document(document, issue_number, review, sealed=False)
     except (OSError, ValueError):
         return None
+
+
+def _budget(summary: dict) -> dict:
+    """Return a round's budget spent: wall clock, token count and its source.
+
+    The transcript fields are ``null`` for a round whose count was reported
+    or not made, and for a summary written before they were recorded.
+    """
+    return {
+        "elapsed": summary.get("elapsed"),
+        "tokens_used": summary.get("tokens_used"),
+        "tokens_source": summary.get("tokens_source"),
+        "tokens_weighted": summary.get("tokens_weighted"),
+        "tokens_raw": summary.get("tokens_raw"),
+        "rebuilds": summary.get("rebuilds"),
+        "by_role": summary.get("by_role"),
+    }
 
 
 def _frozen(manifest: dict | None) -> dict | None:
