@@ -7,6 +7,7 @@ The checks that read a git repository (`freeze`, `check_remediation`,
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import tempfile
 from datetime import UTC, datetime, timedelta, timezone
@@ -312,6 +313,7 @@ def test_new_state_should_record_what_the_gate_approved():
         "tokens": None,
         "uncapped": False,
         "token_counts": False,
+        "control-round": False,
     }
     assert state["caps"] == _caps()
     assert state["frozen"] is None
@@ -491,6 +493,7 @@ def test_new_state_should_accept_a_tokens_only_budget_on_an_explicit_yes():
         "tokens": 1_000,
         "uncapped": True,
         "token_counts": False,
+        "control-round": False,
     }
 
 
@@ -3910,3 +3913,1493 @@ def test_record_round_should_never_report_clean_while_a_deferral_is_open(deferra
     assert verdict.gating == []
     assert verdict.deferred == ids
     assert {c["id"] for c in verdict.confirm} == set(ids)
+
+
+# ---------------------------------------------------------------------------
+# The control round and the noise floor
+# ---------------------------------------------------------------------------
+
+
+_HEAD = "a" * 40
+
+
+def _composed(tmp_path, *findings, round, reviewers=2, roles=("general-purpose",), **ledgers):
+    """Return a round document whose file carries a Composition line, so its composition can be read."""
+    directory = tmp_path / f"r{reviewers}-{'-'.join(roles)}"
+    directory.mkdir(exist_ok=True)
+    path = directory / f"review-1.{round}.md"
+    names = ", ".join(f"`{r}`" for r in roles)
+    path.write_text(f"# Review\n\nComposition: `{reviewers}` reviewer(s) per role across role(s) {names}.\n")
+    document = _document(*findings, round=round, **{k: v for k, v in ledgers.items() if k != "dispositions"})
+    return dataclasses.replace(document, path=str(path), dispositions=ledgers.get("dispositions", {}))
+
+
+def _control(state, *findings, now=T0, **ledgers):
+    document = _document(*findings, round=len(state["rounds"]) + 1, **ledgers)
+    return iterate.record_round(state, document, head=_HEAD, control=True, now=now)
+
+
+def _first(**caps):
+    """Return a run whose round 1, reviewed at `_HEAD`, holds B1 open."""
+    state, _ = iterate.record_round(_state(caps=_caps(**caps)), _document(_B1), head=_HEAD, now=T0)
+    return state
+
+
+def test_new_state_should_record_an_approved_control_round():
+    """Test the gate's answer on the control round is part of the budget.
+
+    Given:
+        A gate approving the control round.
+    When:
+        new_state is called with control_round=True.
+    Then:
+        The budget should record it.
+    """
+    # Act
+    state = iterate.new_state(
+        40, caps=_caps(), approved_files=["src/**"], push="never", wall_clock="2h", tokens=None,
+        control_round=True, now=T0,
+    )
+
+    # Assert
+    assert state["budget"]["control-round"] is True
+
+
+def test_amend_gate_should_change_the_control_round_only_when_passed():
+    """Test a resume keeps the control-round answer unless the user changes it.
+
+    Given:
+        A run whose gate declined the control round.
+    When:
+        amend_gate is called without control_round, then with control_round=True.
+    Then:
+        The first should keep it declined and record no change of it; the
+        second should approve it and record the change.
+    """
+    # Arrange
+    state = _state()
+
+    # Act
+    kept = iterate.amend_gate(state, push="each-round", now=T0)
+    changed = iterate.amend_gate(state, control_round=True, now=T0)
+
+    # Assert
+    assert kept["budget"]["control-round"] is False
+    assert "control-round" not in kept["history"][-1]["changed"]
+    assert changed["budget"]["control-round"] is True
+    assert changed["history"][-1]["changed"] == {"control-round": True}
+
+
+def _with_control():
+    state = _first(**{"max-attempts-per-finding": 9})
+    state, _ = _control(state, _B1)
+    state, _ = _round(state, _B1)
+    return state
+
+
+def test_loop_rounds_should_return_only_the_counted_rounds():
+    """Test the control round is recorded but not listed as counted.
+
+    Given:
+        A run with round 1, a control round and round 2 recorded.
+    When:
+        loop_rounds is read.
+    Then:
+        The state should hold three rounds, of which the two counted ones
+        should be returned, numbered 1 and 2.
+    """
+    # Arrange
+    state = _with_control()
+
+    # Act
+    counted = iterate.loop_rounds(state)
+
+    # Assert
+    assert len(state["rounds"]) == 3
+    assert [r["loop_round"] for r in counted] == [1, 2]
+
+
+def test_loop_round_should_count_only_the_counted_rounds():
+    """Test the loop round skips the control round.
+
+    Given:
+        A run with round 1, a control round and round 2 recorded.
+    When:
+        loop_round is read.
+    Then:
+        It should be 2.
+    """
+    # Arrange
+    state = _with_control()
+
+    # Act
+    number = iterate.loop_round(state)
+
+    # Assert
+    assert number == 2
+
+
+def test_find_control_round_should_return_the_control_round():
+    """Test the control round is found among the recorded rounds.
+
+    Given:
+        A run with round 1, a control round and round 2 recorded.
+    When:
+        find_control_round is called.
+    Then:
+        It should return the second round recorded.
+    """
+    # Arrange
+    state = _with_control()
+
+    # Act
+    control = iterate.find_control_round(state)
+
+    # Assert
+    assert control is state["rounds"][1]
+
+
+def test_find_control_round_should_return_none_without_a_control_round():
+    """Test a run that ran no control round has none.
+
+    Given:
+        A run with round 1 recorded.
+    When:
+        find_control_round is called.
+    Then:
+        It should return None, and loop_round should be 1.
+    """
+    # Arrange
+    state = _first()
+
+    # Act & assert
+    assert iterate.find_control_round(state) is None
+    assert iterate.loop_round(state) == 1
+
+
+_ROUND_2 = ".sdlc/reviews/issue-#40/review-1.2.md"
+
+
+def _approved(state):
+    state["budget"]["control-round"] = True
+    return state
+
+
+def _round_file(tmp_path, *, head=_HEAD, dirty=False):
+    """Return the path of a round document whose metadata records ``head`` and ``dirty`` (omitted when None)."""
+    path = tmp_path / "review-1.2.md"
+    path.write_text("# Review\n")
+    metadata = {k: v for k, v in (("head", head), ("worktree_dirty", dirty)) if v is not None}
+    Path(pr_state.metadata_path(path)).write_text(json.dumps(metadata))
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("arrange", "due"),
+    [
+        (lambda s: _approved(s), True),
+        (lambda s: s, False),
+        (lambda s: _control(_approved(s), _B1)[0], False),
+        (lambda s: _round(_approved(s), _B1)[0], False),
+    ],
+    ids=["approved-after-round-1", "not-approved", "control-recorded", "after-round-2"],
+)
+def test_control_due_should_hold_only_after_round_1_of_an_approved_run(arrange, due):
+    """Test the one predicate for "the control round is due".
+
+    Given:
+        Round 1 recorded, then the gate's approval, a control round or a
+        round 2 as the case says.
+    When:
+        control_due is called.
+    Then:
+        It should hold only when the gate approved it, loop round 1 is the
+        last counted round and no control round exists.
+    """
+    # Arrange
+    state = arrange(_first())
+
+    # Act & assert
+    assert iterate.control_due(state) is due
+
+
+def _confirmed_first():
+    """Return an approved run whose round 1, reviewed at `_HEAD`, returned confirm and whose B1 removal was declined."""
+    state, verdict = iterate.record_round(
+        _approved(_state()), _document(pending=[("B1", "close")]), head=_HEAD, now=T0
+    )
+    assert verdict.verdict == "confirm"
+    return state
+
+
+def test_control_due_should_not_hold_after_a_round_1_that_returned_confirm():
+    """Test the control round follows only a round 1 that returned continue.
+
+    Given:
+        An approved run whose round 1 returned confirm.
+    When:
+        control_due is called before and after the batched confirmation
+        declines the pending removal, which returns continue.
+    Then:
+        It should not hold either time.
+    """
+    # Arrange
+    state = _confirmed_first()
+
+    # Act
+    before = iterate.control_due(state)
+    state, outcome = iterate.record_confirmation(state, confirmed=[], declined=["B1"])
+    after = iterate.control_due(state)
+
+    # Assert
+    assert outcome == "continue"
+    assert before is False
+    assert after is False
+
+
+def test_check_control_should_refuse_a_round_after_a_round_1_that_returned_confirm(tmp_path):
+    """Test the round applying round 1's confirmation answers is not a control round.
+
+    Given:
+        An approved run whose round 1 returned confirm, answered by the
+        batched confirmation.
+    When:
+        check_control is called for an unchanged, clean round.
+    Then:
+        It should say round 1 did not return continue, naming its verdict.
+    """
+    # Arrange
+    state, _ = iterate.record_confirmation(_confirmed_first(), confirmed=[], declined=["B1"])
+
+    # Act
+    reasons = iterate.check_control(state, _round_file(tmp_path))
+
+    # Assert
+    assert reasons == ["round 1 did not return `continue` (it returned `confirm`)"]
+
+
+@pytest.mark.parametrize(
+    "arrange",
+    [
+        lambda: _approved(_state()),
+        lambda: _approved(_first()),
+        lambda: _first(),
+        lambda: _control(_approved(_first()), _B1)[0],
+        lambda: _round(_approved(_first()), _B1)[0],
+        lambda: _confirmed_first(),
+        lambda: iterate.record_confirmation(_confirmed_first(), confirmed=[], declined=["B1"])[0],
+    ],
+    ids=[
+        "no-round", "approved-after-round-1", "not-approved", "control-recorded",
+        "after-round-2", "round-1-confirm", "round-1-confirm-answered",
+    ],
+)
+def test_control_due_should_agree_with_check_control_on_an_unchanged_clean_round(arrange, tmp_path):
+    """Test "the control round is due" has one definition.
+
+    Given:
+        A run in each state the control round's due-ness turns on: no round,
+        approval or not, a control round recorded, a round 2, and a round 1
+        that returned confirm, answered or not.
+    When:
+        control_due is called, and check_control for a round over the
+        previous round's HEAD, unchanged and clean.
+    Then:
+        control_due should hold exactly when check_control gives no reason.
+    """
+    # Arrange
+    state = arrange()
+
+    # Act
+    due = iterate.control_due(state)
+    reasons = iterate.check_control(state, _round_file(tmp_path))
+
+    # Assert
+    assert due is (reasons == [])
+
+
+def test_check_control_should_accept_an_unchanged_clean_round(tmp_path):
+    """Test a round over the previous HEAD, clean, with nothing checked since, is a control round.
+
+    Given:
+        An approved run whose round 1 reviewed at a head, and nothing
+        checked or reverted since.
+    When:
+        check_control is called for a round whose metadata records that
+        head and worktree_dirty false.
+    Then:
+        It should return no reason.
+    """
+    # Act
+    reasons = iterate.check_control(_approved(_first()), _round_file(tmp_path))
+
+    # Assert
+    assert reasons == []
+
+
+def _with_check(state):
+    return iterate.record_check(state, "c" * 40)
+
+
+def _with_revert(state):
+    plan = {"commit": "abc1234", "finding": "B1", "regressions": ["B2"], "guard": "revert-on-regression"}
+    return iterate.record_revert(state, plan, revert_commit="d" * 40, reverted="e" * 40, now=T0)
+
+
+@pytest.mark.parametrize(
+    ("arrange", "head", "dirty", "reason"),
+    [
+        (lambda s: s, "b" * 40, False, "is not the previous round's"),
+        (lambda s: s, None, False, "(none recorded) is not the previous round's"),
+        (lambda s: s, _HEAD, True, "its tree was dirty"),
+        (lambda s: s, _HEAD, None, "records no worktree_dirty: false"),
+        (lambda s: s, _HEAD, "false", "records no worktree_dirty: false"),
+        (_with_check, _HEAD, False, "a remediation commit was recorded since the previous round"),
+        (_with_revert, _HEAD, False, "a remediation commit was recorded since the previous round"),
+    ],
+    ids=["head-moved", "no-head", "dirty", "dirty-absent", "dirty-not-a-bool", "checked-since", "reverted-since"],
+)
+def test_check_control_should_refuse_a_round_that_is_not_over_unchanged_code(
+    tmp_path, arrange, head, dirty, reason
+):
+    """Test an unchanged tree is checked, not trusted.
+
+    Given:
+        An approved run whose round 1 reviewed at a head, then optionally a
+        checked commit or a revert.
+    When:
+        check_control is called for a round whose metadata records a moved
+        or missing head, a dirty or unstated tree, or after that commit or
+        revert.
+    Then:
+        It should return the reason the round is not a control round.
+    """
+    # Arrange
+    state = arrange(_approved(_first()))
+
+    # Act
+    reasons = iterate.check_control(state, _round_file(tmp_path, head=head, dirty=dirty))
+
+    # Assert
+    assert len(reasons) == 1
+    assert reason in reasons[0]
+
+
+def test_check_control_should_refuse_a_round_the_gate_did_not_approve(tmp_path):
+    """Test the gate's answer on the control round is enforced, not only advised.
+
+    Given:
+        A run whose gate declined the control round, with round 1 recorded.
+    When:
+        check_control is called for an unchanged, clean round.
+    Then:
+        It should say the gate did not approve a control round.
+    """
+    # Act
+    reasons = iterate.check_control(_first(), _round_file(tmp_path))
+
+    # Assert
+    assert reasons == ["the gate did not approve a control round"]
+
+
+def test_check_control_should_refuse_a_control_round_after_loop_round_2(tmp_path):
+    """Test the control round repeats loop round 1 and no later round.
+
+    Given:
+        An approved run with rounds 1 and 2 recorded at the same head.
+    When:
+        check_control is called for an unchanged, clean round.
+    Then:
+        It should say the round does not follow loop round 1.
+    """
+    # Arrange
+    state = _approved(_first(**{"max-attempts-per-finding": 9}))
+    state, _ = iterate.record_round(state, _document(_B1, round=2), head=_HEAD, now=T0)
+
+    # Act
+    reasons = iterate.check_control(state, _round_file(tmp_path))
+
+    # Assert
+    assert len(reasons) == 1
+    assert "does not follow loop round 1" in reasons[0]
+
+
+def test_check_control_should_refuse_a_control_round_before_any_round(tmp_path):
+    """Test the control round repeats a recorded round.
+
+    Given:
+        A gated run with no round recorded.
+    When:
+        check_control is called.
+    Then:
+        It should say no round precedes it.
+    """
+    # Act
+    reasons = iterate.check_control(_state(), _round_file(tmp_path))
+
+    # Assert
+    assert reasons == ["no round precedes it: the control round repeats a recorded round"]
+
+
+def test_check_control_should_refuse_a_second_control_round(tmp_path):
+    """Test a run has at most one control round.
+
+    Given:
+        An approved run with round 1 and a control round recorded at the
+        same head.
+    When:
+        check_control is called again for an unchanged, clean round.
+    Then:
+        It should say the run already has a control round, naming it.
+    """
+    # Arrange
+    state, _ = _control(_approved(_first()), _B1)
+
+    # Act
+    reasons = iterate.check_control(state, _round_file(tmp_path))
+
+    # Assert
+    assert len(reasons) == 1
+    assert "already has a control round" in reasons[0]
+    assert state["rounds"][1]["document"] in reasons[0]
+
+
+def test_record_round_should_record_a_control_round_without_counting_it():
+    """Test a control round keeps the loop round it repeats and returns control.
+
+    Given:
+        Round 1 with B1 open.
+    When:
+        record_round is called with control=True for a round carrying B1.
+    Then:
+        It should return control with B1 gating, mark the summary control at
+        loop round 1, and record the history event as a control round.
+    """
+    # Act
+    state, verdict = _control(_first(), _B1)
+
+    # Assert
+    summary = state["rounds"][-1]
+    assert verdict.verdict == "control"
+    assert verdict.gating == ["B1"]
+    assert (summary["control"], summary["loop_round"]) == (True, 1)
+    assert state["history"][-1]["control"] is True
+    assert state["history"][-1]["round"] == 1
+    assert iterate.loop_round(state) == 1
+
+
+def test_record_round_should_never_return_clean_for_a_control_round():
+    """Test a control round cannot end the run.
+
+    Given:
+        Round 1 with an incidental finding only.
+    When:
+        A control round carrying nothing that gates is recorded.
+    Then:
+        It should return control, not clean.
+    """
+    # Arrange
+    state, _ = _round(_state(), _finding("I1", "incidental"))
+
+    # Act
+    _, verdict = _control(state, _finding("I1", "incidental"))
+
+    # Assert
+    assert verdict.verdict == "control"
+
+
+def test_record_round_should_not_advance_max_rounds_on_a_control_round():
+    """Test max-rounds counts the counted rounds only.
+
+    Given:
+        max-rounds 2, round 1 with B1 and B2, and a control round.
+    When:
+        Round 2 is recorded, closing B2.
+    Then:
+        The control round should return control and round 2 should stop on
+        max-rounds as the second round.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"max-rounds": 2, "max-attempts-per-finding": 9}))
+    state, _ = _round(state, _B1, _finding("B2"))
+    state, control = _control(state, _B1, _finding("B2"))
+
+    # Act
+    _, verdict = _round(state, _B1, closed=["B2"])
+
+    # Assert
+    assert control.verdict == "control"
+    assert (verdict.verdict, verdict.condition) == ("stop", "max-rounds")
+    assert verdict.detail.startswith("2 rounds reached max-rounds")
+
+
+def test_record_round_should_check_only_the_budget_on_a_control_round():
+    """Test no round cap stops a control round.
+
+    Given:
+        max-rounds 1, so round 1 already stopped on it.
+    When:
+        A control round is recorded.
+    Then:
+        It should return control: the control round checks no round cap.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"max-rounds": 1}))
+    state, first = _round(state, _B1)
+
+    # Act
+    _, verdict = _control(state, _B1)
+
+    # Assert
+    assert first.condition == "max-rounds"
+    assert verdict.verdict == "control"
+
+
+def test_record_round_should_stop_a_control_round_on_the_budget():
+    """Test the budget is the one stop a control round can return.
+
+    Given:
+        A one-hour wall clock and round 1 recorded at the gate.
+    When:
+        A control round is recorded two hours later.
+    Then:
+        It should stop on the budget.
+    """
+    # Arrange
+    state, _ = _round(_state(wall_clock="1h"), _B1)
+
+    # Act
+    _, verdict = _control(state, _B1, now=T0 + timedelta(hours=2))
+
+    # Assert
+    assert (verdict.verdict, verdict.condition) == ("stop", "budget")
+
+
+def test_record_round_should_judge_advisories_in_a_control_round_as_round_1_was():
+    """Test a control round does not advance advisory-gates-for-rounds.
+
+    Given:
+        advisory-gates-for-rounds 1 and a round 1 with an advisory criterion
+        finding.
+    When:
+        A control round carrying it is recorded, then round 2.
+    Then:
+        The advisory should gate in the control round, as in round 1, and
+        stop gating in round 2.
+    """
+    # Arrange
+    advisory = _finding("A1", "advisory", basis="criterion")
+    state = _state(caps=_caps(**{"advisory-gates-for-rounds": 1}))
+    state, _ = _round(state, _B1, advisory)
+
+    # Act
+    state, control = _control(state, _B1, advisory)
+    _, second = _round(state, _B1, advisory)
+
+    # Assert
+    assert "A1" in control.gating
+    assert "A1" not in second.gating and "A1" in second.debt
+
+
+def test_record_round_should_not_count_a_control_round_toward_stall_rounds():
+    """Test a control round that closes nothing does not stall the run.
+
+    Given:
+        stall-rounds 2, round 1 with B1, and a control round closing nothing.
+    When:
+        Round 2, closing nothing and raising B2, is recorded.
+    Then:
+        It should continue: only one counted round after the first closed
+        nothing.
+    """
+    # Arrange
+    state = _state(caps=_caps(**{"stall-rounds": 2, "max-attempts-per-finding": 9}))
+    state, _ = _round(state, _B1)
+    state, _ = _control(state, _B1)
+
+    # Act
+    _, verdict = _round(state, _B1, _finding("B2"))
+
+    # Assert
+    assert verdict.verdict == "continue"
+
+
+def test_record_round_should_charge_no_attempt_in_a_control_round():
+    """Test a control round answers no remediation, so it charges none.
+
+    Given:
+        Round 1 with B1 open.
+    When:
+        A control round carrying B1 is recorded, then round 2 carrying it.
+    Then:
+        B1 should have no attempt after the control round and one after
+        round 2.
+    """
+    # Arrange
+    state = _first()
+
+    # Act
+    after_control, _ = _control(state, _B1)
+    after_second, _ = _round(after_control, _B1)
+
+    # Assert
+    assert after_control["attempts"].get("B1", 0) == 0
+    assert after_second["attempts"]["B1"] == 1
+
+
+def test_record_round_should_release_nothing_in_a_control_round():
+    """Test a control round does not advance the latent release.
+
+    Given:
+        latent-release-from-round 1 and round 1 with B1.
+    When:
+        A control round raises a new latent rule finding.
+    Then:
+        The finding should gate and nothing be released.
+    """
+    # Arrange
+    state = _first(**{"latent-release-from-round": 1})
+
+    # Act
+    state, verdict = _control(state, _B1, _attributed("B5", "latent", basis="rule"))
+
+    # Assert
+    assert state["rounds"][-1]["released"] == []
+    assert "B5" in verdict.gating
+    assert verdict.latent == ["B5"]
+
+
+def test_record_round_should_plan_no_revert_in_a_control_round():
+    """Test a control round leaves the planned reverts as they were.
+
+    Given:
+        Round 2 planning a revert of the commit a regression came from.
+    When:
+        A control round carrying another regression is recorded.
+    Then:
+        It should plan no revert and keep round 2's plan pending.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state, second = _round(state, _B1, _attributed("B2", "regression of B1@1 (abc1234)"))
+    planned = list(state["pending_reverts"])
+
+    # Act
+    state, verdict = _control(
+        state, _B1, _attributed("B2", "regression of B1@1 (abc1234)"), _attributed("B3", "regression of B1@1 (abc1234)")
+    )
+
+    # Assert
+    assert second.reverts and planned == second.reverts
+    assert verdict.reverts == []
+    assert state["pending_reverts"] == planned
+
+
+def test_record_round_should_send_a_control_rounds_removal_to_the_confirmation():
+    """Test a seeded finding a control round removed is confirmed like any removal.
+
+    Given:
+        Round 1 with a blocking criterion finding.
+    When:
+        A control round rejects it.
+    Then:
+        It should join the batched confirmation as rejected.
+    """
+    # Arrange
+    state, _ = _round(_state(), _finding("B1", basis="criterion"))
+
+    # Act
+    state, _ = _control(state, rejected=["B1"])
+
+    # Assert
+    assert [(c["id"], c["how"]) for c in state["to_confirm"]] == [("B1", "rejected")]
+
+
+def test_record_round_should_send_a_defect_a_control_round_closed_to_the_confirmation():
+    """Test no close is a machine close on unchanged code.
+
+    Given:
+        Round 1 with a gating blocking defect finding, not confirmed by the
+        user.
+    When:
+        A control round closes it.
+    Then:
+        It should not be a pin closure, and it should join the batched
+        confirmation as closed.
+    """
+    # Arrange
+    state, _ = _round(_state(), _finding("B1"))
+
+    # Act
+    state, _ = _control(state, closed=["B1"])
+
+    # Assert
+    control = state["rounds"][-1]
+    assert control["pin_closures"] == []
+    assert [(c["id"], c["how"]) for c in state["to_confirm"]] == [("B1", "closed")]
+
+
+def test_record_round_should_mark_a_control_rounds_removal_at_the_confirmation():
+    """Test a removal made on unchanged code reaches the confirmation labelled.
+
+    Given:
+        Round 1 with a gating blocking defect finding, closed by a control
+        round.
+    When:
+        The next counted round holds nothing open.
+    Then:
+        The to_confirm entry should be marked control, and the confirm item
+        should name its source as a control round removal.
+    """
+    # Arrange
+    state, _ = _round(_state(), _finding("B1"))
+    state, _ = _control(state, closed=["B1"])
+
+    # Act
+    state, verdict = _round(state)
+
+    # Assert
+    assert [(c["id"], c.get("control")) for c in state["to_confirm"]] == [("B1", True)]
+    assert [(c["id"], c["source"]) for c in verdict.confirm] == [("B1", "removal, control round")]
+
+
+@settings(max_examples=40, deadline=None)
+@given(before=st.integers(1, 4), after=st.integers(0, 4))
+def test_record_round_should_number_the_counted_rounds_whatever_follows_the_control(before, after):
+    """Test the control round never shifts the loop numbering.
+
+    Given:
+        Any number of counted rounds before and after one control round,
+        each carrying B1, with every cap out of reach.
+    When:
+        The rounds are recorded.
+    Then:
+        Each counted round's loop_round should be its position among the
+        counted rounds, the control round should keep the loop round it
+        follows and return control, and loop_round should count the counted
+        rounds.
+    """
+    # Arrange
+    caps = _caps(**{"max-rounds": 99, "max-attempts-per-finding": 99, "stall-rounds": 99})
+    state = _state(caps=caps)
+    for _ in range(before):
+        state, _ = _round(state, _B1)
+
+    # Act
+    state, control = _control(state, _B1)
+    for _ in range(after):
+        state, _ = _round(state, _B1)
+
+    # Assert
+    assert control.verdict == "control"
+    assert [r["loop_round"] for r in iterate.loop_rounds(state)] == list(range(1, before + after + 1))
+    assert iterate.find_control_round(state)["loop_round"] == before
+    assert iterate.loop_round(state) == before + after
+
+
+def test_tier_basis_counts_should_count_every_tier_and_basis():
+    """Test a tier × basis grid lists every cell, counted.
+
+    Given:
+        Two blocking defects and an advisory with no recorded basis.
+    When:
+        tier_basis_counts is called.
+    Then:
+        Every tier should list every basis plus unrecorded, with those counts
+        and zero elsewhere.
+    """
+    # Arrange
+    entries = [
+        {"severity": "blocking", "basis": "defect"},
+        {"severity": "blocking", "basis": "defect"},
+        {"severity": "advisory", "basis": "unrecorded"},
+    ]
+
+    # Act
+    counts = iterate.tier_basis_counts(entries)
+
+    # Assert
+    assert set(counts) == set(pr_state.SEVERITIES)
+    for row in counts.values():
+        assert set(row) == {*pr_state.BASES, "unrecorded"}
+    assert counts["blocking"]["defect"] == 2
+    assert counts["advisory"]["unrecorded"] == 1
+    assert sum(n for row in counts.values() for n in row.values()) == 3
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    entries=st.lists(
+        st.fixed_dictionaries(
+            {
+                "severity": st.sampled_from(pr_state.SEVERITIES),
+                "basis": st.sampled_from((*pr_state.BASES, "unrecorded")),
+            }
+        ),
+        max_size=12,
+    )
+)
+def test_tier_basis_counts_should_count_each_entry_once(entries):
+    """Test the grid partitions the entries.
+
+    Given:
+        Any list of entries with a tier and a basis.
+    When:
+        tier_basis_counts is called.
+    Then:
+        The cells should sum to the number of entries, each cell counting its
+        own entries.
+    """
+    # Act
+    counts = iterate.tier_basis_counts(entries)
+
+    # Assert
+    assert sum(n for row in counts.values() for n in row.values()) == len(entries)
+    for entry in entries:
+        expected = sum(1 for e in entries if e == entry)
+        assert counts[entry["severity"]][entry["basis"]] == expected
+
+
+def test_composition_should_read_the_reviewers_and_roles(tmp_path):
+    """Test a round's composition is read from its Composition line.
+
+    Given:
+        A round document run with 3 reviewers per role across two roles.
+    When:
+        composition is called with its path.
+    Then:
+        It should return 3 and both roles.
+    """
+    # Arrange
+    document = _composed(tmp_path, round=1, reviewers=3, roles=("python", "docs"))
+
+    # Act
+    reviewers, roles = iterate.composition(document.path)
+
+    # Assert
+    assert reviewers == 3
+    assert roles == ["python", "docs"]
+
+
+def test_composition_should_return_nothing_for_an_unreadable_document(tmp_path):
+    """Test a document that cannot be read has no composition.
+
+    Given:
+        A path with no file.
+    When:
+        composition is called.
+    Then:
+        It should return (None, []).
+    """
+    # Act & assert
+    assert iterate.composition(str(tmp_path / "missing.md")) == (None, [])
+
+
+def _measured(tmp_path, carried=(), **caps):
+    """Return a run whose control round closed B1, rejected A1, re-tiered B3 and raised a latent judgement advisory.
+
+    ``carried`` findings are open, unchanged, in round 1 and the control round.
+    """
+    round_1 = _composed(
+        tmp_path,
+        _finding("B1"),
+        _finding("A1", "advisory", basis="criterion"),
+        _finding("B3", basis="rule"),
+        _finding("B4", basis="criterion"),
+        _finding("B7", basis="criterion"),
+        *carried,
+        round=1,
+    )
+    state, _ = iterate.record_round(_state(caps=_caps(**caps)), round_1, head=_HEAD, now=T0)
+    control = _composed(
+        tmp_path,
+        _finding("B3", "advisory", basis="rule"),
+        _finding("B7", basis="criterion"),
+        _attributed("A9", "latent", severity="advisory", basis="judgement"),
+        *carried,
+        round=2,
+        closed=["B1"],
+        rejected=["A1"],
+        pending=[("B4", "close")],
+        dispositions={
+            "B1": {"disposition": "close", "agreement": "split", "applied": "—"},
+            "A1": {"disposition": "reject", "agreement": "majority", "applied": "—"},
+            "B3": {"disposition": "carry", "agreement": "unanimous", "applied": "—"},
+            "B7": {"disposition": "carry", "agreement": "unanimous", "applied": "—"},
+        },
+    )
+    state, verdict = iterate.record_round(state, control, head=_HEAD, control=True, now=T0)
+    return state, verdict
+
+
+@pytest.mark.parametrize(
+    ("summary", "disposition"),
+    [
+        ({"open": {}, "closed": ["X1"], "rejected": [], "pending": []}, "close"),
+        ({"open": {}, "closed": [], "rejected": ["X1"], "pending": []}, "reject"),
+        (
+            {"open": {"X1": {"severity": "advisory", "basis": "defect"}}, "closed": [], "rejected": [], "pending": []},
+            "re-tier",
+        ),
+        (
+            {
+                "open": {"X1": {"severity": "blocking", "basis": "defect"}},
+                "closed": [],
+                "rejected": [],
+                "pending": [{"id": "X1", "kind": "re-tier"}],
+            },
+            "re-tier",
+        ),
+    ],
+    ids=["close", "reject", "re-tier-by-severity", "re-tier-by-pending-kind"],
+)
+def test_noise_floor_should_count_each_flip_under_its_disposition(tmp_path, summary, disposition):
+    """Test each kind of flip is counted under its disposition.
+
+    Given:
+        A previous round holding one blocking defect, and a control round's
+        summary that closed, rejected or re-tiered it (by a severity change or
+        by a pending re-tier) and raised nothing new.
+    When:
+        noise_floor is called directly.
+    Then:
+        It should count exactly one flip, under that disposition at the
+        finding's previous tier × basis, no new finding, and the document's
+        composition.
+    """
+    # Arrange
+    previous = {"open": {"X1": {"severity": "blocking", "basis": "defect"}}}
+    document = _composed(tmp_path, round=2)
+
+    # Act
+    floor = iterate.noise_floor(previous, {**summary, "new": []}, document)
+
+    # Assert
+    assert floor["flipped"][disposition]["blocking"]["defect"] == 1
+    assert sum(n for g in floor["flipped"].values() for row in g.values() for n in row.values()) == 1
+    assert sum(n for row in floor["new"].values() for n in row.values()) == 0
+    assert (floor["reviewers_per_role"], floor["roles"]) == (2, ["general-purpose"])
+
+
+def test_record_round_should_record_the_control_rounds_noise_floor(tmp_path):
+    """Test the control round's noise floor.
+
+    Given:
+        A round 1 and a control round that closed a blocking defect, rejected
+        an advisory criterion finding, re-tiered a blocking rule finding to
+        advisory, put a blocking criterion close in the pending ledger and
+        raised a latent advisory judgement finding, with a split and a
+        majority disposition, at 2 reviewers per role.
+    When:
+        The control round is recorded.
+    Then:
+        Its summary's noise_floor should count the new finding and each flip
+        by tier × basis under its disposition, count two disagreements, and
+        record the composition.
+    """
+    # Act
+    state, _ = _measured(tmp_path)
+
+    # Assert
+    floor = state["rounds"][-1]["noise_floor"]
+    assert floor["new"]["advisory"]["judgement"] == 1
+    assert sum(n for row in floor["new"].values() for n in row.values()) == 1
+    assert floor["flipped"]["close"]["blocking"]["defect"] == 1
+    assert floor["flipped"]["close"]["blocking"]["criterion"] == 1
+    assert floor["flipped"]["reject"]["advisory"]["criterion"] == 1
+    assert floor["flipped"]["re-tier"]["blocking"]["rule"] == 1
+    assert {d: sum(n for row in g.values() for n in row.values()) for d, g in floor["flipped"].items()} == {
+        "close": 2,
+        "reject": 1,
+        "re-tier": 1,
+    }
+    assert floor["disagreement"] == 2
+    assert (floor["reviewers_per_role"], floor["roles"]) == (2, ["general-purpose"])
+
+
+def test_comparable_floor_should_return_the_floor_only_for_the_same_composition(tmp_path):
+    """Test a floor is compared only with rounds run the same way.
+
+    Given:
+        A run with a control round at 2 reviewers per role across
+        general-purpose.
+    When:
+        comparable_floor is called for a round of that composition, one with
+        another reviewer count and one with another role.
+    Then:
+        It should return the floor for the first and None for the others.
+    """
+    # Arrange
+    state, _ = _measured(tmp_path)
+    same = _composed(tmp_path, round=3)
+    more = _composed(tmp_path, round=3, reviewers=3)
+    other = _composed(tmp_path, round=3, roles=("python",))
+
+    # Act & assert
+    assert iterate.comparable_floor(state, same.path) == state["rounds"][1]["noise_floor"]
+    assert iterate.comparable_floor(state, more.path) is None
+    assert iterate.comparable_floor(state, other.path) is None
+
+
+def test_comparable_floor_should_return_none_without_a_measured_floor(tmp_path):
+    """Test a run without a control round, or whose control's composition is unreadable, compares with nothing.
+
+    Given:
+        A run with no control round, and one whose control document has no
+        file.
+    When:
+        comparable_floor is called.
+    Then:
+        It should return None for both.
+    """
+    # Arrange
+    document = _composed(tmp_path, round=2)
+    unmeasured, _ = _control(_first(), _B1)
+
+    # Act & assert
+    assert iterate.comparable_floor(_first(), document.path) is None
+    assert iterate.comparable_floor(unmeasured, document.path) is None
+
+
+def _floor(**cells):
+    grid = iterate.tier_basis_counts([])
+    for key, n in cells.items():
+        tier, basis = key.split("_")
+        grid[tier][basis] = n
+    return {"new": grid}
+
+
+@pytest.mark.parametrize(
+    ("floor", "latents", "expected"),
+    [
+        (None, [{"severity": "advisory", "basis": "rule"}], None),
+        (_floor(advisory_rule=1), [], None),
+        (_floor(advisory_rule=1), [{"severity": "advisory", "basis": "rule"}], iterate.WITHIN_NOISE),
+        (_floor(advisory_rule=1), [{"severity": "advisory", "basis": "rule"}] * 2, iterate.ABOVE_NOISE),
+        (_floor(advisory_rule=1), [{"severity": "blocking", "basis": "rule"}], iterate.ABOVE_NOISE),
+    ],
+    ids=["no-floor", "no-latents", "at-floor", "above-a-cell", "another-cell"],
+)
+def test_noise_mark_should_mark_new_latents_against_the_floor(floor, latents, expected):
+    """Test a round's new latents are within noise only when no cell exceeds the floor.
+
+    Given:
+        No floor, no latents, latents at the floor, above it in its cell, or
+        in a cell the floor holds none of.
+    When:
+        noise_mark is called.
+    Then:
+        It should say nothing, within noise or above noise accordingly.
+    """
+    # Act & assert
+    assert iterate.noise_mark(floor, latents) == expected
+
+
+_CELL = st.fixed_dictionaries(
+    {"severity": st.sampled_from(pr_state.SEVERITIES), "basis": st.sampled_from(pr_state.BASES)}
+)
+
+
+@settings(max_examples=80, deadline=None)
+@given(floor_entries=st.lists(_CELL, max_size=8), latents=st.lists(_CELL, min_size=1, max_size=8))
+def test_noise_mark_should_be_within_noise_exactly_when_no_cell_exceeds_the_floor(floor_entries, latents):
+    """Test the noise mark's invariant.
+
+    Given:
+        Any floor of new findings and any non-empty list of new latents.
+    When:
+        noise_mark is called.
+    Then:
+        It should be within noise exactly when, tier × basis, the latents
+        number no more than the floor's, and above noise otherwise.
+    """
+    # Arrange
+    floor = {"new": iterate.tier_basis_counts(floor_entries)}
+    counts = iterate.tier_basis_counts(latents)
+    within = all(
+        n <= floor["new"][tier][basis] for tier, row in counts.items() for basis, n in row.items()
+    )
+
+    # Act
+    mark = iterate.noise_mark(floor, latents)
+
+    # Assert
+    assert mark == (iterate.WITHIN_NOISE if within else iterate.ABOVE_NOISE)
+
+
+def test_latent_release_round_should_default_to_the_cap():
+    """Test the release starts at the configured cap without a control round.
+
+    Given:
+        A run with the default caps and one with latent-release-from-round 5.
+    When:
+        latent_release_round is called.
+    Then:
+        It should return 3 and 5.
+    """
+    # Act & assert
+    assert iterate.latent_release_round(_first(), _ROUND_2) == 3
+    assert iterate.latent_release_round(_first(**{"latent-release-from-round": 5}), _ROUND_2) == 5
+
+
+def test_latent_release_round_should_fall_back_to_3_for_a_run_without_the_key():
+    """Test a run gated before the key existed keeps the old constant.
+
+    Given:
+        A run whose caps carry no latent-release-from-round.
+    When:
+        latent_release_round is called.
+    Then:
+        It should return 3.
+    """
+    # Arrange
+    state = _first()
+    del state["caps"]["latent-release-from-round"]
+
+    # Act & assert
+    assert iterate.latent_release_round(state, _ROUND_2) == iterate.DEFAULT_LATENT_RELEASE_FROM_ROUND == 3
+
+
+def test_latent_release_round_should_move_to_the_round_after_a_noisy_control(tmp_path):
+    """Test measured noise brings the release forward.
+
+    Given:
+        A control round after round 1 that raised a new judgement finding.
+    When:
+        latent_release_round is called.
+    Then:
+        It should return 2, the loop round after the control.
+    """
+    # Arrange
+    state, _ = _measured(tmp_path)
+
+    # Act & assert
+    assert iterate.latent_release_round(state, _composed(tmp_path, round=3).path) == 2
+
+
+def test_latent_release_round_should_keep_the_cap_for_a_round_of_another_composition(tmp_path):
+    """Test the release, like every calibration, applies only against a floor of the same composition.
+
+    Given:
+        A control round after round 1, at 2 reviewers per role across
+        general-purpose, that raised a new judgement finding.
+    When:
+        latent_release_round is called for a round with another reviewer
+        count and for one with another role.
+    Then:
+        It should return the cap, 3, for both.
+    """
+    # Arrange
+    state, _ = _measured(tmp_path)
+    more = _composed(tmp_path, round=3, reviewers=3)
+    other = _composed(tmp_path, round=3, roles=("python",))
+
+    # Act & assert
+    assert iterate.latent_release_round(state, more.path) == 3
+    assert iterate.latent_release_round(state, other.path) == 3
+
+
+def _composition_file(root, reviewers, roles):
+    path = Path(root) / "review-1.3.md"
+    names = ", ".join(f"`{r}`" for r in roles)
+    path.write_text(f"# Review\n\nComposition: `{reviewers}` reviewer(s) per role across role(s) {names}.\n")
+    return str(path)
+
+
+@settings(max_examples=60, deadline=None)
+@given(cap=st.integers(1, 8), before=st.integers(1, 6))
+def test_latent_release_round_should_never_raise_the_cap(cap, before):
+    """Test the control can only bring the release forward.
+
+    Given:
+        Any latent-release-from-round cap, and a control round following any
+        number of counted rounds whose floor holds a new judgement finding,
+        compared with a round of the same composition.
+    When:
+        latent_release_round is called.
+    Then:
+        It should be at least 1 and at most the cap.
+    """
+    # Arrange
+    floor = {
+        "new": {"advisory": {"judgement": 1}},
+        "reviewers_per_role": 2,
+        "roles": ["general-purpose"],
+    }
+    rounds = [{"loop_round": n} for n in range(1, before + 1)]
+    state = {
+        "caps": {"latent-release-from-round": cap},
+        "rounds": [*rounds, {"control": True, "loop_round": before, "noise_floor": floor}],
+    }
+    with tempfile.TemporaryDirectory() as root:
+        path = _composition_file(root, 2, ["general-purpose"])
+
+        # Act
+        release = iterate.latent_release_round(state, path)
+
+    # Assert
+    assert 1 <= release <= cap
+
+
+_STEMS = st.from_regex(r"[a-z][a-z0-9-]{0,15}", fullmatch=True)
+
+
+@settings(max_examples=60, deadline=None)
+@given(reviewers=st.integers(1, 99), roles=st.lists(_STEMS, min_size=1, max_size=4, unique=True))
+def test_composition_should_read_back_any_composition_line_it_was_written_with(reviewers, roles):
+    """Test a Composition line round-trips through composition.
+
+    Given:
+        Any reviewers-per-role count and any list of distinct role stems,
+        written as a round document's Composition line.
+    When:
+        composition is called with the document's path.
+    Then:
+        It should return that count and those roles, in order.
+    """
+    # Arrange
+    with tempfile.TemporaryDirectory() as root:
+        path = _composition_file(root, reviewers, roles)
+
+        # Act
+        result = iterate.composition(path)
+
+    # Assert
+    assert result == (reviewers, roles)
+
+
+def test_latent_release_round_should_keep_the_cap_when_the_control_raised_only_defects_and_criteria(tmp_path):
+    """Test only measured noise of a releasable basis moves the release.
+
+    Given:
+        A control round after round 1 whose only new findings are a latent
+        defect and a latent criterion finding.
+    When:
+        latent_release_round is called.
+    Then:
+        It should return the cap, 3.
+    """
+    # Arrange
+    round_1 = _composed(tmp_path, _B1, round=1)
+    state, _ = iterate.record_round(_state(), round_1, head=_HEAD, now=T0)
+    control = _composed(
+        tmp_path,
+        _B1,
+        _attributed("B8", "latent", basis="defect"),
+        _attributed("A8", "latent", severity="advisory", basis="criterion"),
+        round=2,
+    )
+    state, _ = iterate.record_round(state, control, head=_HEAD, control=True, now=T0)
+
+    # Act & assert
+    assert iterate.latent_release_round(state, _composed(tmp_path, round=3).path) == 3
+
+
+def test_record_round_should_release_a_latent_judgement_finding_in_the_round_after_a_noisy_control(tmp_path):
+    """Test the release applies from the loop round after a control that measured such noise.
+
+    Given:
+        A control round after round 1 that raised a new latent judgement
+        finding.
+    When:
+        Round 2 raises a new latent rule finding.
+    Then:
+        Round 2 should release it — not gating, reported as debt — though
+        the default cap is round 3.
+    """
+    # Arrange
+    state, _ = _measured(tmp_path, **{"max-attempts-per-finding": 9})
+    second = _composed(
+        tmp_path,
+        _finding("B3", "advisory", basis="rule"),
+        _finding("B7", basis="criterion"),
+        _attributed("A9", "latent", severity="advisory", basis="judgement"),
+        _attributed("B6", "latent", basis="rule"),
+        round=3,
+    )
+
+    # Act
+    state, verdict = iterate.record_round(state, second, head="b" * 40, now=T0)
+
+    # Assert
+    assert "B6" in state["rounds"][-1]["released"]
+    assert "B6" not in verdict.gating and "B6" in verdict.debt
+
+
+def test_record_round_should_not_release_early_in_a_round_of_another_composition(tmp_path):
+    """Test a noisy control does not bring the release forward for a round run another way.
+
+    Given:
+        A control round after round 1, at 2 reviewers per role, that raised
+        a new latent judgement finding.
+    When:
+        Round 2, at 3 reviewers per role, raises a new latent rule finding.
+    Then:
+        Round 2 should not release it: it gates, since the default cap is
+        round 3.
+    """
+    # Arrange
+    state, _ = _measured(tmp_path, **{"max-attempts-per-finding": 9})
+    second = _composed(
+        tmp_path,
+        _finding("B3", "advisory", basis="rule"),
+        _finding("B7", basis="criterion"),
+        _attributed("A9", "latent", severity="advisory", basis="judgement"),
+        _attributed("B6", "latent", basis="rule"),
+        round=3,
+        reviewers=3,
+    )
+
+    # Act
+    state, verdict = iterate.record_round(state, second, head="b" * 40, now=T0)
+
+    # Assert
+    assert "B6" not in state["rounds"][-1]["released"]
+    assert "B6" in verdict.gating
+
+
+def test_record_round_should_release_from_the_configured_round():
+    """Test latent-release-from-round replaces the literal round 3.
+
+    Given:
+        latent-release-from-round 2 and round 1 with B1.
+    When:
+        Round 2 raises a new latent rule finding.
+    Then:
+        It should be released.
+    """
+    # Arrange
+    state = _first(**{"latent-release-from-round": 2})
+
+    # Act
+    state, verdict = _round(state, _B1, _attributed("B5", "latent", basis="rule"))
+
+    # Assert
+    assert state["rounds"][-1]["released"] == ["B5"]
+    assert "B5" not in verdict.gating
+
+
+def _stalled(tmp_path, *, closed, roles=("general-purpose",)):
+    """Record round 2 after a control round whose floor holds two close flips; return its verdict."""
+    carried = [_finding("D1"), *(_finding(i, basis="criterion") for i in ("C1", "C2", "C3"))]
+    state, _ = _measured(tmp_path, carried, **{"stall-rounds": 1, "max-attempts-per-finding": 9})
+    second = _composed(
+        tmp_path,
+        _finding("B7", basis="criterion"),
+        *[f for f in carried if f.id not in closed],
+        round=3,
+        roles=roles,
+        closed=list(closed),
+    )
+    _, verdict = iterate.record_round(state, second, head="b" * 40, now=T0)
+    return verdict
+
+
+_STALL_DETAIL = "no closure above the noise floor in the last 1 round(s)"
+
+
+@pytest.mark.parametrize(
+    ("closed", "expected", "condition", "detail"),
+    [
+        (["C1"], "stop", "stall-rounds", _STALL_DETAIL),
+        (["C1", "C2"], "stop", "stall-rounds", _STALL_DETAIL),
+        (["C1", "C2", "C3"], "continue", None, ""),
+        (["D1"], "continue", None, ""),
+    ],
+    ids=["one-close", "at-the-floor", "above-the-floor", "pin-close"],
+)
+def test_record_round_should_count_progress_above_the_noise_floor_only(tmp_path, closed, expected, condition, detail):
+    """Test stall-rounds reads closures against the floor's close flips.
+
+    Given:
+        stall-rounds 1 and a control round whose floor holds two close flips,
+        then round 2, of the same composition, closing one, two or three
+        criterion findings, or a defect by its pin.
+    When:
+        Round 2 is recorded.
+    Then:
+        It should stop on stall-rounds while its closures do not exceed the
+        floor's, and continue once they do or when it closed a defect by its
+        pin.
+    """
+    # Act
+    verdict = _stalled(tmp_path, closed=closed)
+
+    # Assert
+    assert (verdict.verdict, verdict.condition, verdict.detail) == (expected, condition, detail)
+
+
+def test_record_round_should_count_any_closure_against_a_floor_of_another_composition(tmp_path):
+    """Test a floor measured another way does not calibrate the stall rule.
+
+    Given:
+        stall-rounds 1, a control round whose floor holds two close flips,
+        and round 2 run across another role closing one criterion finding.
+    When:
+        Round 2 is recorded.
+    Then:
+        It should continue: without a comparable floor any closure is
+        progress.
+    """
+    # Act
+    verdict = _stalled(tmp_path, closed=["C1"], roles=("python",))
+
+    # Assert
+    assert verdict.verdict == "continue"
+
+
+@pytest.mark.parametrize(
+    ("latents", "roles", "expected"),
+    [
+        (1, ("general-purpose",), iterate.WITHIN_NOISE),
+        (2, ("general-purpose",), iterate.ABOVE_NOISE),
+        (1, ("python",), None),
+    ],
+    ids=["within", "above", "other-composition"],
+)
+def test_record_round_should_mark_new_latents_against_the_noise_floor(tmp_path, latents, roles, expected):
+    """Test a round's new latents carry a noise mark against a comparable floor.
+
+    Given:
+        A control round whose floor holds one new advisory judgement finding,
+        then round 2 raising one or two new latent advisory judgement
+        findings, under the same composition or across another role.
+    When:
+        Round 2 is recorded.
+    Then:
+        The verdict and the summary should mark them within noise, above
+        noise, or nothing against another composition.
+    """
+    # Arrange
+    state, _ = _measured(tmp_path, **{"max-attempts-per-finding": 9})
+    new = [_attributed(f"A{20 + i}", "latent", severity="advisory", basis="judgement") for i in range(latents)]
+    second = _composed(tmp_path, _finding("B7", basis="criterion"), *new, round=3, roles=roles)
+
+    # Act
+    state, verdict = iterate.record_round(state, second, head="b" * 40, now=T0)
+
+    # Assert
+    assert verdict.noise == expected
+    assert state["rounds"][-1]["noise"] == expected
+
+
+def test_record_round_should_say_nothing_about_noise_without_a_control_round():
+    """Test a run with no floor marks no round.
+
+    Given:
+        Round 1, then round 2 raising a latent finding, and no control round.
+    When:
+        Round 2 is recorded.
+    Then:
+        Its verdict and summary should carry no noise mark.
+    """
+    # Arrange
+    state = _first()
+
+    # Act
+    state, verdict = _round(state, _B1, _attributed("A2", "latent", severity="advisory", basis="judgement"))
+
+    # Assert
+    assert verdict.latent == ["A2"]
+    assert verdict.noise is None
+    assert state["rounds"][-1]["noise"] is None

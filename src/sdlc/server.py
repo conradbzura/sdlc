@@ -70,10 +70,11 @@ class Refusal(ValueError):
         "one-target", "verify-target", "not-frozen", "no-round",
         "invalid-reviewers", "unregistered", "not-consolidated",
         "already-consolidated", "unknown-token", "unsealed-round",
+        "not-a-control-round",
     })
     # Codes that depend on the review on disk rather than on the call, so a
     # corrected call cannot clear them: the loop escalates them to the user.
-    ESCALATES = frozenset({"verify-target", "unsealed-round"})
+    ESCALATES = frozenset({"verify-target", "unsealed-round", "not-a-control-round"})
     RETRY = "Correct the call and retry once; a second refusal is reported, not retried."
     ESCALATE = (
         "Retrying the same call will not clear this refusal: inside sdlc_iterate, "
@@ -1516,6 +1517,16 @@ def _issue_criteria(issue_number: int) -> str | None:
     return iterate_state.extract_criteria(body)
 
 
+def _control_round_state(state: dict) -> str:
+    """Render the run's control round: approved or not, and recorded, due or not due."""
+    approved = "approved" if state["budget"].get("control-round") else "not approved"
+    if iterate_state.find_control_round(state):
+        return f"{approved}, recorded"
+    if approved == "not approved":
+        return approved
+    return f"{approved}, {'due' if iterate_state.control_due(state) else 'not due'}"
+
+
 def _render_state(state: dict) -> str:
     """Render the parts of a run's state the loop reads at a resume.
 
@@ -1536,8 +1547,10 @@ def _render_state(state: dict) -> str:
         f"{', uncapped by explicit yes' if budget.get('uncapped') else ''}; "
         f"elapsed {iterate_state.elapsed_seconds(state)}s",
         f"Caps: {json.dumps(state['caps'], sort_keys=True)}",
+        f"Control round: {_control_round_state(state)}",
         f"Frozen: {'yes, at ' + state['frozen']['rev'] if state['frozen'] else 'not yet (round 1 freezes)'}",
-        f"Rounds: {len(rounds)}",
+        f"Rounds: {iterate_state.loop_round(state)}"
+        f"{' (and the control round)' if iterate_state.find_control_round(state) else ''}",
     ]
     if last is not None:
         lines.append(
@@ -1669,7 +1682,7 @@ def _record_commits(issue_number: int, state: dict, shas: list[str]) -> str:
         except ValueError:
             continue
         if commit is not None:
-            recorded = ledger.record_commit(recorded, **commit, round=len(state["rounds"]))
+            recorded = ledger.record_commit(recorded, **commit, round=iterate_state.loop_round(state))
     if recorded != before:
         try:
             ledger.update_recorded(path, recorded)
@@ -1755,8 +1768,9 @@ async def sdlc_iterate_gate(
     tokens: int | None = None,
     uncapped: bool = False,
     token_counts: bool | None = None,
+    control_round: bool | None = None,
 ) -> str:
-    """Record the iterate run's up-front gate: approved files, budget, push policy.
+    """Record the iterate run's up-front gate: approved files, budget, push policy, control round.
 
     Only from the iterate skill's step 2, after the user approves; at a
     resume, only to record a change the user approved.
@@ -1773,6 +1787,7 @@ async def sdlc_iterate_gate(
                 tokens=tokens,
                 uncapped=uncapped,
                 token_counts=token_counts,
+                control_round=control_round,
                 root=Path.cwd(),
             )
         elif approved_files is None:
@@ -1798,6 +1813,9 @@ async def sdlc_iterate_gate(
                 ),
                 uncapped=uncapped,
                 token_counts=bool(token_counts),
+                control_round=(
+                    caps["control-round"] if control_round is None else control_round
+                ),
                 root=Path.cwd(),
             )
     except Refusal:
@@ -1908,18 +1926,32 @@ _NEXT_STEP = {
         'under each-round), then sdlc_iterate_record(event="finish", condition="clean")'
     ),
     "stop": "step 10: the run is escalated; write the summary and stop",
+    "control": (
+        "step 7: remediate the Gating: line (none: go straight to its review, item 4), "
+        "then sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True) and this tool again"
+    ),
 }
+# Not a verdict: the step a `continue` leads to when the control round is due.
+_CONTROL_DUE_STEP = (
+    "step 6: the approved control round — sdlc_review(pr_number=<PR>, verify=<review #>, "
+    "iterate=True) over this HEAD, unchanged, with the same roles and reviewers per role, "
+    "then this tool with control=True"
+)
 
 
 @_tool("Fold a review round into the run", idempotent=True, gh=True)
 async def sdlc_iterate_round(
-    issue_number: int, review_document: str, tokens_used: int | None = None
+    issue_number: int,
+    review_document: str,
+    tokens_used: int | None = None,
+    control: bool = False,
 ) -> str:
     """Fold a written review round into the iterate run and return the verdict.
 
-    Only from the iterate skill, after every review round, with the round's
-    document path; `tokens_used` when known. The verdict names the next step.
-    Refused as `not-a-round-document`, `not-frozen` or `unsealed-round`.
+    Only from the iterate skill, after every review round, with its document
+    path; `tokens_used` when known; `control=True` for the control round.
+    The verdict names the next step. Refused as `not-a-round-document`,
+    `not-frozen`, `unsealed-round` or `not-a-control-round`.
     """
     path = iterate_state.state_path(issue_number)
     iteration = pr_state.iteration_of(review_document)
@@ -1937,6 +1969,38 @@ async def sdlc_iterate_round(
         repeat = bool(state["rounds"]) and state["rounds"][-1]["document"] == document.path
         if state["rounds"] and state["frozen"] is None and not repeat:
             raise _not_frozen(issue_number, "sdlc_iterate_round again")
+        if control and not repeat:
+            reasons = iterate_state.check_control(state, review_document)
+            if reasons:
+                raise Refusal(
+                    "not-a-control-round",
+                    f"{review_document}: " + "; ".join(reasons),
+                    "Step 6 (control round): the control round reviews the previous "
+                    "round's HEAD unchanged — the same head, a clean tree, no "
+                    "remediation commit since — and a run has one.",
+                    "stop and tell the user: this round cannot be the control round; "
+                    "they may turn the control round off at the gate "
+                    f"(sdlc_iterate_gate({issue_number}, control_round=False)) and record it as a "
+                    "counted round",
+                )
+        if (
+            not control
+            and not repeat
+            and iterate_state.control_due(state)
+            and not iterate_state.check_control(state, review_document)
+        ):
+            # `invalid-arguments`, not the escalating `not-a-control-round`:
+            # the round on disk is a valid control round and the corrected
+            # call clears the refusal.
+            raise Refusal(
+                "invalid-arguments",
+                f"control: {review_document} repeats the previous round's HEAD unchanged "
+                "while the approved control round is due, and control=True was not passed",
+                "Step 6 (control round): a round over loop round 1's code, unchanged, is "
+                "the control round; recording it as a counted round would charge attempts "
+                "no remediation earned and cannot be undone.",
+                f"sdlc_iterate_round({issue_number}, \"{review_document}\", control=True)",
+            )
         commit_note = ""
         if unchecked := iterate_state.unchecked_commits(Path.cwd(), state):
             state, sha, violations = iterate_state.check_unchecked(
@@ -1952,6 +2016,7 @@ async def sdlc_iterate_round(
             document,
             tokens_used=tokens_used,
             head=attribution.round_head(review_document),
+            control=control,
         )
     except dispatch_record.UnsealedRound as exc:
         raise Refusal.unsealed(
@@ -1974,6 +2039,8 @@ async def sdlc_iterate_round(
         )
     else:
         step = _NEXT_STEP[verdict.verdict]
+        if verdict.verdict == "continue" and iterate_state.control_due(state):
+            step = _CONTROL_DUE_STEP
         if verdict.reverts:
             step = step.replace("step 7: ", "step 7: sdlc_iterate_revert for the Revert: lines, then ", 1)
         lines.append(f"{verdict.verdict} — next: {step}")
@@ -1999,13 +2066,45 @@ async def sdlc_iterate_round(
             f"Note: {review_document} is already the last recorded round; the "
             "state is unchanged and this is the verdict recorded for it."
         )
-    if verdict.latent:
+    if state["rounds"][-1].get("control"):
+        lines.append(_render_floor(state["rounds"][-1]))
+        if state["rounds"][-1]["noise_floor"]["reviewers_per_role"] is None:
+            lines.append(
+                "Note: the control round's Composition line cannot be read, so its "
+                "noise floor calibrates no later round: the stall rule, the latent "
+                "release and the noise marks behave as without a control round"
+            )
+    elif verdict.latent:
+        noise = f" — {verdict.noise} (against the control round's floor)" if verdict.noise else ""
         lines.append(
             f"Recall: {', '.join(verdict.latent)} latent — missed by an earlier "
-            "round; a review-quality metric no stop condition reads"
+            f"round; a review-quality metric no stop condition reads{noise}"
         )
     lines.extend(f"Note: {item}" for item in verdict.notes)
     return "\n".join(lines) + note + commit_note
+
+
+def _render_floor(control: dict) -> str:
+    """Render the control round's noise floor as the round tool's `Noise floor:` line."""
+    floor = control["noise_floor"]
+
+    def cells(grid: dict) -> str:
+        found = [f"{tier} {basis} {n}" for tier, row in grid.items() for basis, n in row.items() if n]
+        return ", ".join(found) or "none"
+
+    flipped = "; ".join(f"{d} {cells(grid)}" for d, grid in floor["flipped"].items())
+    if floor["reviewers_per_role"] is None:
+        composed = "composition unreadable: the floor calibrates no later round"
+    else:
+        composed = (
+            f"{floor['reviewers_per_role']} reviewer(s) per role across "
+            f"{', '.join(floor['roles']) or 'no recorded roles'}"
+        )
+    return (
+        f"Noise floor: new {cells(floor['new'])}; flipped {flipped}; "
+        f"disagreement {floor['disagreement']}; {composed} — the control's "
+        "new findings are attributed as usual and gate by the ordinary rules"
+    )
 
 
 @_tool("Record an iterate event", destructive=True)
@@ -2135,7 +2234,10 @@ def _record_ledger_event(
     recorded = ledger.load_recorded(path)
     if event == "hypothesis":
         recorded = ledger.record_hypothesis(
-            recorded, finding=finding, hypothesis=" ".join(hypothesis.split()), round=len(state["rounds"])
+            recorded,
+            finding=finding,
+            hypothesis=" ".join(hypothesis.split()),
+            round=iterate_state.loop_round(state),
         )
     else:
         recorded = ledger.map_squashed(Path.cwd(), recorded, base)
@@ -2171,7 +2273,9 @@ async def sdlc_iterate_origin(issue_number: int, findings: list[dict]) -> str:
         ) from exc
     previous = state["rounds"][-1]["document"] if state["rounds"] else None
     head = attribution.round_head(previous) if previous else None
-    round = len(state["rounds"]) + 1
+    # The round being attributed is the next counted one; a control round,
+    # which is not counted, is attributed as the round after the one it repeats.
+    round = iterate_state.loop_round(state) + 1
     lines = []
     for request in requests:
         step, value, where = attribution.attribute(

@@ -220,7 +220,20 @@ RATIONALE_BUDGET = 43_700
 # Raised to 22,200 (measured 22,128) when step 8 kept the deferrals in the one
 # message and named an open deferral as a cause of confirm, and step 10 named
 # the ledger as the deferrals' source.
-ITERATE_SKILL_BUDGET = 22_200
+#
+# Raised to 23,250 (measured 23,152) for the control round: the gate's
+# offer, step 6's control-round paragraph, the noise-calibrated stall rule,
+# step 10's noise marks and the `not-a-control-round` escalation — iterate-only
+# text, so unfenceable.
+# Raised to 23,900 (measured 23,786) when step 6's verdict map gained the
+# control round's entries, the gate stated the control round's cost, step 1
+# covered resuming into it, and the attribution and refusal wording followed
+# the code — iterate-only text, so unfenceable.
+# Raised to 24,250 (measured 24,116) when the control verdict said to
+# remediate its `Gating:` line, the resume and escalation named the recovery
+# from `not-a-control-round`, step 8 labelled a control round's removals and
+# step 10 reported the recorded noise marks — iterate-only text, so unfenceable.
+ITERATE_SKILL_BUDGET = 24_250
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for

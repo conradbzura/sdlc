@@ -373,7 +373,7 @@ def test_build_should_stamp_the_file_and_every_round(built):
 
     # Assert
     assert stamps == [(ledger.SCHEMA_VERSION, ledger.producer())] * 3
-    assert ledger.SCHEMA_VERSION == 3
+    assert ledger.SCHEMA_VERSION == 4
 
 
 def test_build_should_record_the_baseline_and_flag_an_under_powered_one(built):
@@ -889,7 +889,7 @@ def test_update_recorded_should_create_a_stamped_ledger_or_replace_the_section(t
     replaced = json.loads(path.read_text())
 
     # Assert
-    assert created["schema"] == 3 and created["producer"] == ledger.producer()
+    assert created["schema"] == 4 and created["producer"] == ledger.producer()
     assert created["recorded"] == _recorded()
     assert replaced["rounds"] == ["kept"] and replaced["recorded"] == ledger.empty_recorded()
 
@@ -1202,3 +1202,124 @@ def test_build_should_keep_a_regression_origin_deferral_in_the_origin_lists(tmp_
     assert second["deferred"] == ["B2"]
     assert [r["id"] for r in second["regressions"]] == ["B2"]
     assert second["unassigned_natures"] == ["B2"]
+
+
+# ---------------------------------------------------------------------------
+# The control round and the noise floor
+# ---------------------------------------------------------------------------
+
+
+_FLOOR = {
+    "new": {"advisory": {"judgement": 1}},
+    "flipped": {"close": {"blocking": {"defect": 1}}, "reject": {}, "re-tier": {}},
+    "disagreement": 1,
+    "reviewers_per_role": 1,
+    "roles": ["general-purpose"],
+}
+
+
+@pytest.fixture
+def controlled(tmp_path):
+    """The ledger of a review whose round 1 was followed by a control round over the same head, then round 2."""
+    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory.mkdir(parents=True)
+    paths = []
+    for name, text, head in (
+        ("review-1.md", _ROUND_1, "a" * 40),
+        ("review-1.2.md", _ROUND_1, "a" * 40),
+        ("review-1.3.md", _ROUND_2, "b" * 40),
+    ):
+        (directory / name).write_text(text)
+        (directory / name.replace(".md", ".meta.json")).write_text(json.dumps({"head": head}))
+        paths.append(str(directory / name))
+    state = _state(paths)
+    state["reverts"].append(dict(state["reverts"][0], round=1))
+    state["rounds"] = [
+        dict(state["rounds"][0], control=False, noise=None),
+        {"document": paths[1], "round": 2, "loop_round": 1, "control": True, "noise_floor": _FLOOR,
+         "noise": None, "elapsed": 90, "tokens_used": None, "verdict": {"verdict": "control"}},
+        dict(state["rounds"][1], document=paths[2], round=3, control=False, noise="within noise"),
+    ]
+    return ledger.build(state, issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="s.json")
+
+
+def test_build_should_record_the_noise_floor_of_a_control_round(controlled):
+    """Test the ledger carries the control round's noise floor at the top.
+
+    Given:
+        A review whose round 1 is followed by a control round at the same
+        head with a measured floor.
+    When:
+        The ledger is built.
+    Then:
+        noise_floor should hold the floor's measurements plus the control
+        round's document and head.
+    """
+    # Act
+    floor = controlled["noise_floor"]
+
+    # Assert
+    assert floor == {
+        **_FLOOR,
+        "document": controlled["rounds"][1]["document"],
+        "head": "a" * 40,
+    }
+
+
+def test_build_should_mark_the_control_round_and_record_no_commits_attempts_or_reverts(controlled):
+    """Test the control round is listed, marked, and answers no remediation.
+
+    Given:
+        A control round at loop round 1, with a recorded commit and a revert
+        of loop round 1.
+    When:
+        The ledger is built.
+    Then:
+        Only the control round should be marked control, keep loop round 1,
+        and list no remediation commits, attempts or reverts, while round 1
+        keeps its revert and round 2 its commits.
+    """
+    # Act
+    first, control, second = controlled["rounds"]
+
+    # Assert
+    assert [r["control"] for r in controlled["rounds"]] == [False, True, False]
+    assert [r["loop_round"] for r in controlled["rounds"]] == [1, 1, 2]
+    assert control["remediation_commits"] == [] and control["attempts"] == [] and control["reverts"] == []
+    assert len(first["reverts"]) == 1
+    assert second["remediation_commits"] and second["attempts"]
+
+
+def test_build_should_mark_a_later_rounds_noise_against_the_control_round(controlled):
+    """Test the ledger carries each round's recorded noise mark.
+
+    Given:
+        A control round followed by round 2, whose new latents were marked
+        within noise.
+    When:
+        The ledger is built.
+    Then:
+        The control round should carry no noise mark and round 2 its
+        within noise mark.
+    """
+    # Act
+    _, control, second = controlled["rounds"]
+
+    # Assert
+    assert (control["noise"], second["noise"]) == (None, "within noise")
+
+
+def test_build_should_record_no_noise_floor_without_a_control_round(built):
+    """Test a run without a control round builds as before.
+
+    Given:
+        A review of two counted rounds and no control round.
+    When:
+        The ledger is built.
+    Then:
+        It should have no noise_floor key, and every round should be marked
+        not control with no noise mark.
+    """
+    # Act & assert
+    assert "noise_floor" not in built
+    assert [(r["control"], r["noise"]) for r in built["rounds"]] == [(False, None), (False, None)]

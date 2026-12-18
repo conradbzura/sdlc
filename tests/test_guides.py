@@ -1615,8 +1615,8 @@ def test_load_package_default_should_ship_the_iterate_defaults():
         load_package_default is called.
     Then:
         It should carry the iterate section the issue specifies, plus
-        max-stage-attempts and churn-share, and validate against the
-        iterate schema.
+        max-stage-attempts, churn-share, latent-release-from-round and
+        control-round, and validate against the iterate schema.
     """
     # Act
     section = load_package_default()["iterate"]
@@ -1632,6 +1632,8 @@ def test_load_package_default_should_ship_the_iterate_defaults():
         "churn-share": 0.5,
         "max-remediation-lines": 200,
         "max-stage-attempts": 3,
+        "latent-release-from-round": 3,
+        "control-round": False,
         "budget": {"wall-clock": "2h", "tokens": None},
         "push": "never",
     }
@@ -1659,6 +1661,8 @@ def test_load_user_config_should_accept_an_iterate_section(tmp_path, mocker):
         "churn-share": 1,
         "max-remediation-lines": 50,
         "max-stage-attempts": 2,
+        "latent-release-from-round": 2,
+        "control-round": True,
         "budget": {"wall-clock": "30m", "tokens": 100_000},
         "push": "each-round",
     }
@@ -1686,6 +1690,12 @@ def test_load_user_config_should_accept_an_iterate_section(tmp_path, mocker):
         ({"churn-share": True}, "'iterate.churn-share' must be a number greater than 0 and at most 1"),
         ({"churn-share": "half"}, "'iterate.churn-share' must be a number greater than 0 and at most 1"),
         ({"push": "always"}, "'iterate.push' must be one of"),
+        ({"control-round": "yes"}, "'iterate.control-round' must be true or false"),
+        ({"control-round": 1}, "'iterate.control-round' must be true or false"),
+        ({"control-round": None}, "'iterate.control-round' must be true or false"),
+        ({"latent-release-from-round": 0}, "'iterate.latent-release-from-round' must be a positive integer"),
+        ({"latent-release-from-round": True}, "'iterate.latent-release-from-round' must be a positive integer"),
+        ({"control-rounds": True}, "unknown keys: \\['control-rounds'\\]"),
         ({"budget": "2h"}, "'iterate.budget' must be an object"),
         ({"budget": {"time": "2h"}}, "'iterate.budget' has unknown keys"),
         ({"budget": {"wall-clock": "soon"}}, "iterate.budget.wall-clock"),
@@ -1845,12 +1855,37 @@ def test_merge_configs_should_merge_the_budget_one_level_down():
     assert default["iterate"]["budget"] == {"wall-clock": "2h", "tokens": None}
 
 
+def test_merge_configs_should_merge_the_control_round_keys_key_by_key():
+    """Test the control-round keys merge like the other iterate keys.
+
+    Given:
+        The package default and a user config turning control-round on.
+    When:
+        merge_configs is called.
+    Then:
+        It should take control-round from the user and keep the default
+        latent-release-from-round of 3.
+    """
+    # Arrange
+    default = load_package_default()
+
+    # Act
+    merged = merge_configs(default, {"iterate": {"control-round": True}})
+
+    # Assert
+    assert merged["iterate"]["control-round"] is True
+    assert merged["iterate"]["latent-release-from-round"] == 3
+    assert default["iterate"]["control-round"] is False
+
+
 _ITERATE_USER_SECTIONS = st.fixed_dictionaries(
     {},
     optional={
         "max-rounds": st.integers(min_value=1, max_value=50),
         "stall-rounds": st.integers(min_value=1, max_value=50),
         "max-remediation-lines": st.integers(min_value=1, max_value=5_000),
+        "latent-release-from-round": st.integers(min_value=1, max_value=50),
+        "control-round": st.booleans(),
         "push": st.sampled_from(["never", "each-round"]),
         "budget": st.fixed_dictionaries(
             {},

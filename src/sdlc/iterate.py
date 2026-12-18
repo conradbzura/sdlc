@@ -21,7 +21,10 @@ commit that should trip it.
 * **Stop conditions** — after each review round: ``budget``, ``max-rounds``,
   ``regression-trip``, ``displaced-problem``, ``max-attempts-per-finding`` and
   ``stall-rounds``, with ``advisory-gates-for-rounds`` deciding whether
-  advisories still gate.
+  advisories still gate. An optional same-code control round
+  (``iterate.control-round``) measures the reviewers' recall noise as a
+  ``noise_floor`` that calibrates ``stall-rounds`` and the latent release;
+  it is recorded but not counted.
 * **Attribution** — each round's findings carry the origin the consolidator
   recorded (`attribution`); a round's new regressions plan reverts (revert on
   regression, the balloon guard), and ``latent`` findings are recall noise
@@ -52,6 +55,18 @@ REVIEWERS_PER_ROLE = 2
 DEFAULT_REGRESSION_FLOOR = 2
 DEFAULT_REGRESSION_BUDGET = 1.0
 DEFAULT_CHURN_SHARE = 0.5
+# The loop round from which a new latent finding whose basis is not `defect`
+# or `criterion` is released, when the config predates the key.
+DEFAULT_LATENT_RELEASE_FROM_ROUND = 3
+# The bases whose latent findings are never released from gating.
+_UNRELEASED_BASES = ("defect", "criterion")
+
+# The dispositions a control round's flips are counted under: a seeded
+# finding the control closed, rejected or re-tiered on unchanged code.
+FLIP_DISPOSITIONS = ("close", "reject", "re-tier")
+# The noise marks a round's new latents carry against a comparable floor.
+WITHIN_NOISE = "within noise"
+ABOVE_NOISE = "above noise"
 
 # The stages whose repeated failure escalates rather than spins. Review and
 # commit failures are not retried by the loop: they escalate on the first.
@@ -158,8 +173,10 @@ class RoundVerdict:
     """What the loop does after a review round.
 
     ``verdict`` is ``continue``, ``confirm`` (nothing gates, but the batched
-    confirmation must run before the run may report clean), ``clean`` or
-    ``stop``. ``condition`` names the stop condition when it is ``stop``.
+    confirmation must run before the run may report clean), ``clean``,
+    ``stop``, or ``control`` for a same-code control round, which is recorded
+    but not counted. ``condition`` names the stop condition when it is
+    ``stop``.
     ``notes`` are warnings the round tool prints, such as a token cap that is
     not being enforced.
     """
@@ -178,6 +195,9 @@ class RoundVerdict:
     # Open deferrals (`pr_state.is_deferral`): unconfirmed defects that do
     # not gate and wait for the batched confirmation.
     deferred: list[str] = field(default_factory=list)
+    # `within noise` or `above noise` when the round has new latents and the
+    # run has a noise floor of the same composition; `None` otherwise.
+    noise: str | None = None
     # True when the round was already recorded and this is its stored verdict.
     repeat: bool = False
 
@@ -222,6 +242,7 @@ def new_state(
     tokens: int | None,
     uncapped: bool = False,
     token_counts: bool = False,
+    control_round: bool = False,
     root: Path | None = None,
     now: datetime | None = None,
 ) -> dict:
@@ -232,6 +253,8 @@ def new_state(
     the config's defaults. ``token_counts`` says the agent can report the
     run's token use at each round; without it a token cap cannot be
     enforced, so a budget whose only cap is tokens counts as uncapped.
+    ``control_round`` is whether the user approved the same-code control
+    round, which costs one review round (`check_control`).
     Raises ``ValueError`` on a budget with no enforceable cap unless
     ``uncapped`` is set — the loop never runs uncapped without an explicit
     yes — and on an empty approved file set, which would make every
@@ -259,6 +282,7 @@ def new_state(
             "tokens": tokens,
             "uncapped": uncapped,
             "token_counts": token_counts,
+            "control-round": control_round,
         },
         "caps": copy.deepcopy(caps),
         "clock": {"elapsed": 0, "since": timestamp(moment)},
@@ -291,6 +315,7 @@ def amend_gate(
     tokens: int | None = None,
     uncapped: bool = False,
     token_counts: bool | None = None,
+    control_round: bool | None = None,
     root: Path | None = None,
     now: datetime | None = None,
 ) -> dict:
@@ -331,6 +356,9 @@ def amend_gate(
     if push is not None:
         state["push"] = push
         changed["push"] = push
+    if control_round is not None and budget.get("control-round", False) != control_round:
+        budget["control-round"] = control_round
+        changed["control-round"] = control_round
     for key, value in (
         ("wall-clock", new_wall_clock),
         ("tokens", new_tokens),
@@ -860,12 +888,187 @@ def new_finding_ids(earlier: list[tuple[set[str], set[str], set[str]]], current:
     return [i for i in current if i not in seen]
 
 
+def loop_rounds(state: dict) -> list[dict]:
+    """Return the run's counted rounds: every recorded round but the control round."""
+    return [r for r in state["rounds"] if not r.get("control")]
+
+
+def loop_round(state: dict) -> int:
+    """Return the number of the last counted round, ``0`` before round 1."""
+    return len(loop_rounds(state))
+
+
+def find_control_round(state: dict) -> dict | None:
+    """Return the run's control round summary, or ``None`` when it has none."""
+    return next((r for r in state["rounds"] if r.get("control")), None)
+
+
+def _control_ineligible(state: dict) -> list[str]:
+    """Return why the run's state rules out a control round now; empty when it is due.
+
+    The one definition of "the control round is due": approved at the gate
+    (``budget["control-round"]``), loop round 1 is the last recorded round
+    and returned ``continue``, and no control round exists yet. A round 1
+    that returned ``confirm`` is followed by the batched confirmation, and
+    the round over its unchanged HEAD after that applies the answers: it is
+    counted, not the control.
+    """
+    if not state["rounds"]:
+        return ["no round precedes it: the control round repeats a recorded round"]
+    if (control := find_control_round(state)) is not None:
+        return [f"the run already has a control round ({control['document']})"]
+    reasons = []
+    if not state["budget"].get("control-round"):
+        reasons.append("the gate did not approve a control round")
+    if loop_round(state) != 1:
+        reasons.append(f"it does not follow loop round 1 (the last counted round is {loop_round(state)})")
+    elif (verdict := state["rounds"][-1]["verdict"]["verdict"]) != "continue":
+        reasons.append(f"round 1 did not return `continue` (it returned `{verdict}`)")
+    return reasons
+
+
+def control_due(state: dict) -> bool:
+    """Return whether the run's control round is due now (`_control_ineligible` is empty)."""
+    return not _control_ineligible(state)
+
+
+def check_control(state: dict, document_path: str) -> list[str]:
+    """Return why the round at ``document_path`` may not be the control round; empty when it may.
+
+    It starts from `_control_ineligible`, the reasons the state alone gives.
+    A control round reviews the previous round's code unchanged, so that is
+    checked rather than trusted from the round's metadata: its ``head`` MUST
+    equal the previous round's, its ``worktree_dirty`` MUST be ``false`` (an
+    absent value is not evidence of a clean tree), and no remediation commit
+    may have been checked, nor any revert made, since the previous round.
+    """
+    reasons = _control_ineligible(state)
+    if not state["rounds"] or find_control_round(state) is not None:
+        return reasons
+    previous = state["rounds"][-1]
+    head = attribution.round_head(document_path)
+    if head is None or head != previous.get("head"):
+        reasons.append(
+            f"its head {head or '(none recorded)'} is not the previous round's "
+            f"{previous.get('head') or '(none recorded)'}"
+        )
+    dirty = pr_state.read_metadata(pr_state.metadata_path(document_path)).get("worktree_dirty")
+    if dirty is not False:
+        reasons.append(
+            "its tree was dirty" if dirty is True else "its metadata records no worktree_dirty: false"
+        )
+    checked = len(state.get("checked", []))
+    if checked > previous.get("checked", checked) or reverted_since_last_round(state):
+        reasons.append("a remediation commit was recorded since the previous round")
+    return reasons
+
+
+def tier_basis_counts(entries: list[dict]) -> dict:
+    """Return how many of ``entries`` (each with ``severity`` and ``basis``) fall in each tier × basis."""
+    bases = (*pr_state.BASES, "unrecorded")
+    counts = {tier: {basis: 0 for basis in bases} for tier in pr_state.SEVERITIES}
+    for entry in entries:
+        counts[entry["severity"]][entry["basis"]] += 1
+    return counts
+
+
+def composition(path: str) -> tuple[int | None, list[str]]:
+    """Return a round document's reviewers per role and roles; ``(None, [])`` when unreadable."""
+    try:
+        return pr_state.parse_reviewers_per_role(path), pr_state.parse_composition_roles(path)
+    except OSError:
+        return None, []
+
+
+def noise_floor(
+    previous: dict, summary: dict, document: pr_state.ReviewFindings
+) -> dict:
+    """Return the noise floor a control round measured over the previous round's code.
+
+    ``new`` counts the control's new findings by tier × basis. ``flipped``
+    counts, per disposition (`FLIP_DISPOSITIONS`) and by the tier × basis the
+    finding had before, the seeded findings it closed, rejected or re-tiered
+    with no code change: each a false flip. ``disagreement`` counts its
+    ``split`` and ``majority`` dispositions. ``reviewers_per_role`` and
+    ``roles`` are its composition, so the floor is compared only with
+    rounds run the same way.
+    """
+    pending = {p["id"]: p["kind"] for p in summary["pending"]}
+    flips: dict[str, list[dict]] = {d: [] for d in FLIP_DISPOSITIONS}
+    for finding_id, entry in previous["open"].items():
+        current = summary["open"].get(finding_id)
+        kind = pending.get(finding_id)
+        if finding_id in summary["closed"] or kind == "close":
+            flips["close"].append(entry)
+        elif finding_id in summary["rejected"] or kind == "reject":
+            flips["reject"].append(entry)
+        elif kind == "re-tier" or (current is not None and current["severity"] != entry["severity"]):
+            flips["re-tier"].append(entry)
+    reviewers, roles = composition(document.path)
+    return {
+        "new": tier_basis_counts([summary["open"][i] for i in summary["new"]]),
+        "flipped": {d: tier_basis_counts(entries) for d, entries in flips.items()},
+        # The agreement levels a control round's disagreement counts.
+        "disagreement": sum(
+            1 for d in document.dispositions.values() if d.get("agreement") in ("split", "majority")
+        ),
+        "reviewers_per_role": reviewers,
+        "roles": roles,
+    }
+
+
+def comparable_floor(state: dict, document_path: str) -> dict | None:
+    """Return the run's noise floor when ``document_path`` ran under its composition, else ``None``."""
+    control = find_control_round(state)
+    floor = control.get("noise_floor") if control is not None else None
+    if floor is None or floor.get("reviewers_per_role") is None:
+        return None
+    reviewers, roles = composition(document_path)
+    if (reviewers, sorted(roles)) != (floor["reviewers_per_role"], sorted(floor["roles"])):
+        return None
+    return floor
+
+
+def noise_mark(floor: dict | None, latents: list[dict]) -> str | None:
+    """Return `within noise` or `above noise` for a round's new latents, ``None`` without both."""
+    if floor is None or not latents:
+        return None
+    counts = tier_basis_counts(latents)
+    above = any(
+        n > floor["new"].get(tier, {}).get(basis, 0)
+        for tier, row in counts.items()
+        for basis, n in row.items()
+    )
+    return ABOVE_NOISE if above else WITHIN_NOISE
+
+
+def latent_release_round(state: dict, document_path: str) -> int:
+    """Return the loop round from which a new non-`defect`/`criterion` latent is released.
+
+    ``latent-release-from-round`` is a cap: when the control round raised a
+    new finding whose basis is not ``defect`` or ``criterion``, that noise is
+    measured rather than presumed, and the release starts at the first loop
+    round after the control instead, if that is earlier. Like every
+    calibration, this holds only for a round at ``document_path`` run under
+    the floor's composition (`comparable_floor`); any other keeps the cap.
+    """
+    cap = state["caps"].get("latent-release-from-round", DEFAULT_LATENT_RELEASE_FROM_ROUND)
+    floor = comparable_floor(state, document_path)
+    if floor is not None and any(
+        n for row in floor["new"].values() for basis, n in row.items()
+        if basis not in _UNRELEASED_BASES
+    ):
+        return min(cap, find_control_round(state)["loop_round"] + 1)
+    return cap
+
+
 def record_round(
     state: dict,
     document: pr_state.ReviewFindings,
     *,
     tokens_used: int | None = None,
     head: str | None = None,
+    control: bool = False,
     now: datetime | None = None,
 ) -> tuple[dict, RoundVerdict]:
     """Fold a review round into ``state`` and decide what the loop does next.
@@ -899,7 +1102,8 @@ def record_round(
       (`_apply_deferral_answers`); AGENTS.md states the whole contract.
     * A finding is new when no earlier round held, closed or rejected its id.
       A new finding of origin ``latent`` is recall noise, counted in the
-      verdict's ``latent``; from loop round 3 one whose basis is not
+      verdict's ``latent``; from loop round `latent_release_round` (the
+      ``latent-release-from-round`` cap, default 3) one whose basis is not
       ``defect`` or ``criterion`` is released — for as long as it stays
       open it does not gate, is charged no attempt and is reported as debt.
       A new finding of origin ``regression`` counts toward the regression
@@ -907,6 +1111,20 @@ def record_round(
       (`attribution.plan_reverts`) are planned in ``pending_reverts``. A new
       finding with no recorded origin is named in a note, since attribution
       did not run for it.
+    * ``control`` records a same-code control round (the caller first runs
+      `check_control`). It is recorded but not counted: it keeps the loop
+      round it follows, so it advances none of ``max-rounds``,
+      ``advisory-gates-for-rounds``, ``stall-rounds`` or the latent
+      release, charges no attempt, plans no revert, and returns
+      ``control`` — or ``stop`` on the ``budget`` alone, never ``clean``. Its
+      summary carries the `noise_floor`. Its new findings are
+      attributed as usual and gate by the ordinary rules; its removals still join the
+      batched confirmation.
+    * With a noise floor of the round's composition (`comparable_floor`), a
+      round's new latents are marked `within noise` or `above noise`, and a
+      round is progress for ``stall-rounds`` only when it closed a
+      ``defect`` by its pin or its other closures exceed the floor's
+      ``close`` flips. The release starts at `latent_release_round`.
 
     ``head`` is the commit the round reviewed, from its metadata.
     Recording is idempotent: when ``document`` is the round recorded last,
@@ -917,11 +1135,13 @@ def record_round(
         return state, RoundVerdict(**state["rounds"][-1]["verdict"], repeat=True)
     state = copy.deepcopy(state)
     caps = state["caps"]
-    number = len(state["rounds"]) + 1
+    number = loop_round(state) + (0 if control else 1)
     advisory_gates = number <= caps["advisory-gates-for-rounds"]
     summary = _summarise(document, advisory_gates)
     summary["loop_round"] = number
+    summary["control"] = control
     summary["head"] = head
+    summary["checked"] = len(state.get("checked", []))
     previous = state["rounds"][-1] if state["rounds"] else None
     pending_ids = {p["id"] for p in summary["pending"]}
     answers = confirmation_answers(state) or {"confirmed": [], "declined": []}
@@ -948,18 +1168,31 @@ def record_round(
     # A release is a property of the finding: once released it stays released
     # for as long as it is open, so it neither gates nor counts attempts.
     released_before = set(previous.get("released", [])) if previous is not None else set()
+    release_from = latent_release_round(state, document.path)
     summary["released"] = [
         i for i in summary["open"]
         if i in released_before
         or (
-            i in summary["latent"]
-            and number >= 3
-            and summary["open"][i]["basis"] not in ("defect", "criterion")
+            not control
+            and i in summary["latent"]
+            and number >= release_from
+            and summary["open"][i]["basis"] not in _UNRELEASED_BASES
             and i in summary["gating"]
         )
     ]
     summary["gating"] = [i for i in summary["gating"] if i not in summary["released"]]
 
+    # A defect closed by its pin: a machine close, never reviewer noise, and
+    # so never asked about in the batched confirmation. A control round has
+    # none: on unchanged code every close is noise, a defect's included, and
+    # joins the batched confirmation like any other removal.
+    summary["pin_closures"] = [
+        i for i in summary["closed"]
+        if not control
+        and previous is not None
+        and previous["open"].get(i, {}).get("basis") == "defect"
+        and not previous["open"][i].get("confirmed_by_user")
+    ]
     if previous is not None:
         earlier_pending = {p["id"] for p in previous["pending"]}
         summary["closures"] = sorted(
@@ -995,15 +1228,11 @@ def record_round(
                     continue
                 if finding_id in deferred:
                     continue
-                if current is not None:
+                if current is not None and not control:
                     state["attempts"][finding_id] = state["attempts"].get(finding_id, 0) + 1
                 if finding_id in summary["gating"] or finding_id in pending_ids:
                     continue
-                if (
-                    finding_id in summary["closed"]
-                    and entry["basis"] == "defect"
-                    and not entry.get("confirmed_by_user")
-                ):
+                if finding_id in summary["pin_closures"]:
                     continue
             how = (
                 "closed" if finding_id in summary["closed"]
@@ -1017,16 +1246,33 @@ def record_round(
                     "basis": entry["basis"],
                     "how": how,
                     "round": number,
+                    **({"control": True} if control else {}),
                 }
             )
     else:
         summary["closures"] = []
+    if control:
+        summary["noise_floor"] = noise_floor(previous, summary, document)
+        floor = None
+    else:
+        floor = comparable_floor(state, document.path)
+    summary["noise"] = noise_mark(floor, [summary["open"][i] for i in summary["latent"]])
+    pinless = [i for i in summary["closures"] if i not in summary["pin_closures"]]
+    summary["progress"] = (
+        bool(summary["closures"])
+        if floor is None
+        else bool(summary["pin_closures"]) or len(pinless) > sum(
+            n for row in floor["flipped"]["close"].values() for n in row.values()
+        )
+    )
     state["rounds"].append(summary)
     if tokens_used is not None:
         state["tokens_used"] = tokens_used
     summary["elapsed"] = elapsed_seconds(state, now)
     summary["tokens_used"] = state.get("tokens_used")
-    state["history"].append({"at": timestamp(now), "event": "round", "round": number})
+    state["history"].append(
+        {"at": timestamp(now), "event": "round", "round": number, **({"control": True} if control else {})}
+    )
 
     # The debt is what would gate had the cap not passed, read from the
     # gating rule rather than a copy of its bases, plus the released latents.
@@ -1059,8 +1305,21 @@ def record_round(
             "no taxonomy nature (missing, misspelled or retired): the displaced-problem "
             f"check skipped {'it' if len(unassigned) == 1 else 'them'}."
         )
-    reverts = attribution.plan_reverts(previous, summary) if previous is not None else []
-    if not gating:
+    reverts = (
+        attribution.plan_reverts(previous, summary) if previous is not None and not control else []
+    )
+    if control:
+        stop = _budget_stop(state, now)
+        verdict = RoundVerdict(
+            "stop" if stop else "control",
+            *(stop or (None, "")),
+            gating=gating,
+            debt=debt,
+            notes=notes,
+            latent=summary["latent"],
+            deferred=summary["deferred"],
+        )
+    elif not gating:
         confirm = [
             {"id": p["id"], "how": "deferred" if p["id"] in deferred else p["kind"], "source": "pending"}
             for p in summary["pending"]
@@ -1077,7 +1336,10 @@ def record_round(
                 f"{'it' if len(misrecorded) == 1 else 'them'} as a deferral, so "
                 f"{'it is' if len(misrecorded) == 1 else 'they are'} asked about as one."
             )
-        confirm += [dict(c, source="removal") for c in state["to_confirm"]]
+        confirm += [
+            dict(c, source="removal, control round" if c.get("control") else "removal")
+            for c in state["to_confirm"]
+        ]
         confirm += [
             {"id": i, "how": "deferred", "source": "deferral"}
             for i in summary["deferred"]
@@ -1090,6 +1352,7 @@ def record_round(
             notes=notes,
             latent=summary["latent"],
             deferred=summary["deferred"],
+            noise=summary["noise"],
         )
     elif (stop := _stop_condition(state, now)) is not None:
         condition, detail = stop
@@ -1102,6 +1365,7 @@ def record_round(
             notes=notes,
             latent=summary["latent"],
             deferred=summary["deferred"],
+            noise=summary["noise"],
         )
     else:
         verdict = RoundVerdict(
@@ -1112,6 +1376,7 @@ def record_round(
             reverts=reverts,
             latent=summary["latent"],
             deferred=summary["deferred"],
+            noise=summary["noise"],
         )
     if reverts and verdict.verdict != "continue":
         verdict.notes.append(
@@ -1119,7 +1384,8 @@ def record_round(
             + ", ".join(f"{r['commit']} ({r['guard']}, {', '.join(r['regressions'])})" for r in reverts)
             + "."
         )
-    state["pending_reverts"] = list(verdict.reverts)
+    if not control:
+        state["pending_reverts"] = list(verdict.reverts)
     summary["verdict"] = {k: v for k, v in asdict(verdict).items() if k != "repeat"}
     state["outstanding"] = [c["id"] for c in verdict.confirm]
     return state, verdict
@@ -1287,7 +1553,7 @@ def record_revert(
         "finding": plan["finding"],
         "regressions": list(plan["regressions"]),
         "guard": plan["guard"],
-        "round": len(state["rounds"]),
+        "round": loop_round(state),
         "at": timestamp(now),
     }
     state.setdefault("reverts", []).append(event)
@@ -1311,9 +1577,10 @@ def reverted_remediations(state: dict) -> list[dict]:
 def reverted_since_last_round(state: dict) -> list[dict]:
     """Return the revert records made since the last recorded round.
 
-    Those are the records whose ``round`` is the number of rounds recorded.
+    Those are the records whose ``round`` is the number of counted rounds
+    recorded (`loop_round`).
     """
-    current = len(state["rounds"])
+    current = loop_round(state)
     return [r for r in state.get("reverts", []) if r["round"] == current]
 
 
@@ -1330,7 +1597,7 @@ def record_churn(
     moment = timestamp(now)
     for entry in entries:
         state.setdefault("churn", []).append(
-            dict(entry, finding=finding, admitted=admitted, round=len(state["rounds"]), at=moment)
+            dict(entry, finding=finding, admitted=admitted, round=loop_round(state), at=moment)
         )
     return state
 
@@ -1587,8 +1854,7 @@ def _summarise(document: pr_state.ReviewFindings, advisory_gates: bool) -> dict:
     }
 
 
-def _stop_condition(state: dict, now: datetime | None) -> tuple[str, str] | None:
-    caps = state["caps"]
+def _budget_stop(state: dict, now: datetime | None) -> tuple[str, str] | None:
     budget = state["budget"]
     if budget.get("wall-clock") is not None:
         limit = guides.parse_duration(budget["wall-clock"])
@@ -1598,7 +1864,16 @@ def _stop_condition(state: dict, now: datetime | None) -> tuple[str, str] | None
     if budget.get("tokens") is not None and state.get("tokens_used") is not None:
         if state["tokens_used"] >= budget["tokens"]:
             return "budget", f"{state['tokens_used']} tokens reached the {budget['tokens']} budget"
-    rounds = state["rounds"]
+    return None
+
+
+def _stop_condition(state: dict, now: datetime | None) -> tuple[str, str] | None:
+    caps = state["caps"]
+    if (stop := _budget_stop(state, now)) is not None:
+        return stop
+    # The control round is recorded but not counted: every cap reads the
+    # counted rounds only.
+    rounds = loop_rounds(state)
     if len(rounds) >= caps["max-rounds"]:
         return "max-rounds", f"{len(rounds)} rounds reached max-rounds ({caps['max-rounds']})"
     tripped = attribution.regression_tripped(
@@ -1624,6 +1899,10 @@ def _stop_condition(state: dict, now: datetime | None) -> tuple[str, str] | None
         )
     window = caps["stall-rounds"]
     later = rounds[1:]
-    if len(later) >= window and not any(r["closures"] for r in later[-window:]):
-        return "stall-rounds", f"no finding closed in the last {window} round(s)"
+    if len(later) >= window and not any(r.get("progress", bool(r["closures"])) for r in later[-window:]):
+        return "stall-rounds", (
+            f"no finding closed in the last {window} round(s)"
+            if not any(r["closures"] for r in later[-window:])
+            else f"no closure above the noise floor in the last {window} round(s)"
+        )
     return None

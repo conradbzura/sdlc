@@ -39,8 +39,8 @@ RESERVED_SUBSYSTEM_VALUE = re.compile(
 )
 
 # The `iterate` section's positive-integer keys. `regression-budget` (a
-# non-negative number) and `churn-share` (a share in (0, 1]) are validated
-# separately.
+# non-negative number), `churn-share` (a share in (0, 1]) and `control-round`
+# (a bool) are validated separately.
 ITERATE_INT_KEYS = (
     "max-rounds",
     "max-attempts-per-finding",
@@ -49,8 +49,15 @@ ITERATE_INT_KEYS = (
     "regression-floor",
     "max-remediation-lines",
     "max-stage-attempts",
+    "latent-release-from-round",
 )
-ITERATE_KEYS = set(ITERATE_INT_KEYS) | {"regression-budget", "churn-share", "budget", "push"}
+ITERATE_KEYS = set(ITERATE_INT_KEYS) | {
+    "regression-budget",
+    "churn-share",
+    "budget",
+    "push",
+    "control-round",
+}
 ITERATE_BUDGET_KEYS = {"wall-clock", "tokens"}
 PUSH_POLICIES = ("never", "each-round")
 
@@ -447,6 +454,8 @@ def _validate_iterate(section: object, path: Path) -> None:
             raise ValueError(
                 f"{path}: 'iterate.churn-share' must be a number greater than 0 and at most 1"
             )
+    if "control-round" in section and not isinstance(section["control-round"], bool):
+        raise ValueError(f"{path}: 'iterate.control-round' must be true or false")
     if "push" in section and section["push"] not in PUSH_POLICIES:
         raise ValueError(
             f"{path}: 'iterate.push' must be one of {list(PUSH_POLICIES)}"
