@@ -175,6 +175,9 @@ class RoundVerdict:
     reverts: list[dict] = field(default_factory=list)
     # New `latent` findings: recall noise, reported as a review-quality metric.
     latent: list[str] = field(default_factory=list)
+    # Open deferrals (`pr_state.is_deferral`): unconfirmed defects that do
+    # not gate and wait for the batched confirmation.
+    deferred: list[str] = field(default_factory=list)
     # True when the round was already recorded and this is its stored verdict.
     repeat: bool = False
 
@@ -868,9 +871,9 @@ def record_round(
     """Fold a review round into ``state`` and decide what the loop does next.
 
     In order: a round where nothing gates is ``clean``, or ``confirm`` when
-    the pending ledger or a gated removal still needs the batched user
-    confirmation. Otherwise the stop conditions are checked — ``budget``,
-    ``max-rounds``, ``regression-trip``, ``displaced-problem``,
+    the pending ledger, a gated removal or an open deferral still needs the
+    batched user confirmation. Otherwise the stop conditions are checked —
+    ``budget``, ``max-rounds``, ``regression-trip``, ``displaced-problem``,
     ``max-attempts-per-finding``, ``stall-rounds`` — and the first that
     fires stops the run. Otherwise the loop continues.
 
@@ -885,7 +888,15 @@ def record_round(
       progress. ``stall-rounds`` consecutive rounds without one stop the run.
     * Every finding that left the predicate — closed, rejected or re-tiered —
       other than a ``defect`` closed by its pin, and that is not already in
-      the pending ledger, joins the batched confirmation.
+      the pending ledger, joins the batched confirmation. A ``defect`` the
+      user confirmed (``**Confirmed by user:**``) has no pin: its closure
+      joins it too.
+    * A deferral (`pr_state.is_deferral`) does not gate, is charged no
+      attempt and is always in the batched confirmation, under the kind
+      ``deferred`` whatever its pending line names. A previous round's
+      deferral that left the tiers or changed severity joins it as a
+      removal, and the user's answers outrank the document
+      (`_apply_deferral_answers`); AGENTS.md states the whole contract.
     * A finding is new when no earlier round held, closed or rejected its id.
       A new finding of origin ``latent`` is recall noise, counted in the
       verdict's ``latent``; from loop round 3 one whose basis is not
@@ -913,6 +924,8 @@ def record_round(
     summary["head"] = head
     previous = state["rounds"][-1] if state["rounds"] else None
     pending_ids = {p["id"] for p in summary["pending"]}
+    answers = confirmation_answers(state) or {"confirmed": [], "declined": []}
+    applied_notes = _apply_deferral_answers(state, summary, answers, advisory_gates)
 
     new = (
         new_finding_ids(
@@ -924,7 +937,8 @@ def record_round(
     )
     kinds = {i: attribution.parse_origin(e["origin"]).kind for i, e in summary["open"].items()}
     summary["new"] = new
-    summary["regressions"] = [i for i in new if kinds[i] == "regression"]
+    deferred = set(summary["deferred"])
+    summary["regressions"] = [i for i in new if kinds[i] == "regression" and i not in deferred]
     summary["latent"] = [i for i in new if kinds[i] == "latent"]
     summary["unrecorded"] = [i for i in new if kinds[i] == "unrecorded"]
     summary["unassigned_natures"] = [
@@ -952,21 +966,45 @@ def record_round(
             set(summary["closed"])
             | {p["id"] for p in summary["pending"] if p["kind"] == "close" and p["id"] not in earlier_pending}
         )
+        # A deferral never gated, so it is asked about only when it left the
+        # tiers or changed severity with no pending entry and no answer
+        # declining it — a confirmed answer is no licence to drop it. Every
+        # other finding is asked about when it gated and left the predicate.
+        declined = set(answers["declined"])
+        previous_deferred = set(previous.get("deferred", []))
         for finding_id, entry in previous["open"].items():
-            if finding_id in previous.get("released", []) or not pr_state.gates(
-                entry["severity"],
-                entry["basis"],
-                escalated=entry["escalated"],
-                iterate=True,
-                advisory_gates=advisory_gates,
-            ):
-                continue
-            if finding_id in summary["open"]:
-                state["attempts"][finding_id] = state["attempts"].get(finding_id, 0) + 1
-            if finding_id in summary["gating"] or finding_id in pending_ids:
-                continue
-            if finding_id in summary["closed"] and entry["basis"] == "defect":
-                continue
+            current = summary["open"].get(finding_id)
+            if finding_id in previous_deferred:
+                if (
+                    finding_id in deferred
+                    or finding_id in declined
+                    or finding_id in pending_ids
+                    or finding_id in summary["gating"]
+                    or (current is not None and current["severity"] == entry["severity"])
+                ):
+                    continue
+            else:
+                if finding_id in previous.get("released", []) or not pr_state.gates(
+                    entry["severity"],
+                    entry["basis"],
+                    escalated=entry["escalated"],
+                    iterate=True,
+                    advisory_gates=advisory_gates,
+                    confirmed_by_user=entry.get("confirmed_by_user"),
+                ):
+                    continue
+                if finding_id in deferred:
+                    continue
+                if current is not None:
+                    state["attempts"][finding_id] = state["attempts"].get(finding_id, 0) + 1
+                if finding_id in summary["gating"] or finding_id in pending_ids:
+                    continue
+                if (
+                    finding_id in summary["closed"]
+                    and entry["basis"] == "defect"
+                    and not entry.get("confirmed_by_user")
+                ):
+                    continue
             how = (
                 "closed" if finding_id in summary["closed"]
                 else "rejected" if finding_id in summary["rejected"]
@@ -998,10 +1036,11 @@ def record_round(
         if not advisory_gates
         and f.severity == "advisory"
         and pr_state.finding_gates(f, iterate=True, advisory_gates=True)
+        and f.id not in summary["gating"]
         and f.id not in summary["released"]
     ] + summary["released"]
     gating = summary["gating"]
-    notes = []
+    notes = list(applied_notes)
     if state["budget"].get("tokens") is not None and state.get("tokens_used") is None:
         notes.append(
             f"The {state['budget']['tokens']}-token cap is not being enforced: no "
@@ -1022,19 +1061,47 @@ def record_round(
         )
     reverts = attribution.plan_reverts(previous, summary) if previous is not None else []
     if not gating:
-        confirm = [{"id": p["id"], "how": p["kind"], "source": "pending"} for p in summary["pending"]]
+        confirm = [
+            {"id": p["id"], "how": "deferred" if p["id"] in deferred else p["kind"], "source": "pending"}
+            for p in summary["pending"]
+        ]
+        misrecorded = [
+            f"{p['id']} ({p['kind'] or 'no kind'})"
+            for p in summary["pending"]
+            if p["id"] in deferred and p["kind"] != "deferred"
+        ]
+        if misrecorded:
+            notes.append(
+                f"{', '.join(misrecorded)}: the Pending confirmation line does not read "
+                "`deferred`, but the document holds "
+                f"{'it' if len(misrecorded) == 1 else 'them'} as a deferral, so "
+                f"{'it is' if len(misrecorded) == 1 else 'they are'} asked about as one."
+            )
         confirm += [dict(c, source="removal") for c in state["to_confirm"]]
+        confirm += [
+            {"id": i, "how": "deferred", "source": "deferral"}
+            for i in summary["deferred"]
+            if i not in pending_ids
+        ]
         verdict = RoundVerdict(
             "confirm" if confirm else "clean",
             debt=debt,
             confirm=confirm,
             notes=notes,
             latent=summary["latent"],
+            deferred=summary["deferred"],
         )
     elif (stop := _stop_condition(state, now)) is not None:
         condition, detail = stop
         verdict = RoundVerdict(
-            "stop", condition, detail, gating=gating, debt=debt, notes=notes, latent=summary["latent"]
+            "stop",
+            condition,
+            detail,
+            gating=gating,
+            debt=debt,
+            notes=notes,
+            latent=summary["latent"],
+            deferred=summary["deferred"],
         )
     else:
         verdict = RoundVerdict(
@@ -1044,6 +1111,7 @@ def record_round(
             notes=notes,
             reverts=reverts,
             latent=summary["latent"],
+            deferred=summary["deferred"],
         )
     if reverts and verdict.verdict != "continue":
         verdict.notes.append(
@@ -1089,11 +1157,14 @@ def record_confirmation(
     declined raises ``ValueError`` naming it, so a partial answer cannot
     end the run clean. Every answered removal leaves the confirmation list.
 
-    The confirmation never ends the run. ``clean`` (nothing declined) tells
-    the loop to run the finalize pass, after which ``finish`` — guarded by
-    `check_clean_finish` — is the one door to a clean ending. A declined
-    removal is restored to its tier by the next review round, which the
-    loop runs with the answers, so the run continues.
+    The confirmation never ends the run. ``clean`` (nothing declined and no
+    deferral answered) tells the loop to run the finalize pass, after which
+    ``finish`` — guarded by `check_clean_finish` — is the one door to a
+    clean ending. A declined removal is restored to its tier by the next
+    review round, which the loop runs with the answers, so the run
+    continues. So does any answered deferral: a confirmed one gates again
+    and a declined one is moved to the rejected ledger, and only a round
+    can apply either.
     """
     if state["status"] != "running":
         raise ValueError(
@@ -1120,13 +1191,28 @@ def record_confirmation(
             + ", ".join(f"`{i}`" for i in missing)
             + "."
         )
+    deferred = answered_deferrals(state, confirmed, declined)
     state = copy.deepcopy(state)
     state["to_confirm"] = [c for c in state["to_confirm"] if c["id"] not in answered]
     state["outstanding"] = []
     state["history"].append(
         {"at": timestamp(now), "event": "confirm", "confirmed": confirmed, "declined": declined}
     )
-    return state, "continue" if declined else "clean"
+    return state, "continue" if declined or deferred else "clean"
+
+
+def answered_deferrals(state: dict, confirmed: list[str], declined: list[str]) -> list[str]:
+    """Return the answered ids, in answer order, the last round recorded as deferrals.
+
+    A deferral's answers invert the removal rule — confirmed makes it gate
+    again, declined rejects it — so both the confirmation and the next
+    round's directive need these ids. Empty when no round is recorded, and
+    for a round summary with no ``deferred`` key.
+    """
+    if not state.get("rounds"):
+        return []
+    deferred = set(state["rounds"][-1].get("deferred", []))
+    return [i for i in [*confirmed, *declined] if i in deferred]
 
 
 def outstanding(state: dict) -> list[str]:
@@ -1139,10 +1225,11 @@ def outstanding(state: dict) -> list[str]:
 def check_clean_finish(state: dict) -> None:
     """Raise ``ValueError`` unless the run may be recorded as finished ``clean``.
 
-    Clean needs every removal answered, and a last round whose verdict was
-    ``clean``, or ``confirm`` followed by a batched confirmation that
-    declined nothing. The termination rule is held here rather than left to
-    the agent calling the tools in the right order.
+    Clean needs every removal answered, no deferral open in the last round
+    (an answered one is applied by the round after it), and a last round
+    whose verdict was ``clean``, or ``confirm`` followed by a batched
+    confirmation that declined nothing. The termination rule is held here
+    rather than left to the agent calling the tools in the right order.
     """
     waiting = outstanding(state)
     if waiting:
@@ -1152,6 +1239,13 @@ def check_clean_finish(state: dict) -> None:
         )
     if not state["rounds"]:
         raise ValueError("The run cannot finish clean before a review round is recorded.")
+    deferred = state["rounds"][-1].get("deferred", [])
+    if deferred:
+        raise ValueError(
+            "The run cannot finish clean while a deferral is open: "
+            + ", ".join(f"`{i}`" for i in deferred)
+            + ". A review round applies the batched confirmation's answer to it."
+        )
     verdict = state["rounds"][-1]["verdict"]["verdict"]
     if verdict == "clean":
         return
@@ -1397,6 +1491,68 @@ def _approved(path: str, approved: list[str]) -> bool:
     return any(path == pattern or pure.full_match(pattern) for pattern in approved)
 
 
+# What a round summary records as a deferral's `confirmed_by_user` when the
+# tool, not the document, applied the user's confirmation.
+APPLIED_CONFIRMATION = "applied from the batched confirmation"
+
+
+def _apply_deferral_answers(
+    state: dict, summary: dict, answers: dict, advisory_gates: bool
+) -> list[str]:
+    """Apply the user's answers to deferrals the document left as deferrals.
+
+    The answer outranks the document. A deferral the user confirmed — by the
+    batched answer this round applies, or in an earlier round, recorded on
+    the previous round's summary — that is still a deferral here is treated
+    as confirmed: it leaves ``summary["deferred"]`` and gates as
+    `pr_state.gates` would with the ``**Confirmed by user:**`` line written,
+    so the round caps bound it. One the user declined that is still a
+    deferral leaves ``summary["deferred"]`` too, recorded in
+    ``summary["declined_deferrals"]`` for as long as it stays one, so it is
+    not asked about again. Returns the notes naming each.
+    """
+    previous = state["rounds"][-1] if state["rounds"] else None
+    answered = set(answered_deferrals(state, answers["confirmed"], answers["declined"]))
+    confirmed = {i for i in answers["confirmed"] if i in answered}
+    declined = {i for i in answers["declined"] if i in answered}
+    if previous is not None:
+        confirmed |= {i for i, e in previous["open"].items() if e.get("confirmed_by_user")}
+        declined |= set(previous.get("declined_deferrals", []))
+    applied = [i for i in summary["deferred"] if i in confirmed]
+    for finding_id in applied:
+        entry = summary["open"][finding_id]
+        entry["confirmed_by_user"] = APPLIED_CONFIRMATION
+        if finding_id not in summary["gating"] and pr_state.gates(
+            entry["severity"],
+            entry["basis"],
+            escalated=entry["escalated"],
+            iterate=True,
+            advisory_gates=advisory_gates,
+            confirmed_by_user=entry["confirmed_by_user"],
+        ):
+            summary["gating"].append(finding_id)
+    summary["gating"] = [i for i in summary["open"] if i in summary["gating"]]
+    summary["declined_deferrals"] = [
+        i for i in summary["deferred"] if i in declined and i not in applied
+    ]
+    summary["deferred"] = [
+        i for i in summary["deferred"]
+        if i not in applied and i not in summary["declined_deferrals"]
+    ]
+    notes = []
+    if applied:
+        notes.append(
+            f"{', '.join(applied)} confirmed by the user but still a deferral in the "
+            "document: treated as confirmed, so it gates."
+        )
+    if summary["declined_deferrals"]:
+        notes.append(
+            f"{', '.join(summary['declined_deferrals'])} declined but still open: it no "
+            "longer gates or joins the confirmation; move it to the rejected ledger."
+        )
+    return notes
+
+
 def _summarise(document: pr_state.ReviewFindings, advisory_gates: bool) -> dict:
     """Return the per-round summary the state keeps of one review document."""
     return {
@@ -1406,7 +1562,8 @@ def _summarise(document: pr_state.ReviewFindings, advisory_gates: bool) -> dict:
             f.id: {
                 "severity": f.severity,
                 "basis": f.basis,
-                "escalated": bool(f.escalated),
+                "escalated": f.escalated,
+                "confirmed_by_user": f.confirmed_by_user,
                 "title": f.title,
                 "reference": f.reference,
                 "origin": f.origin,
@@ -1420,6 +1577,7 @@ def _summarise(document: pr_state.ReviewFindings, advisory_gates: bool) -> dict:
             for f in document.findings
             if pr_state.finding_gates(f, iterate=True, advisory_gates=advisory_gates)
         ],
+        "deferred": pr_state.deferrals(document.findings),
         "closed": list(document.closed),
         "rejected": list(document.rejected),
         "pending": [

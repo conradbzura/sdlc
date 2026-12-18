@@ -7,7 +7,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Literal, get_args
 
 from sdlc import dispatch_record, guides
@@ -145,6 +145,10 @@ class ReviewFinding:
       recognised, the whole value of the ``**Basis:**`` line.
     * ``escalated`` — the ``**Escalated:**`` reason, or ``None`` unless the
       consolidator escalated the finding. An escalated finding keeps its tier.
+      An ``after repair`` reason makes it a deferral (`is_deferral`).
+    * ``confirmed_by_user`` — the ``**Confirmed by user:**`` value: the round
+      whose batched confirmation confirmed a deferral, after which it gates
+      again; ``None`` otherwise.
     * ``origin`` — the ``**Origin:**`` value an iterate round recorded, or
       ``None``.
 
@@ -178,6 +182,10 @@ class ReviewFinding:
     # The `**Escalated:**` reason, when the consolidator escalated the finding
     # to the user. Escalation never moves a finding between tiers.
     escalated: str | None = None
+    # The `**Confirmed by user:**` value — the round whose batched
+    # confirmation confirmed this deferral — or `None`. Its artifact never
+    # showed the defect, so it is neither closed by a pin nor admitted by churn.
+    confirmed_by_user: str | None = None
     # The `**Origin:**` value an iterate consolidator recorded — `baseline`,
     # `latent`, `regression of <id>@<k> (<sha>)` or `undetermined (<reason>)`
     # (`attribution.parse_origin` reads it) — or `None` when the finding has
@@ -266,6 +274,8 @@ def _render_finding(index: int, finding: ReviewFinding) -> list[str]:
     lines.append(f"     Basis: {basis}")
     if finding.escalated is not None:
         lines.append(f"     Escalated: {finding.escalated}")
+    if finding.confirmed_by_user is not None:
+        lines.append(f"     Confirmed by user: {finding.confirmed_by_user}")
     if finding.origin is not None:
         lines.append(f"     Origin: {finding.origin}")
     if finding.subsystem is not None:
@@ -334,7 +344,7 @@ class ReviewFindings:
     ``## Pending confirmation`` ledger, in order; empty when the ledger is
     absent. While it is non-empty, `may_report_clean` returns False.
     ``pending_kinds`` maps each of those ids to its entry's kind (``close``,
-    ``reject``, ``re-tier`` or ``escalated``), and ``closed`` and
+    ``reject``, ``re-tier``, ``escalated`` or ``deferred``), and ``closed`` and
     ``rejected`` list the ids in the ``## Closed this round`` and
     ``## Rejected in earlier passes`` ledgers. ``dispositions`` maps each
     seeded id in the iterate-only ``## Dispositions this round`` section to
@@ -882,6 +892,7 @@ def _parse_finding_block(
     touched_commit = _extract_field(body, "Touched commit")
     basis, basis_evidence = _parse_basis(_extract_field(body, "Basis"))
     escalated = _extract_field(body, "Escalated")
+    confirmed_by_user = _extract_field(body, "Confirmed by user")
     origin = _extract_field(body, "Origin")
     subsystem = _parse_subsystem(_extract_field(body, "Subsystem"))
     nature = parse_nature(_extract_field(body, "Nature"))
@@ -904,6 +915,7 @@ def _parse_finding_block(
         basis=basis,
         basis_evidence=basis_evidence,
         escalated=escalated or None,
+        confirmed_by_user=confirmed_by_user or None,
         origin=origin or None,
         subsystem=subsystem,
         nature=nature,
@@ -1374,9 +1386,15 @@ def may_report_clean(
     when it carries an ``**Escalated:**`` line: removing it from the predicate
     unescalated is the silent demotion the escalation rule forbids, and an
     escalated one is held by the pending ledger instead. An escalated
-    ``defect`` (``unconfirmed`` or ``artifact not found``) still gates:
-    confirming it restates its basis as ``judgement``, and only that
-    relabelled finding is released.
+    ``defect`` (``unconfirmed`` or ``artifact not found``) still gates until
+    the review's one repair attempt has failed too: its ``**Escalated:**``
+    line then reads ``… after repair …`` and the finding is a **deferral**
+    (`is_deferral`). A deferral gates in neither Tier 1 nor Tier 2; it keeps
+    its tier, id, basis and evidence, and its ``deferred`` entry in the
+    pending ledger holds the round open for the batched confirmation, whose
+    answer either restores it to gating (``**Confirmed by user:**``) or
+    rejects it. It is not re-tiered to incidental: what is in doubt is the
+    evidence, not the finding's relevance to the issue.
 
     An open advisory gates in iterate mode only, and only when its basis is
     ``defect`` or ``criterion``. Role policy is not visible here, but it does
@@ -1397,7 +1415,8 @@ def may_report_clean(
     ``advisory_gates`` is False once an iterate run has passed its
     ``advisory-gates-for-rounds`` cap: from then on no advisory gates, and the
     ones still open are reported as remaining debt rather than holding the
-    run. It has no effect outside iterate mode, where no advisory gates.
+    run, except one carrying ``**Confirmed by user:**``, which gates on. It
+    has no effect outside iterate mode, where no advisory gates.
     """
     if document.pending_confirmation:
         return False
@@ -1417,26 +1436,75 @@ def finding_gates(
     return gates(
         finding.severity,
         finding.basis,
-        escalated=bool(finding.escalated),
+        escalated=finding.escalated,
         iterate=iterate,
         advisory_gates=advisory_gates,
+        confirmed_by_user=finding.confirmed_by_user,
     )
+
+
+# The `**Escalated:**` reasons that make an iterate `defect` finding a
+# deferral: its artifact did not show the defect at HEAD, nor after the one
+# repair the review asks the raising reviewer for. It keeps its tier, id and
+# evidence, stops gating and waits for the batched user confirmation.
+_DEFERRAL_REASONS = ("unconfirmed after repair", "artifact not found after repair")
+_DEFERRAL = re.compile(
+    r"^[`*_\s]*(?:" + "|".join(re.escape(r) for r in _DEFERRAL_REASONS) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_deferral(
+    escalated: str | bool | None, *, basis: str, confirmed_by_user: str | None = None
+) -> bool:
+    """Return whether a finding with these facts is a deferral.
+
+    True for a ``defect`` finding whose ``**Escalated:**`` reason opens with
+    one of `_DEFERRAL_REASONS` and that carries no ``**Confirmed by user:**``
+    line: the user's confirmation outranks a reason line the consolidator
+    failed to remove, and only a ``defect`` has an artifact to repair. A bool
+    carries no reason and is never a deferral.
+    """
+    return (
+        basis == "defect"
+        and not confirmed_by_user
+        and isinstance(escalated, str)
+        and _DEFERRAL.match(escalated) is not None
+    )
+
+
+def deferrals(findings: Iterable[ReviewFinding]) -> list[str]:
+    """Return the ids of the deferrals (`is_deferral`) among ``findings``, in order."""
+    return [
+        f.id
+        for f in findings
+        if is_deferral(f.escalated, basis=f.basis, confirmed_by_user=f.confirmed_by_user)
+    ]
 
 
 def gates(
     severity: str,
     basis: str,
     *,
-    escalated: bool,
+    escalated: str | bool | None,
     iterate: bool,
     advisory_gates: bool = True,
+    confirmed_by_user: str | None = None,
 ) -> bool:
-    """Return whether a finding with these three facts holds a round open.
+    """Return whether a finding with these facts holds a round open.
 
     The core of `finding_gates`, over the only fields the rule reads, so it
     can be asked of a finding recorded in an earlier round without
-    rebuilding a `ReviewFinding`.
+    rebuilding a `ReviewFinding`. ``escalated`` is the ``**Escalated:**``
+    reason, or a bool where only whether there was one is known; in iterate
+    mode a deferral (`is_deferral`) never gates, whatever its tier, and
+    ``confirmed_by_user`` is what makes a confirmed deferral gate again: a
+    confirmed advisory gates even past the ``advisory_gates`` cap, since the
+    user's answer outranks it and the run's per-finding and round caps
+    remain the exit.
     """
+    if iterate and is_deferral(escalated, basis=basis, confirmed_by_user=confirmed_by_user):
+        return False
     if severity == "blocking":
         # Outside iterate mode every blocking finding gates. In it, a
         # blocking finding whose basis does not gate is released only by an
@@ -1445,7 +1513,7 @@ def gates(
         return basis_may_gate(basis, iterate=iterate) or not escalated
     return (
         iterate
-        and advisory_gates
+        and (advisory_gates or bool(confirmed_by_user))
         and severity == "advisory"
         and basis in _ADVISORY_GATING_BASES
     )
@@ -1466,6 +1534,7 @@ _OUTLINE_KEEP = (
     "**Reference:**",
     "**Basis:**",
     "**Escalated:**",
+    "**Confirmed by user:**",
     "**Origin:**",
     "**Subsystem:**",
     "**Nature:**",
@@ -1494,6 +1563,7 @@ _FIELD_LABELS = (
     "**Reference:**",
     "**Basis:**",
     "**Escalated:**",
+    "**Confirmed by user:**",
     "**Origin:**",
     "**Subsystem:**",
     "**Nature:**",
@@ -1513,6 +1583,7 @@ _FIELD_LABELS = (
 _PRECURSOR_LABELS = (
     "**Basis:**",
     "**Escalated:**",
+    "**Confirmed by user:**",
     "**Origin:**",
     "**Subsystem:**",
     "**Nature:**",
