@@ -16,7 +16,7 @@ This issue ships both.
 
 ### 1. Server-mediated release
 
-Build it on #53's dispatch record (`<review dir>/dispatch/<token>/round.json`). Under #53's contract `sdlc_review` mints the token and writes the round's document and seeded paths, and `sdlc_review_register(token, reviewers)` adds the reviewers. The spike's prototype differs: its `sdlc_review_register(document, reviewers, seeded_document=None)` takes both paths itself and mints and returns the token, so moving the minting into `sdlc_review` is the one change to what the spike ran. Add:
+Build it on #53's dispatch record (`<review dir>/dispatch/<token>/round.json`). Under #53's contract `sdlc_review` mints the token and writes the round's document and seeded paths, and `sdlc_review_register(token, reviewers)` adds the reviewers. The spike's prototype differs: its `sdlc_spike_register(document, reviewers, seeded_document=None)` (named `sdlc_review_register` when the spike ran) takes both paths itself and mints and returns the token, so moving the minting into `sdlc_review` is the one change to what the spike ran. Add:
 
 - **`sdlc_review_submit(token, reviewer, findings)`**, called by a reviewer when its blind review is finished.
   - The server writes `<reviewer>.phase1.json` (the text, its SHA-256 and a timestamp), then returns a receipt line (`Phase 1 recorded: <reviewer> sha256:<16 hex> at <time>`), the phase-2 message read from `review.md` at call time, that reviewer's seeded findings with their bodies, and the `Rejected in earlier passes` ledger.

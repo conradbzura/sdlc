@@ -21,7 +21,7 @@ The evidence is in [`README.md`](README.md) beside this file, and the derived re
 
 Apply these replacements to #53's body. Quoted text is #53's current wording.
 
-The token contract below is #53's, not the prototype's. The spike's `sdlc_review_register(document, reviewers, seeded_document=None)` takes the round and seeded document paths and mints and returns the token itself; under #53, `sdlc_review` mints the token and writes the document and seeded paths into the record, and `sdlc_review_register(token, reviewers)` only adds the reviewers. What moves is where the token is minted; the record's contents and the release built on it are the ones the spike ran.
+The token contract below is #53's, not the prototype's. The spike's `sdlc_spike_register(document, reviewers, seeded_document=None)` (named `sdlc_review_register` when the spike ran) takes the round and seeded document paths and mints and returns the token itself; under #53, `sdlc_review` mints the token and writes the document and seeded paths into the record, and `sdlc_review_register(token, reviewers)` only adds the reviewers. What moves is where the token is minted; the record's contents and the release built on it are the ones the spike ran.
 
 ### In "Phase 1: dispatch (`sdlc_review`)" — add to the list of what it returns
 

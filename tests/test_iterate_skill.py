@@ -614,8 +614,9 @@ def test_iterate_skill_should_retry_a_correctable_refusal_once():
     section = _section(_text(), "## Escalation")
 
     # Act & assert
-    assert "`… needs …`" in section
-    assert "retried once" in section
+    assert "`Refused (<code>): …`" in section
+    assert "`missing-arguments`" in section
+    assert "retry once" in section
     assert "`Gate not recorded:`" in section
     assert "not recorded" in section.split("`Gate not recorded:`", 1)[1]
 
@@ -1148,14 +1149,14 @@ def test_review_skill_should_take_an_iterate_rounds_diff_from_local_committed_st
         ending at HEAD and skip the PR-head checkout.
     """
     # Arrange
-    from sdlc.server import review_skill
+    from sdlc.server import review_phase
 
     local = 'git diff "$(git merge-base HEAD <remote>/<baseRefName>)" HEAD'
     skip = "Skip the checkout and the warning"
 
     # Act
-    looped = review_skill(rereview=True, iterate=True)
-    plain = review_skill(rereview=True, iterate=False)
+    looped = review_phase(None, rereview=True, iterate=True)
+    plain = review_phase(None, rereview=True, iterate=False)
 
     # Assert
     assert local in looped
@@ -1470,15 +1471,44 @@ def test_iterate_skill_should_retry_a_refused_origin_request_once():
     When:
         Its retry exception is read.
     Then:
-        It should name the origin tool's refusal among the replies retried once.
+        It should name the origin tool's refusal code among the refusals
+        retried once.
     """
     # Arrange
     retry = _line(_section(_text(), "## Escalation"), "An escalation ends the run")
 
     # Act & assert
     exception = retry[retry.index("Except:"):]
-    assert "`Origin not attributed:`" in exception
-    assert "retried once" in exception
+    assert "`invalid-findings`" in exception
+    assert "retry once" in exception
+
+
+@pytest.mark.parametrize("code", ["verify-target", "unsealed-round"])
+def test_iterate_skill_should_escalate_a_refusal_that_depends_on_the_review_on_disk(code):
+    """Test a refusal a corrected call cannot clear is escalated, not retried.
+
+    Given:
+        The Escalation section.
+    When:
+        Its retry exception and its escalation list are read.
+    Then:
+        The exception should not name the code, and the list should, with
+        a resume step.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+    retry = _line(section, "An escalation ends the run")
+    exception = retry[retry.index("Except:"):]
+
+    # Act
+    escalation = next(
+        (line for line in section.splitlines() if line.startswith("- ") and f"`Refused ({code})`" in line), ""
+    )
+
+    # Assert
+    assert f"`{code}`" not in exception
+    assert escalation
+    assert 'resume_step="review"' in escalation
 
 
 def test_iterate_skill_should_map_the_shas_after_the_autosquash_and_the_regroup():

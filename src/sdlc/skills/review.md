@@ -35,7 +35,28 @@ subagent:
 
 The key words MUST, MUST NOT, SHALL, SHALL NOT, SHOULD, SHOULD NOT, REQUIRED, RECOMMENDED, MAY, and OPTIONAL in this document are to be interpreted as described in RFC 2119.
 
+<!-- phase: consolidate -->
+# Review Skill — phase 2: consolidate
+
+The second of the review's three phases, returned by `sdlc_review_consolidate(<Round token>)` once every reviewer has returned. **It is not self-contained.** Step 8 works from the phase-1 instructions earlier in this conversation (the reviewer brief, the arguments, **Context and scope**), from the reviewers' returns, which exist only in this conversation, and from the dispatch record below, which the server read from disk. If this conversation was compacted or summarized after you called `sdlc_review_register`, or you cannot quote, for each reviewer the dispatch record below lists, one finding title (or its no-findings reply) verbatim from its return, treat the returns as lost: do not reconstruct them from memory, start the round again: call `sdlc_review` with the same arguments, `verify` included on a re-review, which mints a new round token and dispatch record.
+
+Run step 8, then call `sdlc_review_finalize(<Round token>)`: it returns steps 9–11 and the review-document template. Do not write the document before that call.
+<!-- phase:end -->
+<!-- phase: register -->
+# Review Skill — re-review dispatch
+
+Returned by `sdlc_review_register(<Round token>, …)` on a re-review, before any reviewer is spawned. It completes the dispatch return's step 7 for a seeded round: the two-turn dispatch, the phase-2 message, and — below the rule — the seeded findings' enumeration and the server's routing of them to the reviewers you registered. **It is not self-contained:** the reviewer brief, the arguments and steps 1–6 are the dispatch return's, earlier in this conversation. Read it before spawning anyone.
+
+<!-- phase:end -->
+<!-- phase: finalize -->
+# Review Skill — phase 3: finalize
+
+The last of the review's three phases, returned by `sdlc_review_finalize(<Round token>)` after step 8. Like the consolidate return it is not self-contained: it finishes the consolidated set step 8 built in this conversation. It carries the review-document template and the round token, which the header MUST carry on its `**Round token:**` line: `sdlc_implement --review`, `sdlc_review --verify` and `sdlc_iterate_round` refuse a round whose dispatch record exists but whose header lacks its finalized token (`Refused (unsealed-round)`).
+<!-- phase:end -->
+<!-- phase: dispatch -->
 # Review Skill
+
+This is phase 1 of three, **dispatch**: steps 1–7. Steps 8–11 are not in this text. Three calls carry the rest, in order: `sdlc_review_register(<Round token>, …)` before any reviewer is spawned (step 7; on a re-review its return carries the re-review dispatch protocol), then, once the reviewers have returned, `sdlc_review_consolidate(<Round token>)` (step 8) and `sdlc_review_finalize(<Round token>)` (steps 9–11 and the review-document template). Add all three to your todo list now. They are tools of this server; if your client defers tools, load them through tool search by those names before step 7.
 
 Review either a pull request's diff or a set of local file paths through one or more role lenses (N reviewers per role), consolidate the findings into a single standardized local review document under `.sdlc/reviews/`, and write it for the user to drive fixups. This skill writes a local document; it does NOT post to GitHub.
 
@@ -45,19 +66,25 @@ The arguments appended below select the **base mode** by carrying **exactly one*
 - **PATHS mode** — a `Target paths:` directive is present. There is no PR, no diff, no linked issue, and no `Target repo` directive. Expand the listed literal paths and globs against the working tree and review each matched file's whole contents. The endpoint computes the document directory and injects it as `Review document directory: .sdlc/reviews/<slug>/`. Run no `gh` and post nothing.
 
 <!-- rereview:begin -->
-A third, orthogonal axis layers on top of whichever base mode is active:
-
-- **Re-review** — a `Re-review: review-<#>` directive is present (alongside the active PR-mode or paths-mode target). This is an ordinary review **seeded with an existing round's findings**, not a different kind of pass: the endpoint has already loaded the latest round of review `<#>` for the target, rendered its findings into the appended block, and named the NEXT round — a new file — as the write target. Each reviewer reviews the current files exactly as it would on a fresh round — dispatched with the seeded findings withheld entirely, so it forms its own findings before it has seen them — and is then sent the seeded set and reconciles, returning a disposition for each seeded finding: **close** it (the remediation is present), **reject** it (it does not hold up as written), or **carry** it (it still stands). The seeding is context for that reconciliation, not a worklist to walk. Each round is a new version of the same review, written beside the earlier ones rather than over them, so the files together are the record of how the review evolved and no round re-derives findings already agreed. A re-review keeps the base mode's target acquisition (PR head contents or paths-mode file contents), role lenses, and `guide-map.role` confinement; it changes every step marked **(re-review)** below — there are several, and they are not confined to the consolidation steps, so read the markers rather than a list here. When no `Re-review` directive is present, ignore every **(re-review)** marker and run a fresh review.
+A third, orthogonal axis layers on top of either: **re-review**, marked by a `Re-review: review-<#>` directive. The round is seeded with review `<#>`'s latest round and written to the NEXT round, a new file. Run steps 1–6 as on a fresh round. The seeded findings are NOT in this return, and no reviewer's phase-1 brief may carry any of them: their enumeration, their routing and the two-turn dispatch protocol arrive in the return of `sdlc_review_register` at step 7, which you call before spawning anyone.
 
 <!-- rereview:end -->
-Where a step below is marked **(PR mode)** or **(paths mode)** it applies only to that base mode; unmarked steps apply to all.
-A step or clause marked **(re-review)** applies only when the `Re-review` directive is present, layered on whichever base mode is active. A fresh round is not given those steps at all, so a marker that OPENS a step, bullet or command block should never reach one; an inline clause inside a rule both modes need is left unfenced deliberately, and several do survive here.
+<!-- phase:end -->
+<!-- phase: register -->
+<!-- rereview:begin -->
+**Re-review** — a `Re-review: review-<#>` directive is present (alongside the active PR-mode or paths-mode target). This is an ordinary review **seeded with an existing round's findings**, not a different kind of pass: the endpoint has loaded the latest round of review `<#>` for the target and named the NEXT round — a new file — as the write target, and the server has enumerated the seeded findings below the rule and routed them to the reviewers you registered. Each reviewer reviews the current files exactly as it would on a fresh round — dispatched with the seeded findings withheld entirely, so it forms its own findings before it has seen them — and is then sent the seeded set and reconciles, returning a disposition for each seeded finding: **close** it (the remediation is present), **reject** it (it does not hold up as written), or **carry** it (it still stands). The seeding is context for that reconciliation, not a worklist to walk. Each round is a new version of the same review, written beside the earlier ones rather than over them, so the files together are the record of how the review evolved and no round re-derives findings already agreed. A re-review keeps the base mode's target acquisition (PR head contents or paths-mode file contents), role lenses, and `guide-map.role` confinement; it changes every step marked **(re-review)**, here and in the consolidate and finalize returns.
 
-Every round — fresh or re-review — is its own file: `review-<#>.md` for round 1 and `review-<#>.<k>.md` for each round after it. **No round is ever overwritten and nothing is committed** — this skill runs no `git commit`, and whether `.sdlc/reviews/` is tracked anywhere is the project's business. A round records what it closed and why in its own **Closed this round** ledger, so the reason for every state change lives in the documents rather than in a history beside them.
+<!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: dispatch -->
+Where a step below is marked **(PR mode)** or **(paths mode)** it applies only to that base mode; unmarked steps apply to all.
+A step or clause marked **(re-review)** applies only when the `Re-review` directive is present, layered on whichever base mode is active. On a fresh round, skip any inline **(re-review)** clause that survives.
+
+Every round — fresh or re-review — is its own file: `review-<#>.md` for round 1 and `review-<#>.<k>.md` for each round after it. **No round is ever overwritten and nothing is committed** — this skill runs no `git commit`.
 
 ## Pipeline Context
 
-This skill is part of the development workflow pipeline: `issue` → `implement` → `test` → `commit` → `pr` → `review`. Its output — the consolidated review document — is a local artifact under `.sdlc/reviews/`.
+This skill is part of the development workflow pipeline: `issue` → `implement` → `test` → `commit` → `pr` → `review`.
 
 *Why: `sdlc://review-rationale` §R1 — read it if you are unsure how this document reaches the implement loop.*
 
@@ -68,13 +95,17 @@ A review runs through one or more **roles**, with N **reviewers per role**. The 
 - **Roles** — the role stems to review through (default: a single `general-purpose` role). Each role is a named lens with a blocking policy, discoverable via `sdlc_roles` and readable at `sdlc://guides/role/<stem>`.
 - **Reviewers per role** — N independent reviewer subagents per role (default: 1).
 
-The total number of reviewer subagents is **N × (number of roles)**. Each reviewer reviews the same diff but through exactly one assigned role's lens, confined to the files that role is mapped to, and returns structured findings. The main session agent then consolidates all reviewers' findings into the single review document. A reviewer NEVER writes a file or posts anything — it only returns findings.
+The total number of reviewer subagents is **N × (number of roles)**. Each reviewer reviews the same diff but through exactly one assigned role's lens, confined to the files that role is mapped to, and returns structured findings. A reviewer NEVER writes a file or posts anything — it only returns findings.
 
+<!-- phase:end -->
+<!-- phase: register -->
 <!-- rereview:begin -->
-**(re-review)** The same fan-out applies, and every reviewer stays a reviewer, but each is dispatched in two turns. The first carries the ordinary fresh-round brief and no seeded text at all; the reviewer performs its normal lens-driven review of the current files and returns its own findings, settled and recorded. Only then does a second message deliver the subset of the seeded `review-<#>.md` findings its role raised last round, for which it returns a disposition each — close, reject, or carry — with evidence quoted from the current file. The consolidator folds those dispositions and any new findings into the updated finding set.
+**(re-review)** The same fan-out applies, and every reviewer stays a reviewer, but each is dispatched in two turns. The first carries the ordinary fresh-round brief and no seeded text at all; the reviewer performs its normal lens-driven review of the current files and returns its own findings, settled and recorded. Only then does a second message deliver the seeded `review-<#>.md` findings routed to it — those its role raised last round, and any whose role the record could not read — for which it returns a disposition each — close, reject, or carry — with evidence quoted from the current file. The consolidator folds those dispositions and any new findings into the updated finding set.
 
 *Why: `sdlc://review-rationale` §R1 — read it if you are unsure why the two turns cannot be collapsed into one.*
 <!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: dispatch -->
 
 ## Context and scope
 
@@ -89,41 +120,69 @@ Two different bounds, and they are not the same bound. Reading a file and being 
 Something real noticed **outside** scope — a pre-existing defect in a file this PR happened to touch, anything met while reading context — is not discarded. It is an **Incidental** finding: recorded with its evidence, not gating, not remediated in this PR. Scope decides what a reviewer must go and find; Tier 3 is where what it merely noticed goes, which is what lets scope be this tight without losing information.
 
 *Why: `sdlc://review-rationale` §R14.2 — read it if you are about to drop an observation because it fell outside scope.*
+<!-- phase:end -->
 
 ## Invariants
 
 Passages below and in the steps cite `sdlc://review-rationale` §`R<n>` for the reasoning behind a rule. That resource carries **no rules** — it never changes what this document requires, and it is read on demand, not as a precondition for any step.
 
 - MUST NOT post anything to GitHub. This skill produces a local document only — there is no `gh api .../reviews` call, no review event, and no inline comments. In **paths mode** the skill additionally runs no `gh` at all (no repo resolution, no PR fetch, no commit map).
+
+  *Why: `sdlc://review-rationale` §R12.1 — read it before running any `gh` command in paths mode.*
+<!-- phase: dispatch, finalize -->
 - When the review proceeds to completion, MUST write exactly one consolidated document **file** per invocation, at the endpoint-injected `Review document:` path, used verbatim. Two PR-mode branches may end without writing one: an unresolved linked issue, and a declined large diff. **(re-review)** The injected path is the NEXT round of the review, `review-<#>.<k>.md`, and it MUST NOT exist yet: a round is written once, to a new file, and the seeded document is never modified.
 
   *Why: `sdlc://review-rationale` §R1 — read it if you are unsure whether a branch should write a document.*
+<!-- phase:end -->
+<!-- phase: finalize -->
 - MUST write the document autonomously as the final step (step 10). It has no approval gate on a fresh round. **(re-review)** There is exactly **one** gate: a blocking `reject`, `close`, or re-tier to incidental lacking the corroboration the invariant below requires stops for the user at step 9. Step 10 states the same one; if the two ever disagree, one of them is wrong.
   <!-- iterate:begin -->
   **(iterate)** It does not stop there: the removal is applied provisionally and recorded in **Pending confirmation** instead of treated as **carry** (step 9).
   <!-- iterate:end -->
+<!-- phase:end -->
+<!-- phase: dispatch, finalize -->
 - MUST NOT overwrite an existing review document, and MUST NOT run `git commit`, `git add` or `git init` for a review document. If the `Review document:` path already exists, STOP and tell the user — the endpoint resolved it as unused, so something else wrote it.
+<!-- phase:end -->
+<!-- phase: consolidate -->
 - Every finding in the document MUST sit in the scope of the role it is attributed to, as **Context and scope** above defines scope — that is, its file MUST match that role's `guide-map.role` globs. Stated over the finished document rather than over what a reviewer may say, because the consolidator is the only party that can check it, and step 8 now does. A reviewer working at the edge of its lens is not the failure; a document that credits a role with a finding outside its map is.
+<!-- phase:end -->
+<!-- phase: consolidate -->
 - When consolidating, each finding MUST be assigned the **highest** severity any role gives it, ranking `blocking > advisory > incidental`; where roles disagree, the dissent MUST be noted on the finding. A **blocking**-versus-**incidental** split is a disagreement about relevance rather than severity: resolve it against the originating issue's acceptance criteria, and until it is resolved the finding stays blocking. **(paths mode)** there is no originating issue, so the incidental tier is unavailable.
 - For each finding, the consolidator MUST pre-select the recommended remediation option with `[x]`, list any alternatives with `[ ]`, and always include an `Other: ___` slot.
+<!-- phase:end -->
+<!-- phase: consolidate, finalize -->
 <!-- rereview:begin -->
-- **(re-review)** MUST build step 9's consolidated document by reading the `Seeded document:` file itself rather than from the injected block or from recall. The block is an OUTLINE of that document, not a re-render of it, and **Step 7(0) is the one enumeration of what it does and does not carry** — do not restate that list here or anywhere else. The seeded document stays on disk untouched, so nothing is destroyed by a mistake here; what is lost is carried findings whose bodies were paraphrased instead of copied, and the next round seeds from the paraphrase.
+- **(re-review)** MUST build step 9's consolidated document by reading the `Seeded document:` file itself rather than from the seeded enumeration or from recall. The enumeration `sdlc_review_register` returned carries ids, severities and roles only, and **Step 7(0) is the one statement of what it does and does not carry** — do not restate that list here or anywhere else. The seeded document stays on disk untouched, so nothing is destroyed by a mistake here; what is lost is carried findings whose bodies were paraphrased instead of copied, and the next round seeds from the paraphrase.
 <!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: register -->
 <!-- rereview:begin -->
 - **(re-review)** MUST dispatch each reviewer in two turns, and the phase-1 message MUST contain no seeded-finding text, no disposition vocabulary and no content from any round of the review. MUST keep the phase-1 brief's `.sdlc/reviews/` prohibition bullet verbatim. Step 8's rediscovery-outranks-close weighting is earned by these two together and is unfounded without both.
 <!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: consolidate, finalize -->
 <!-- rereview:begin -->
 - **(re-review)** MUST NOT apply a `reject` to a **blocking** finding, nor re-tier one to **incidental**, without either two reviewers agreeing or explicit user confirmation; with neither, treat it as **carry** and note the dissent. MUST NOT close a **blocking** finding without quoting the remediating text from the current file and — unless at least **two reviewers that were dispatched that finding** returned `close` independently — without explicit user confirmation; uncorroborated, treat it as **carry** and note the dissent. All three remove a finding from the single predicate termination depends on, at a default composition of one reviewer per role. A blocking **`defect`** finding closes **by machine** instead: a pin that fails at the tree where it was raised and passes at HEAD (step 8). Reviewer agreement is neither needed nor sufficient for it, and without a verified pin its close needs explicit user confirmation.
 <!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: consolidate -->
 <!-- rereview:begin -->
 - **(re-review)** A seeded finding nobody dispositioned MUST carry unchanged, keeping its id, text and severity, and MUST be counted in `<u>`. Ids MUST NOT be renumbered between passes, and a new finding's id is `max(retired ∪ open) + 1` computed over every id carrying that prefix, across BOTH the surviving findings and the `Retired ids` line, regardless of the tier each now sits in. A re-tiered finding keeps its id and moves between the sections, so a `B4` sitting in Tier 2 still counts against the next `B`.
 <!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: register, consolidate -->
 <!-- rereview:begin -->
-- **(re-review)** MUST fetch a finding's body with `sdlc_review_findings` before applying any disposition, re-tier or correction to it. The seeded block is an outline: it carries the enumeration, not the bodies, and reasoning about a finding from its heading is reasoning about a title. Step 9 verifies it.
+- **(re-review)** MUST fetch a finding's body with `sdlc_review_findings` before applying any disposition, re-tier or correction to it. The seeded enumeration carries ids, severities and roles, not the bodies, and reasoning about a finding from its id is reasoning about a label. Step 9 verifies it.
 <!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: dispatch, consolidate -->
 - MUST NOT fabricate guide requirements that do not exist in the project's actual guides.
+<!-- phase:end -->
+<!-- phase: dispatch -->
 - MUST use the `understand-chat` skill to query the knowledge graph for context gathering when `.understand-anything/knowledge-graph.json` exists **and is current** for the reviewed tree. A graph whose analysis commit does not descend from the reviewed base, or whose nodes do not cover the files under review, is treated as ABSENT — step 6 has the check. Its summary would otherwise enter every reviewer's brief as architectural ground truth.
+<!-- phase:end -->
 
+<!-- phase: dispatch -->
 ## Arguments
 
 The MCP endpoint appends the following below this skill prompt. **Exactly one** of `Target PR:` / `Target paths:` is present — it selects the mode:
@@ -139,43 +198,47 @@ The MCP endpoint appends the following below this skill prompt. **Exactly one** 
 - `Review document: <dir>/review-<#>.md` or `<dir>/review-<#>.<k>.md` — the exact, pre-resolved write target for this round, used verbatim: a file that does not exist yet. Round 1 of a review takes the first form and every later round the second. Do NOT glob the directory to recompute it.
 - `Review round: <k>` — which round of the review this run writes: `1` on a fresh review, and on a re-review one more than the round it was seeded from. It is the `<k>` of the template's pass line, the `<k>` in this round's `## Pass <k>` heading, and the `pass` field of the metadata file — one number, supplied here, never derived by reading a pass line and incrementing it.
 - `Review metadata: <dir>/review-<#>[.<k>].meta.json` — where step 2 records the code state this round reviewed, named after the document it sits beside.
+- `Round token: <token>` — minted by the endpoint with this round's dispatch record, written to `<dir>/dispatch/<token>/round.json`. Step 2 records it in the metadata, step 7 registers the reviewers against it, and the two later phases are called with it. Absent only when no `Review document:` was injected.
 
   *Why: `sdlc://review-rationale` §R3 — read it if you are tempted to recompute the iteration yourself.*
 <!-- rereview:begin -->
 - `Re-review: review-<#>` — *(re-review only)* marks the run as a further round of review `<#>`, present only when the user passed `--verify <#>`. Its presence is what switches the **(re-review)** behavior on.
 - `Seeded document: <path>` — *(re-review only)* the latest existing round of the review, which this round was seeded from. READ it; never write it.
+- `Seeded-role coverage warning: …` — *(re-review only)* names the seeded findings' roles this pass does not cover (a narrowing `--roles`, or an unreadable Composition line). Every seeded finding of those roles carries unexamined and MUST be counted in `<u>` at step 8 and reported at step 11.
 <!-- rereview:end -->
-<!-- rereview:begin -->
-- `Seeded findings —` followed by the pre-rendered findings of the seeded document — *(re-review only)* the endpoint appends the parsed findings of the document being re-reviewed, under that header line. These are the findings each reviewer dispositions; do NOT re-parse the finding set from the file — the block is the authoritative enumeration, and a finding absent from it is absent from this pass. The block opens with its own `Seeded from:` provenance line, deliberately labelled differently from the `Review document:` write target above it so the two cannot be confused.
+<!-- phase:end -->
+<!-- phase: register -->
+### What this return appends
 
-  The block is an **outline** of the document on disk: every field arrives verbatim except each finding's `**Issue:**` paragraph and `**Remediation:**` checklist, which are elided behind one marker apiece and fetched with `sdlc_review_findings` at the point of use. **Step 7(0) enumerates what arrives verbatim and what does not; follow that list, not a recollection of this sentence** — one enumeration, in one place, so the two cannot drift. Reading the file is not re-deriving the finding set; the two are different jobs.
-<!-- rereview:end -->
 <!-- rereview:begin -->
-- `Seeded-role coverage warning: …` — *(re-review only)* emitted when this pass's roles do not cover the roles the seeded findings were raised under, either because an explicit `--roles` list narrowed them or because the seeded document's Composition line could not be read. It names the uncovered roles. Every seeded finding from those roles carries unexamined and MUST be counted in `<u>` at step 8 and reported at step 11 — the warning is the only signal that a blocking finding went unlooked-at this pass.
+- `Seeded findings (<N>) —` followed by one `id | severity | recorded roles` line per seeded finding, then `Routing —` with, per role, its registered reviewers and the seeded ids each is dispatched — *(re-review only)* appended by `sdlc_review_register` below this text, from the seeded document as the server parsed it when it minted the round. It is the authoritative enumeration: a finding absent from it is absent from this pass, so do NOT re-derive the set from the file. An `Unrouted` line names any id whose recorded roles have no registered reviewer; those carry unexamined. **Step 7(0) states what the enumeration does and does not carry.**
+- `Seeded-role coverage warning: …` — *(re-review only)* arrives with the dispatch return's directives (see its Arguments); count its roles' findings in `<u>` at step 8.
 <!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: dispatch -->
 <!-- iterate:begin -->
-- `Iterate mode: on` and `Iterate push policy: <never|each-round>` — *(iterate only)* the run is a round of the `sdlc_iterate` loop, which reviews committed state (step 2) and reads the document itself (step 11). A re-review may add `Confirmation answers:` and `Reverted remediations:` (step 8).
+- `Iterate mode: on` and `Iterate push policy: <never|each-round>` — *(iterate only)* the run is a round of the `sdlc_iterate` loop, which reviews committed state (step 2) and reads the document itself (step 11). On a re-review the consolidate return adds `Confirmation answers:` and `Reverted remediations:` (step 8).
 <!-- iterate:end -->
-- The bundled review-document template (also available as the `sdlc://review-template` resource, which also carries the iterate-only fields), which defines the exact structure of the document to write. It is the same template on a fresh round and a re-review — one document shape for the whole chain.
+- The review-document template, which defines the exact structure of the document to write, is NOT appended here: it arrives with the finalize return (`sdlc_review_finalize`), where the document is written, and is also available as the `sdlc://review-template` resource.
 
 **(PR mode)** The tool output also carries a `Target repo: <id>` directive identifying the repository for `gh` commands that reference issues or PRs (the upstream `<owner>/<name>` when the current repo is a fork, otherwise the current repo). Consume it in step 1 rather than re-deriving the target repo. **In paths mode there is no `Target repo` directive** — paths mode runs no `gh`, so skip step 1 entirely.
 
 ## Subagent Execution (Optional)
 
-This skill MAY itself be executed in an isolated orchestrator subagent to preserve parent context (distinct from the per-role reviewer subagents this skill spawns internally). When invoked with a `--subagent` flag, execute according to your tool:
+This skill MAY run in an isolated orchestrator subagent, distinct from the reviewer subagents it spawns, when invoked with a `--subagent` flag:
 
 **Claude Code:**
 - MUST spawn a general-purpose subagent using the Agent tool with this brief:
   > You are executing the **`review`** skill from the SDLC pipeline (`issue` → `implement` → `test` → `commit` → `pr` → `review`).
   > 1. Read the project instructions in `AGENTS.md`
-  > 2. Read and execute the complete workflow defined in this skill's markdown
-  > 3. Follow every step faithfully, especially the Invariants section
-  > 4. Return a structured summary: accomplishments, the next pipeline step prompt from the skill, and every declared artifact — `review_document_path`, `review_metadata_path`, `review_round`, `findings_count`, `blocking_count`, `incidental_count` and `pr_number` on every run, plus `findings_closed`, `findings_rejected`, `findings_added`, `findings_carried_unexamined` and `uncovered_roles` on a re-review (omit those five on a fresh round, where nothing was dispositioned). Step 11's re-review prompt reports the three deltas AND, when `findings_carried_unexamined` is non-zero, names the roles nobody covered — so a `--subagent` run that does not return all five cannot produce it. `findings_carried_unexamined` is the one that matters most: it is the number that keeps a blocking finding nobody looked at from being reported as a reviewed one.
+  > 2. Call `sdlc_review(<the arguments this tool was called with, verbatim>)` and execute the phase it returns, then the returns of the three calls it names, `sdlc_review_register`, `sdlc_review_consolidate` and `sdlc_review_finalize`
+  > 3. Follow every step faithfully, especially each phase's Invariants
+  > 4. Return a structured summary: accomplishments, the next pipeline step prompt from the skill, and every declared artifact — `review_document_path`, `review_metadata_path`, `review_round`, `findings_count`, `blocking_count`, `incidental_count` and `pr_number` on every run, plus `findings_closed`, `findings_rejected`, `findings_added`, `findings_carried_unexamined` and `uncovered_roles` on a re-review, where step 11 reports them and names any role nobody covered.
 
-- When the subagent returns, reproduce its full output to the user exactly as written — do not summarize, condense, paraphrase, or omit sections. The user needs to review the complete output to give informed approval. Do not repeat work or add your own commentary.
+- Replace the placeholder before spawning, then neither execute this return nor call `sdlc_review` yourself: the subagent's call mints the round, releasing this return's token.
+- When the subagent returns, reproduce its full output to the user exactly as written — do not summarize, condense, paraphrase, or omit sections.
 
-**Other LLM assistants:**
-- Subagent execution may not be supported in your tool. Execute the skill inline following the normal workflow.
+**Other LLM assistants:** execute the skill inline.
 
 ## Workflow
 
@@ -187,21 +250,16 @@ This skill MAY itself be executed in an isolated orchestrator subagent to preser
 4. Read project guides and styles
 5. Resolve each role's lens and mapped files
 6. Gather knowledge graph context
-7. Dispatch reviewer subagents (N per role)
+7. Register the dispatch (`sdlc_review_register`), then dispatch reviewer subagents (N per role)
 <!-- rereview:begin -->
-   — **(re-review)** dispatch in two turns with the seeded set withheld from the first, fetching each role's finding bodies before its phase-2 message
+   — **(re-review)** in two turns, as `sdlc_review_register` returns
 <!-- rereview:end -->
-8. Consolidate the findings
-<!-- rereview:begin -->
-   — **(re-review)** dispositions folded in first
-<!-- rereview:end -->
-9. Finalize the consolidated document
-<!-- rereview:begin -->
-   — **(re-review)** summarize what moved this round
-<!-- rereview:end -->
+8. Consolidate the findings — call `sdlc_review_consolidate(<Round token>)` first; its return is this step
+9. Finalize the consolidated document — call `sdlc_review_finalize(<Round token>)` first; it returns steps 9–11 and the template
 10. Write the review document
 11. Prompt the user with next steps
 
+<!-- pr:begin -->
 ### 1. Resolve target repository *(PR mode)*
 
 **In paths mode, skip this step** — there is no `Target repo` directive and no `gh` is run; go straight to step 2.
@@ -216,15 +274,17 @@ If the directive is absent — which only happens when the tool could not reach 
 **User override:** If the user explicitly asks to target the fork — by saying "fork", "on the fork", "fork #N", or similar — the target repo MUST be set to the current (fork) repo instead of the injected upstream. The user's explicit intent always takes precedence over the injected directive.
 
 All `gh` commands in subsequent steps that reference issues or PRs MUST include `--repo <target>` when the target repo differs from the current repo.
+<!-- pr:end -->
 
 ### 2. Acquire the review targets
 
 The two base modes acquire different inputs for the reviewers. Follow the subsection for the base mode the appended arguments selected.
 
 <!-- rereview:begin -->
-**(re-review)** Acquire the **current** state exactly as the active base mode does — the PR head's changed-file contents in PR mode, or the matched files' whole contents in paths mode. Reviewers judge both the seeded findings and any new defect against these current files, so this capture is mandatory; the seeded findings describe the *prior* state, not the state to read. (PR mode still verifies the local tree is at the PR head so the reviewers' reads line up with the recorded sha.)
+**(re-review)** Acquire the **current** state exactly as the base mode does: reviewers judge the seeded findings and any new defect against it, since the seeded findings describe the *prior* state.
 <!-- rereview:end -->
 
+<!-- pr:begin -->
 #### PR mode — fetch the PR metadata, diff, and commit map
 
 ```bash
@@ -268,6 +328,8 @@ git log <baseRefName>..<headRefName> --name-only --pretty=format:'%h %s'
 
 (or `gh pr view <number> --repo <target> --json commits` combined with the `--name-only` log). This yields the per-commit `(<sha>, <conventional-commit subject>, <touched files>)` tuples. Hold this **branch commit map** for use in step 8: it fills the header commit map, attributes each finding's `file:line` to the commit that owns that file, and builds the fixup mapping. Do NOT improvise shas — derive them from this command.
 
+<!-- pr:end -->
+<!-- paths:begin -->
 #### PATHS mode — expand the paths and capture file contents
 
 There is no PR, no remote diff, and no commit map in this mode. Instead, expand the literal paths and globs from the `Target paths:` directive against the working tree and collect the files that match:
@@ -281,6 +343,8 @@ git ls-files -- <each Target paths entry>
 Resolve every entry: a literal path contributes that file (warn if it does not exist); a glob contributes every working-tree file it matches. Deduplicate the union into the **matched file set**. If the union is empty, see the "no files matched" edge case below.
 
 **Capture each matched file's WHOLE contents** (not a diff) — this exact text is interpolated into each reviewer's brief in step 7 (reviewers are spawned into fresh contexts and do NOT inherit your reads). Skip binary files (note them to the user). There is no `headRefOid`, no PR-head verification, and no commit map: the reviewers review the artifacts exactly as they stand in the working tree, and step 8 omits all commit-attribution.
+
+<!-- paths:end -->
 
 #### Record the reviewed state (all modes)
 
@@ -357,6 +421,7 @@ cat > "$meta" <<EOF
   "tree": $(q "$tree"),
   "head": $(q "$head"),
   "worktree_dirty": $dirty,
+  "round_token": "<Round token>",
   "head_matches_target": <true|false — PR mode only; omit this WHOLE LINE in paths mode. See below>,
   "target_head": <the headRefOid sha, quoted — omit this WHOLE LINE, trailing comma included, whenever head_matches_target is true or absent>,
   "captured_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -364,7 +429,7 @@ cat > "$meta" <<EOF
 EOF
 ```
 
-Only the `<…>` placeholders are yours to substitute; every `$` field is filled by the shell. `pass` is the `Review round:` directive, verbatim. On the `none` path `base` and `tree` are empty, which `q()` serialises as JSON `null`; on the `unanchored` path only `base` is. Neither is a failure to retry, and neither stops the review: tell the user the state could not be anchored and carry on to step 3, since the reviewers' findings are the round's deliverable.
+Only the `<…>` placeholders are yours to substitute; every `$` field is filled by the shell. `pass` is the `Review round:` directive, verbatim, and `round_token` the `Round token:` directive. The block overwrites whatever metadata the path already holds, and a resumed round MUST run it again: a round killed mid-review leaves its metadata behind, and that file is not evidence this round was dispatched. On the `none` path `base` and `tree` are empty, which `q()` serialises as JSON `null`; on the `unanchored` path only `base` is. Neither is a failure to retry, and neither stops the review: tell the user the state could not be anchored and carry on to step 3, since the reviewers' findings are the round's deliverable.
 
 *Why: `sdlc://review-rationale` §R4.2 — read it if the tree SHA changes between rounds on unchanged code, or if you are about to drop the `top` anchor or seed the index from `HEAD`.*
 
@@ -379,7 +444,7 @@ Only the `<…>` placeholders are yours to substitute; every `$` field is filled
 ### 3. Resolve the review-document path
 
 <!-- rereview:begin -->
-**(re-review)** The injected `Review document:` line names the NEXT round of the review — `review-<#>.<k>.md`, a file that does not exist yet — and `Seeded document:` names the round it was seeded from, which is read and never written. There is no new review number to compute. Apart from that, this step reads exactly as it does for a fresh round.
+**(re-review)** `Review document:` names the NEXT round, `review-<#>.<k>.md`, which does not exist yet; `Seeded document:` names the round it was seeded from, read and never written.
 <!-- rereview:end -->
 
 **The write target is injected — use it verbatim.** For the review/produce flow the endpoint appends a `Review document:` line that IS the exact path to write this round to. Do NOT create the directory or file yet — that happens in step 10.
@@ -439,6 +504,8 @@ For each role, spawn **N independent reviewer subagents** (N = reviewers per rol
 
 *Why: `sdlc://review-rationale` §R14.4 — read it before deriving how much scope to hand a reviewer, or before withholding an extension you are unsure of.*
 
+**Register the dispatch before spawning any reviewer.** Call `sdlc_review_register(<Round token>, reviewers=[{"role": "<stem>", "reviewer": "<stem>-<n>"}, …])` naming every reviewer you are about to spawn. **(re-review)** The server routes the seeded ids to them itself, and its return carries the re-review dispatch protocol, the seeded enumeration and the routing: read it before spawning anyone. The server writes them into the round's dispatch record, which survives context compaction and a server restart, so step 8's count of the reviewers dispatched a finding rests on that record rather than on recall; `sdlc_review_consolidate` refuses a round with no registered reviewer. Registering again before step 8 adds reviewers, or replaces the one with the same `reviewer` name.
+
 **Claude Code:** Spawn each reviewer using the Agent tool. Run all reviewers concurrently where the tool allows. A reviewer is spawned into a fresh, isolated context: it inherits none of your reads, so every input it needs MUST be interpolated into its brief (replace each `<…>` placeholder with the actual value before spawning). Each reviewer's brief MUST include:
 
 > You are a **reviewer** for the SDLC `review` skill, assigned the **`<role-stem>`** role.
@@ -457,32 +524,34 @@ For each role, spawn **N independent reviewer subagents** (N = reviewers per rol
 > - **(PR mode)** Read each in-scope changed file from the local checkout. Interpolate exactly one of these, chosen by whether step 2's PR-head verification actually succeeded: **(verified)** "the checkout is at the PR head `<sha>`, so your `file:line` references line up with the diff above"; **(not verified)** "the checkout is at `<HEAD sha>`, which does **not** match the PR head `<headRefOid>` — line numbers may not correspond to the diff above, so prefer file-level references and say so whenever you cite a line." Never assert the first when step 2 continued past a mismatch: the reviewer has no way to check it, and a wrong reference seeded into the document is carried into every later round and costs one of them a disposition to undo. If a changed file is a test, also read the module it tests (and vice versa). **(paths mode)** Your in-scope files' whole contents are supplied above; you MAY read any other file for context, and if an in-scope file is a test, also read the module it tests (and vice versa). Drop the PR-head / `<sha>` wording in paths mode — there is no PR head.
 > - **(PR mode) Sweep the acceptance criteria before you finish.** For each criterion in the issue above, identify the code that should satisfy it and verify that it does. **A change that should have been made and was not is a first-class finding** — the strongest one a review can make, and the only one a diff cannot show you, because an omission leaves no trace in it. Reference it at the file level, or as `issue acceptance criterion #<n>` where no single file applies, and say what you looked at to conclude the code is absent rather than elsewhere. *(In paths mode there are no criteria to sweep; skip this bullet.)*
 > - Investigate through your assigned lens: apply the focus areas your role's lens / blocking policy defines above. **Only** when your role is `general-purpose` (or its document does not enumerate its own focus) fall back to the generic checklist: guide compliance (cite the specific MUST / SHALL / SHOULD rule), naming and convention drift, coverage regressions (new public APIs without tests, removed tests without justification), correctness bugs (logic errors, race conditions, missing error handling at boundaries, incorrect API use), and code quality (unnecessary complexity, dead code, duplicated logic). Do not pull yourself off your lens to chase items the generic list names but your role does not.
-> - Return **structured findings only** — for each: a short title, severity, a basis, a reference, the issue with concrete evidence, a recommended remediation (and any alternatives), and optional tests-to-add. The reference is `file:line` when a single line applies; otherwise use a file-level reference (`<file>`) or a cross-cutting one (`(cross-cutting — no single line)`; in PR mode an issue-level `issue acceptance criterion #<n>` is also available). Omissions and file-spanning architectural concerns are first-class findings even without a line — raise them. **(PR mode only)** Do NOT attribute a commit sha — the orchestrator owns commit attribution in step 8. *(In paths mode there are no commits to attribute, so there is nothing to omit here.)* Do NOT write a file, do NOT post to GitHub, do NOT consolidate — return your raw findings to the orchestrator.
+> - Return **structured findings only** — for each: a short title, severity, a basis, a reference, **(PR mode)** the acceptance criterion it traces to, or `none`, the issue with concrete evidence, a recommended remediation (and any alternatives), and optional tests-to-add. The reference is `file:line` when a single line applies; otherwise use a file-level reference (`<file>`) or a cross-cutting one (`(cross-cutting — no single line)`; in PR mode an issue-level `issue acceptance criterion #<n>` is also available). Omissions and file-spanning architectural concerns are first-class findings even without a line — raise them. **(PR mode only)** Do NOT attribute a commit sha — the orchestrator owns commit attribution in step 8. *(In paths mode there are no commits to attribute, so there is nothing to omit here.)* Do NOT write a file, do NOT post to GitHub, do NOT consolidate — return your raw findings to the orchestrator.
 
 *Why: `sdlc://review-rationale` §R13.1 — read it before dropping an off-issue finding a reviewer returned, rather than tiering it.*
 
+<!-- phase:end -->
+<!-- phase: register -->
+### 7. Dispatch reviewer subagents — the re-review protocol
+
 <!-- rereview:begin -->
-**(re-review) 0. Know what the seeded block carries, and what it does not.** The block is the seeded document's own structure with each finding's issue text and remediation checklist elided. Everything else arrives **verbatim** and needs no read-back: each finding's role / agreement attribution and full title (they are in the heading, not reconstructed from it), each `Tests to add` line, the seeded round's own `## Pass <k> — cross-cutting decisions` section, and the **Rejected in earlier passes**, **Retired ids** and **Closed this round** ledgers.
+**(re-review) 0. Know what the seeded enumeration carries, and what it does not.** It carries each seeded finding's id, severity and recorded roles, and the server's routing of those ids to the reviewers you registered. Nothing else of the seeded document is in this conversation: titles, references, `Tests to add` lines, the seeded round's own `## Pass <k> — cross-cutting decisions` section and the **Rejected in earlier passes**, **Retired ids** and **Closed this round** ledgers are read from the `Seeded document:` file itself.
 
-One **second** class of content can be elided besides the finding bodies, and this is the one enumeration that says so: a document written before rounds were separate files may carry several `## Pass <k>` sections, and every one earlier than its header's pass counter is replaced by a supersession marker. They are intact in the `Seeded document:` file. A round written by this version of the skill carries only its own section, so on those there is nothing to elide.
+*Why: `sdlc://review-rationale` §R15.1 — read it before treating the enumeration as the document.*
 
-*Why: `sdlc://review-rationale` §R15.1 — read it before reading the document back for a field the block already carries.*
+Above all it does not carry each finding's **body** — the `**Issue:**` paragraph and the `**Remediation:**` checklist. Fetch the bodies you act on with `sdlc_review_findings(<the Seeded document path>, [<ids>])`, batching a whole reviewer's routed ids in one call. A batch too large for one return is cut, and its closing `Not rendered (return limit):` line names the call that fetches the rest — make it. This fetch is **required, not advisory**: a disposition is judged against a body, so applying one to a finding you have not fetched is applying it to text you never read.
 
-What it does NOT carry is each finding's **body** — the `**Issue:**` paragraph and the `**Remediation:**` checklist, replaced by one marker per finding. Fetch the bodies you act on with `sdlc_review_findings(<the Seeded document path>, [<ids>])`, batching a whole role's subset in one call. This fetch is **required, not advisory**: a disposition is judged against a body, so applying one to a finding you have not fetched is applying it to text you never read.
-
-**The seeded document is read, never written.** This round goes to a new file, so the `Seeded document:` path stays exactly as the last round left it and is the ground truth for everything you carry: build step 9's document by reading it, not by recalling the block.
+**The seeded document is read, never written.** This round goes to a new file, so the `Seeded document:` path stays exactly as the last round left it and is the ground truth for everything you carry: build step 9's document by reading it, not by recalling the enumeration.
 
 *Why: `sdlc://review-rationale` §R7.1 — read it if you are about to rely on recall, or to edit the seeded document.*
 
 What a new round carries forward is not uniform. Each carried finding keeps its heading, role attribution, full title, body and `Tests to add` line **unchanged**. `Retired ids` and **Rejected in earlier passes** are cumulative: copy them **and extend** them — step 8 appends every id that leaves the tiers to `Retired ids`, appends every rejection to the ledger, and removes an id from `Retired ids` when a finding is re-opened. **Closed this round** and the cross-cutting section are **per round**: write this round's only, and do not copy the seeded round's — they stay in the file that recorded them.
 
-**Reconcile the counts while you are here.** Compare the file's finding ids against the ids in the block, whose `Findings (N):` line states the count. Compare **id sets**, not counts, and get the file's set from the parser itself — across all three tiers, and outside fenced code blocks — by calling the fetch tool with an EMPTY id list:
+**Reconcile the counts while you are here.** Compare the file's finding ids against the ids in the enumeration, whose `Seeded findings (<N>)` line states the count. Compare **id sets**, not counts, and get the file's set from the parser itself — across all three tiers, and outside fenced code blocks — by calling the fetch tool with an EMPTY id list:
 
 `sdlc_review_findings(<the Seeded document path>, [])`
 
-It returns one `id / severity / reference / title` line per finding, then an `Outside any tier:` line, then a trailing `Ids:` line; compare `Ids:` against the block's ids, and treat a non-empty `Outside any tier:` as a failure in its own right.
+It returns one `id / severity / reference / title` line per finding, then an `Outside any tier:` line, then a trailing `Ids:` line; compare `Ids:` against the enumeration's ids, and treat a non-empty `Outside any tier:` as a failure in its own right.
 
-**Call the parser; do not re-implement it.** The tool runs the same `parse_review_document` that produced the seeded enumeration, so the two id SETS cannot disagree; `Outside any tier:` is the side that can. STOP on either a set mismatch or a non-empty `Outside any tier:` and tell the user which heading drifted — the seeded document is theirs to repair, since this skill does not write earlier rounds. Do NOT substitute `grep -c '^### '`, a hand-written `awk`, or a shell-out to `uv run python -c "from sdlc import ..."`: every hand-rolled scanner here has been wrong in the direction that costs the round, and the shell-out resolves against the REVIEWED project's environment, where this package is not installed. On a real mismatch, STOP and name the ids present in the file but missing from the block.
+**Call the parser; do not re-implement it.** The tool runs the same `parse_review_document` that produced the seeded enumeration, so the two id SETS cannot disagree; `Outside any tier:` is the side that can. STOP on either a set mismatch or a non-empty `Outside any tier:` and tell the user which heading drifted — the seeded document is theirs to repair, since this skill does not write earlier rounds. Do NOT substitute `grep -c '^### '`, a hand-written `awk`, or a shell-out to `uv run python -c "from sdlc import ..."`: every hand-rolled scanner here has been wrong in the direction that costs the round, and the shell-out resolves against the REVIEWED project's environment, where this package is not installed. On a real mismatch, STOP and name the ids present in the file but missing from the enumeration.
 
 *Why: `sdlc://review-rationale` §R7.2 — read it if the reconciliation reports ids you cannot find.*
 
@@ -497,25 +566,25 @@ That ordering is **structural, not an instruction**. A brief is read as a single
    > - Stay available after you reply: a follow-up message will arrive with a second task, and it will ask you about the findings you are about to return. Keep them individually addressable rather than compressing them into a summary.
 
    It discloses nothing about what a prior round found, so it costs the blindness guarantee nothing — and phase 2 depends on the reviewer still holding its phase-1 findings per-finding, which a reviewer that believes its reply is terminal has no reason to do.
-2. Collect its phase-1 findings.
-3. **Phase 2 — reconcile.** **Fetch the bodies first.** The seeded block carries this role's findings with their bodies elided, and a reviewer cannot disposition a finding it was not shown — call `sdlc_review_findings(<the Seeded document path>, [<this role's seeded ids>])` and compose the message from what it returns. You MUST NOT interpolate a marker, a heading alone, or your own summary of a finding in place of its body. Then send the SAME reviewer a follow-up message carrying those findings. It still holds its phase-1 context, so it reconciles against work it has already done rather than forming an opinion for the first time.
+2. Collect its phase-1 findings. This is not its return: dispatch ends only once its phase-2 disposition block is in.
+3. **Phase 2 — reconcile.** **Fetch the bodies first.** The routing names the ids this reviewer is dispatched, and a reviewer cannot disposition a finding it was not shown — call `sdlc_review_findings(<the Seeded document path>, [<this reviewer's routed ids>])`, then the call any `Not rendered` line names, and compose the message from what it returns. You MUST NOT interpolate a marker, a heading alone, or your own summary of a finding in place of its body. Then send the SAME reviewer a follow-up message carrying those findings. It still holds its phase-1 context, so it reconciles against work it has already done rather than forming an opinion for the first time.
 4. Collect its dispositions, and **reconcile them against the subset you dispatched.** Compare the returned ids against the ids you sent that reviewer. Re-send any missing ids to the same reviewer once, then fall back to carry, recording which ids took that path so the pass header's `<u>` can distinguish them.
 
    *Why: `sdlc://review-rationale` §R7.4 — read it if a reviewer returns fewer dispositions than you dispatched.*
 
-**Claude Code:** spawn a **`general-purpose`** subagent with the Agent tool for phase 1 — **never a fork**, which inherits this context including the seeded block and voids the blindness this dispatch exists to create — then continue that same agent with `SendMessage` for phase 2. Here the guarantee is **structural**, and it is worth stating precisely rather than overstating: **the phase-1 prompt contains no seeded-finding text, and the phase-1 brief forbids reading `.sdlc/reviews/`**. Both halves rest on the reviewer starting from a fresh context, so the type is named here rather than left to the harness default.
+**Claude Code:** spawn a **`general-purpose`** subagent with the Agent tool for phase 1 — **never a fork**, which inherits this context including the seeded enumeration and voids the blindness this dispatch exists to create — then continue that same agent with `SendMessage` for phase 2. Here the guarantee is **structural**, and it is worth stating precisely rather than overstating: **the phase-1 prompt contains no seeded-finding text, and the phase-1 brief forbids reading `.sdlc/reviews/`**. Both halves rest on the reviewer starting from a fresh context, so the type is named here rather than left to the harness default.
 
 **Other LLM assistants:** where agent messaging is unavailable, run the two phases as two separate inline passes per role, and do not read the seeded set until the phase-1 findings are written down. **The guarantee is NOT the same on this path, and this skill will not claim it is.** The ordering here is instructional, and instructional ordering is better than none, but it is not blindness. Two consequences follow and both are mandatory: step 8's rediscovery-outranks-close weighting does NOT apply to a role run inline — treat such a rediscovery as ordinary agreement — and the pass header MUST record that phase-1 blindness was unavailable for those roles, so a later pass reading the document knows which weighting was in force.
 
 *Why: `sdlc://review-rationale` §R7.3 — read it if you are running inline and unsure what the ordering does and does not buy.*
 
-**Scoping the seeded subset.** Route each seeded finding to the reviewers of **every role recorded on it** that is in this pass's role list, rather than by matching its `Reference` against a file set. The document records `<role(s) / reviewer agreement>` and step 8 deliberately produces multi-role entries, so "the originating role" is not always singular: routing such a finding to one role arbitrarily halves the corroboration the step-8 and step-9 gates count. A seeded finding is unexamined only when **none** of its recorded roles ran; step 8 then carries it unchanged and records that it was not re-examined.
+**Scoping the seeded subset.** The server has routed each seeded finding to the reviewers of **every role recorded on it** that you registered, rather than by matching its `Reference` against a file set, and to every reviewer when its heading records no role it can read; use the routing as given. The document records `<role(s) / reviewer agreement>` and step 8 deliberately produces multi-role entries, so "the originating role" is not always singular: routing such a finding to one role arbitrarily halves the corroboration the step-8 and step-9 gates count. A seeded finding is unexamined only when **none** of its recorded roles ran — the `Unrouted` line; step 8 then carries it unchanged and records that it was not re-examined.
 
 *Why: `sdlc://review-rationale` §R7.4 — read it if you are about to route seeded findings by their file reference.*
 
 The phase-2 message to each reviewer:
 
-> - **Phase 2 — reconcile.** Your own findings are settled and recorded. Now read the seeded findings below — the subset your role raised in the previous round — and return exactly one disposition for each, with concrete evidence quoted from the current file: `<the seeded findings for this role>`
+> - **Phase 2 — reconcile.** Your own findings are settled and recorded. Now read the seeded findings routed to you below — those your role raised in the previous round, and any whose role the record could not read — and return exactly one disposition for each, with concrete evidence quoted from the current file: `<the findings routed to this reviewer, as sdlc_review_findings returned them>`
 >   - **close** — the remediation the finding calls for is present. Quote the text that shows it was addressed.
 >   - **reject** — the finding does not hold up as written: it cites a guide rule that is not in the guide text you were given, names the wrong symbol or reference, or carries a severity your lens does not support. Say which, and give either the corrected finding or a recommendation to withdraw it outright.
 >   - **carry** — the defect is still present and the finding still states it correctly. Quote the evidence that it remains.
@@ -523,7 +592,7 @@ The phase-2 message to each reviewer:
 > - Ask two separate questions of each seeded finding: **was its stated remediation applied?** and **does the finding still hold?** Close a `defect` finding by naming the pin — the test that now passes, or its own artifact — as `pin files: <paths>; pin command: <command>`, from the remediation commit's `Pin:` line in `git log` where there is one.
 > - Where one of your phase-1 findings describes the same defect as a seeded finding, say so and **carry the seeded one** — do NOT raise both. The seeded finding keeps its id, which earlier rounds and the implement loop cite. Where no seeded finding matches, your phase-1 finding stands on its own as new.
 > - A defect introduced by the remediation of a seeded finding is a **new finding**, not a disposition; raise it normally.
-> - Findings rejected in earlier passes, with the reasoning that rejected them: `<the Rejected in earlier passes ledger>`. This is given to you and NOT to your phase-1 self, deliberately. If one of your phase-1 findings restates a ledger entry, say so: either accept the recorded reasoning, or **re-open** it explicitly and say what the earlier rejection missed. Do not silently raise it again under a new id.
+> - Findings rejected in earlier passes, with the reasoning that rejected them: `<the Rejected in earlier passes ledger, read from the Seeded document file>`. This is given to you and NOT to your phase-1 self, deliberately. If one of your phase-1 findings restates a ledger entry, say so: either accept the recorded reasoning, or **re-open** it explicitly and say what the earlier rejection missed. Do not silently raise it again under a new id.
 > - Open your reply with a disposition block — one line per seeded finding, every finding you were given getting exactly one line — then the evidence for each below it:
 >
 >   ```
@@ -536,14 +605,29 @@ The phase-2 message to each reviewer:
 >   Five `|`-separated fields: the finding id; the disposition (`close`, `reject`, `carry`, or `reopen` for a ledger entry you are re-opening); whether its stated remediation was applied (`yes`, `no`, or `—` where the question does not arise); whether one of your phase-1 findings independently rediscovered the defect (`rediscovered`, else `—`); and the evidence, quoted from the current file. A `reopen` line is keyed on the **ledger** id rather than on a seeded finding — it is the only disposition that is not one-per-seeded-finding, and it is the signal that keeps a wrongly rejected blocking finding from blocking forever, so it gets a slot rather than riding in prose. The separator is `|` rather than ` — ` because `—` is also the empty value of the `applied` and `rediscovered` fields, and a line carrying both reads as two em-dash fields. Do not hedge a disposition; if you genuinely cannot settle one, write `carry` and say why.
 
 <!-- rereview:end -->
-**Other LLM assistants:** If subagents are unavailable, perform each role's review inline, one role at a time, holding each role's findings — and, in a re-review, its dispositions — separately so they can be consolidated in step 8.
+<!-- phase:end -->
+<!-- phase: dispatch -->
+**Other LLM assistants:** If subagents are unavailable, perform each role's review inline, one role at a time, holding each role's findings — and, in a re-review, its dispositions — separately so they can be consolidated in step 8. **(re-review)** Run every role's phase-1 pass and write its findings down before calling `sdlc_review_register`: its return carries the seeded set.
 
+**The consolidation contract.** Step 8 arrives with the consolidate return and applies its rules to what you hold when dispatch ends, so keep, per reviewer, exactly as returned: its role and, on a re-review, the seeded ids it was routed; each finding's title, severity, basis with its quote or artifact output, reference and evidence, and **(PR mode)** its acceptance criterion, or `none`; and step 2's reviewed state (`head`, `tree`, and whether the PR-head check passed).
+<!-- phase:end -->
+<!-- phase: register -->
+<!-- rereview:begin -->
+**(re-review)** Keep each reviewer's disposition block verbatim too, with the quoted remediating text for each close, the rediscovery claims and each `defect` close's pin files and command, and which ids were re-sent after a missing disposition and which fell back to carry.
+<!-- rereview:end -->
+<!-- phase:end -->
+<!-- phase: dispatch -->
+
+**Dispatch ends here.** When every reviewer registered with `sdlc_review_register` has returned, call `sdlc_review_consolidate(<Round token>)`. Its return is step 8, with the dispatch record the server holds for this round.
+
+<!-- phase:end -->
+<!-- phase: consolidate -->
 ### 8. Consolidate the findings
 
 <!-- rereview:begin -->
 **(re-review)** Fold the seeded findings' dispositions in FIRST, then run the consolidation below over the reviewers' new findings — with one change to its scope, stated here because it is easy to miss: **"Merge across roles" runs over the union of the CARRIED seeded findings and this pass's new findings, not over the new findings alone.** Seeded findings are routed by originating role, so a reviewer never sees another role's subset and cannot report a cross-role rediscovery as a disposition. Without this widening, role A's phase-1 reviewer independently finding a defect role B raised last round produces a *second open id for one defect*: `<B>` is inflated, termination is delayed, `sdlc_implement --review <#>` walks the same remediation twice, and id stability breaks. A new finding that merges with a carried one is folded INTO it, keeps the carried id, and is recorded as cross-role agreement — outranking a `close` from the originating role exactly as a same-role rediscovery does. Two roles covering one file is the ordinary configuration here, not a corner case.
 
-- **Fetch before you apply** — the seeded block elides every finding's body, so a disposition, a re-tier or a correction MUST NOT be applied to a finding whose body you have not fetched with `sdlc_review_findings`. Phase-2 dispatch already fetched each role's subset; anything you touch outside that set — a cross-role merge, a ledger re-open, a finding you are correcting in place — needs its own fetch. Reasoning about a finding from its heading is reasoning about a title.
+- **Fetch before you apply** — the seeded enumeration carries no finding's body, so a disposition, a re-tier or a correction MUST NOT be applied to a finding whose body you have not fetched with `sdlc_review_findings`. Phase-2 dispatch already fetched each reviewer's routed ids; anything you touch outside that set — a cross-role merge, a ledger re-open, a finding you are correcting in place — needs its own fetch. Reasoning about a finding from its heading is reasoning about a title.
 
   *Why: `sdlc://review-rationale` §R15.2 — read it if you are about to treat this fetch as optional the way a rationale pointer is.*
 - **Apply each disposition** — a finding whose consolidated disposition is **close** is REMOVED from the tiers and recorded in this round's **Closed this round** ledger — id, title, reference, and the reason with the remediating text quoted from the current file, which is the only place the reason for a closure is kept; one that is **rejected** is either corrected in place (re-tiered, reference fixed, evidence restated) or removed when the recommendation is to withdraw it outright; one that is **carried** stays as it is. When reviewers disagree about a seeded finding, **carry** wins over **close** — a single reviewer holding that the defect remains keeps it open — and a **reject** is applied only when no reviewer carried it. A return that does not classify cleanly ("looks addressed but I would keep an eye on it") is treated as **carry**: the safe disposition is the one that keeps a finding open, and the reviewer is the only party who read the evidence. **Every id that LEAVES the tiers — closed, or rejected-and-withdrawn — MUST be appended to the header's `Retired ids` line, in tier order.** That line is half of `max(retired ∪ open) + 1`, and nothing else in this workflow writes it. Without this write the line freezes at whatever the seeded round held, `max(retired ∪ open)` collapses to `max(open)` on the round after a closure, and a closed id is reissued to a different defect that every earlier-round and implement-loop citation of it then points at.
@@ -557,7 +641,7 @@ The phase-2 message to each reviewer:
 - **Fold phase-1 rediscoveries into the seeded finding** — where a reviewer reported that one of its phase-1 findings describes the same defect as a seeded finding, the seeded finding **carries** and the phase-1 finding is NOT added as a separate entry. Record the independent rediscovery as agreement on the carried finding: a reviewer that found the defect without being told about it is stronger evidence it remains than one that read the finding and agreed, so it outranks any **close** disposition on that finding. **Corroborate the claim before granting it that weight.** Match the claimed rediscovery against them yourself; where none matches, treat it as ordinary agreement rather than as the upgraded signal. This weighting is earned by the two-turn dispatch in step 7 — the phase-1 prompt carried no seeded-finding text, and the phase-1 brief forbade seeking it out on disk — and would be unfounded without both; it therefore does NOT apply to a role run inline, where neither condition holds.
 
   *Why: `sdlc://review-rationale` §R8.3 — read it before granting a rediscovery more weight than ordinary agreement.*
-- **A blocking finding leaves the termination predicate only with corroboration** — `reject` applies only when no reviewer carried it, and requires either **two reviewers agreeing** or an explicit user confirmation; with neither, treat it as **carry** and note the dissent. Closing a **blocking** finding MUST quote the remediating text from the current file rather than assert its presence, and unless at least **two reviewers that were dispatched that finding** returned `close` independently, the closures MUST be surfaced for explicit user confirmation at step 9 rather than as an informational summary. The count is over the reviewers that actually judged the finding, NOT over the roles whose globs cover its file: seeded findings are routed by role, so glob coverage can be two while the number of agents that ever saw the finding is `Reviewers per role` — which defaults to 1. **Re-tiering a blocking finding to incidental takes the same gate**, by the same route. Uncorroborated, the finding stays **blocking** with the dissent noted. `carry` stays autonomous. A **`defect`** close is the exception to the reviewer count, in both directions: it is settled by its pin (next bullet), and two reviewers agreeing do not settle it.
+- **A blocking finding leaves the termination predicate only with corroboration** — `reject` applies only when no reviewer carried it, and requires either **two reviewers agreeing** or an explicit user confirmation; with neither, treat it as **carry** and note the dissent. Closing a **blocking** finding MUST quote the remediating text from the current file rather than assert its presence, and unless at least **two reviewers that were dispatched that finding** returned `close` independently, the closures MUST be surfaced for explicit user confirmation at step 9 rather than as an informational summary. The count is over the reviewers that actually judged the finding, read from the dispatch record this phase carries (each reviewer's `seeded_ids`), NOT over the roles whose globs cover its file: seeded findings are routed by role, so glob coverage can be two while the number of agents that ever saw the finding is `Reviewers per role` — which defaults to 1. **Re-tiering a blocking finding to incidental takes the same gate**, by the same route. Uncorroborated, the finding stays **blocking** with the dissent noted. `carry` stays autonomous. A **`defect`** close is the exception to the reviewer count, in both directions: it is settled by its pin (next bullet), and two reviewers agreeing do not settle it.
 
   *Why: `sdlc://review-rationale` §R13.3 — read it before re-tiering a blocking finding off-issue on one reviewer's judgement.*
 
@@ -611,10 +695,17 @@ The main session agent (NOT a reviewer) merges every reviewer's findings into on
 
   *Why: `sdlc://review-rationale` §R14.3 — read it if you are tempted to drop a finding that fell outside the raising role's map.*
 - **Record the facets** — once ids are assigned, call `sdlc_review_facets([{"id": …, "reference": …}, …], "<Review metadata>")` once every round, passing every finding with no `**Subsystem:**` line — or `[]` when there is none, so the round still records its graph status — and write what it returns: a `**Subsystem:**` line on each, `unresolved (<why>)` included — reported, never dropped — and an `**Anchor:**` line only where it returned one. Give each finding a `**Nature:**` from the template's Nature legend, or `none — <why>`; no reviewer assigns one. A carried finding keeps the facets it was written with; one with no `**Subsystem:**` or `**Nature:**` line is given them now, and one whose Nature is not a value of the legend is given a current one. A finding whose `Reference` this round moved to another file loses its `**Subsystem:**` and `**Anchor:**` lines and is passed with the others. On `Facets not resolved:`, correct the call and retry once; if it is still refused, write `**Subsystem:** unresolved (<the refusal>)` on each finding and report it in step 11. With no `Review metadata:` directive, omit the second argument.
+- **A `Dispatch shortfall:` line** in the dispatch record names what was not dispatched: carry every id it names unchanged and count it in `<u>`, record a role with no reviewer in the header, and report the shortfall at step 11.
+<!-- phase:end -->
+<!-- phase: finalize -->
+#### Header and cross-cutting section (from step 8)
+
 - Populate the document header and fill the **cross-cutting decisions** section, headed `## Pass <k> — cross-cutting decisions` with `<k>` the `Review round:` directive — the same number the pass line carries. It holds this round's decisions only. *Why: `sdlc://review-rationale` §R15.4 — read it if you expected an earlier round's cross-cutting section in this document.* Fill it following the bundled template appended below this prompt exactly. **The template is the one enumeration of the header's shape** — fill every field it carries and do not work from a list restated here. A local enumeration outcompetes a general "follow the template" directive, and the two that used to be here were each shorter than the template by several load-bearing fields. **(PR mode)** also fill the **fixup mapping** section, and take the branch commit map from step 2. **(paths mode)** identify the reviewed paths in place of the PR / HEAD-sha / Closes line; **omit the branch-commit-map line, every finding's `Touched commit`, and the entire fixup-mapping section** — none of them have meaning without a PR. Keep the severity tiers, stable IDs, references, evidence, and remediation checklists exactly as in PR mode.
 
   **The Composition line is machine-read, so its shape is a contract.** `sdlc_review --verify` parses it to inherit the roles this round ran under, so the next pass dispatches them without the user restating `--roles`. Render the role stems **backticked and comma-separated, immediately after the literal `role(s)`**, and put nothing but stems between that literal and the opening parenthesis. A line it cannot read yields no roles, and the pass falls back to `general-purpose`: every seeded finding raised by another role then carries unexamined while the pass still reports progress. The endpoint says so when it happens (`Seeded-role coverage warning`), but the cheap fix is upstream: write the line in this shape every round.
 
+<!-- phase:end -->
+<!-- phase: consolidate -->
 Severity definitions. The tiers are defined by what a finding **is**, not by what it does to approval — the two are not the same question, and only the first one a reviewer can answer from the code. These are the definitions the template's legend carries; the consolidator fills that legend from here, so the two MUST say the same thing.
 
 - **Blocking** — a correctness defect, or an *incorrect intent* finding: the implementation does something other than what the originating issue asked for. Gates termination.
@@ -623,6 +714,8 @@ Severity definitions. The tiers are defined by what a finding **is**, not by wha
 
 The raising role's blocking policy is authoritative for the Blocking / Advisory split on ON-ISSUE work — a MUST / SHALL violation is the common Blocking case and a SHOULD / MAY observation the common Advisory one, but a policy need not be phrased in those terms. Relevance to the originating issue is what separates Incidental from both, and relevance is **not role-relative**: two roles disagreeing about it are disagreeing about the issue, not about their lenses.
 
+<!-- phase:end -->
+<!-- phase: finalize -->
 ### 9. Finalize the consolidated document
 
 Render the full consolidated document and present it to the user as informational. On a **fresh round** there is no approval gate to clear before writing: the document is written autonomously as the final step (step 10). Presenting it gives the user visibility into what was found and a chance to steer follow-up: they MAY
@@ -643,7 +736,7 @@ Fold any such adjustments into the document, then proceed straight to writing it
 - List every **blocking** `close` that fewer than **two reviewers that were dispatched that finding** returned independently — and every blocking **`defect`** close whose pin step 8 did not verify, whatever its reviewer count; a verified pin is never listed. Quote, for each, the remediating text from the current file. Ask the user to confirm the closures explicitly. **STOP here and wait for the user's answer.** Do not infer it, and do not proceed on the assumption that they would confirm. Anything they do not confirm explicitly is **carry** with the dissent noted.
 - List every **blocking** `reject` that neither two reviewers agreed on nor the user has already confirmed. Ask for that confirmation, and treat anything unconfirmed as **carry** with the dissent noted.
 - List every **blocking** finding this pass would re-tier to **incidental**, with the criterion it was judged not to trace to. That move removes it from the termination predicate as surely as a reject does, so it takes the same corroboration; anything unconfirmed stays **blocking** with the dissent noted.
-- **Reconcile the fetched set against the dispositioned set.** Every finding this pass closes, rejects, re-tiers or corrects MUST appear in the set of ids passed to `sdlc_review_findings` during step 7. Where an id was dispositioned without being fetched, STOP and say which: the disposition rests on a heading, and no marker in the outline can tell you what the body said. Fetch it and re-derive that one disposition before continuing. This is the same read-back-from-ground-truth the id reconciliation performs; without it the fetch is the one load-bearing rule in this skill that nothing verifies.
+- **Reconcile the fetched set against the dispositioned set.** Every finding this pass closes, rejects, re-tiers or corrects MUST appear in the set of ids passed to `sdlc_review_findings` during step 7. Where an id was dispositioned without being fetched, STOP and say which: the disposition rests on an id and its recorded roles, and nothing in the enumeration can tell you what the body said. Fetch it and re-derive that one disposition before continuing. This is the same read-back-from-ground-truth the id reconciliation performs; without it the fetch is the one load-bearing rule in this skill that nothing verifies.
 - Where none of the three lists has an entry — the case at a composition of several reviewers per role; at the default of one reviewer per role, expect entries — say so in one line and continue without a gate. The gate is a function of the composition, not a step to perform ceremonially.
 
 <!-- iterate:begin -->
@@ -670,7 +763,7 @@ mkdir -p "<Review document directory>"
 [ -e "<Review document>" ] && { echo "review: <Review document> already exists — refusing to overwrite it" >&2; exit 1; }
 ```
 
-Then write the file — one document, whole.
+Before writing, check that the header's `**Round token:**` line carries the `Round token:` directive verbatim. Then write the file — one document, whole.
 
 *Why: `sdlc://review-rationale` §R15.3 — read it before splitting the review document into one file per finding.*
 
@@ -729,30 +822,24 @@ When `<c>`, `<r>` and `<a>` are all zero, no finding changed. Say so, then conti
 
 DO NOT proceed on your own.
 
+<!-- phase:end -->
+<!-- phase: dispatch, consolidate, finalize -->
 ## Edge Cases
 
-**Paths mode runs no `gh` and posts nothing:** In paths mode the skill performs no repo resolution, no PR fetch, and no commit-map enumeration — there is no GitHub interaction at all. The document lands under the endpoint-computed `.sdlc/reviews/<slug>/` directory.
-
-*Why: `sdlc://review-rationale` §R12.1 — read it before running any `gh` command in paths mode.*
-
+<!-- phase:end -->
+<!-- phase: dispatch -->
 **No files matched the paths/globs (paths mode):** If expanding the `Target paths:` entries against the working tree yields no files (every literal path is missing and every glob matches nothing), inform the user that nothing matched, list the entries you tried, and stop — there is nothing to review and no document is written. If only some entries are empty, note the misses and proceed with the files that did match.
 
 **PR is already merged or closed (PR mode):** Inform the user that the PR is not open and stop.
 
+<!-- phase:end -->
+<!-- phase: finalize -->
 **No findings:** If every reviewer returns clean, present the empty-findings document (header plus empty severity tiers) as informational (step 9) and write it autonomously (step 10) so the round is recorded; inform the user that no issues were found and the target looks clean. On a fresh round there is no approval gate on the review (produce) document — the empty-findings document is written the same way a document with findings is.
 
 *Why: `sdlc://review-rationale` §R12.2 — read it before treating a clean round as a reason to skip the document.*
 
-<!-- rereview:begin -->
-**A finding heading the parser cannot read (re-review):** `sdlc_review --verify` fails before this skill is dispatched, with `ValueError: … unparsed finding heading in a severity tier: '### B2 - …'`. The review's latest round has been hand-edited into a heading that is not `### <id> — <title>` with a spaced em dash — an en dash or a hyphen is the usual cause.
-
-*Why: `sdlc://review-rationale` §R12.3 — read it before trying to repair a seeded document the parser refused.*
-<!-- rereview:end -->
-
-<!-- rereview:begin -->
-**Re-review target has no review document:** This is raised upstream by the tool before this skill runs — when the target has no round of review `<#>` (the directory is absent or that review is missing), `sdlc_review --verify <#>` raises a `ValueError` and the skill is never dispatched. You will not reach this skill with a missing review document, so there is no in-skill fallback to handle; the user sees the tool's error and runs a fresh `review` first.
-<!-- rereview:end -->
-
+<!-- phase:end -->
+<!-- phase: finalize -->
 <!-- rereview:begin -->
 **Every seeded finding closes (re-review):** When every seeded finding is closed and no new one is raised, the new round is written with empty severity tiers, a pass header recording the closures, and a **Closed this round** entry for each. Write it exactly as usual, so the chain's completion is recorded, then give the `<B>` == 0 next-step prompt.
 <!-- rereview:end -->
@@ -763,16 +850,14 @@ DO NOT proceed on your own.
 *Why: `sdlc://review-rationale` §R12.4 — read it before skipping the document for a round where nothing changed.*
 <!-- rereview:end -->
 
+<!-- phase:end -->
+<!-- phase: dispatch, consolidate -->
 **No originating issue in paths mode (the incidental tier is unavailable):** Paths mode reviews files as they stand, with no PR and no linked issue, so there is nothing for a finding's relevance to be tested against. Tier 3 is omitted from the document, the reviewer brief drops both the issue slot and the third classification, and an observation that would have been incidental in PR mode is **Advisory** there — it is still real, it still does not gate, and it is still recorded. Do not invent a stand-in for the issue: the paths a run was given say which files to read, not what work was asked for.
 
 *Why: `sdlc://review-rationale` §R13.5 — read it if you are about to substitute something for the missing issue in paths mode.*
 
-**No linked issue (PR mode — the endpoint reports `Resolved issue: unresolved`):** Ask the user which issue the PR addresses; do not guess the `.sdlc/reviews/issue-#<N>/` path. *(Paths mode has no linked issue and uses the injected `<slug>` directory, so this never arises there.)*
-
-**Unknown / misspelled role:** A requested role with no discovered document (not among `sdlc_roles`, or whose `sdlc://guides/role/<stem>` read returns `Error: guide ... not found`) MUST halt the run with a corrective prompt asking the user to fix the role name. Do NOT dispatch a reviewer with an empty or error lens.
-
-**A role exists but has no `guide-map.role` entry:** `sdlc_role_scope` returns empty for it just as it does for an unmapped role. Warn the user the role will contribute nothing (it is not scoped to any files), then skip it.
-
+<!-- phase:end -->
+<!-- phase: dispatch -->
 **A role maps to globs that match none of the reviewed files:** Note in the header that the discovered, mapped role had no in-scope files on this target (the PR's changed files, or paths mode's matched files) and skip its reviewers; it contributes no findings.
 
 **Binary files:** Binary files MUST be skipped during analysis — in both the PR diff and a paths-mode match. Note their presence to the user but do not attempt to review them.
@@ -782,3 +867,4 @@ DO NOT proceed on your own.
 *Why: `sdlc://review-rationale` §R12.5 — read it before deciding how much of a large diff to put in each brief.*
 
 **Files outside the repository's guide coverage:** If reviewed files are in a language or domain not covered by any project guide, review them for general correctness and code quality only. Do not fabricate guide requirements that do not exist.
+<!-- phase:end -->

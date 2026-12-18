@@ -51,10 +51,11 @@ This skill MAY be executed in an isolated subagent to preserve parent context. W
 - MUST spawn a general-purpose subagent using the Agent tool with this brief:
   > You are executing the **`role`** skill from the SDLC pipeline tooling.
   > 1. Read the project instructions in `AGENTS.md`
-  > 2. Read and execute the complete workflow defined in this skill's markdown
+  > 2. Call `sdlc_role(<the arguments this tool was called with, verbatim>)` and execute the workflow it returns
   > 3. Follow every step faithfully, especially the Invariants section
   > 4. Return a structured summary: key artifacts (`role_name`, `role_path`) and the `guide-map.role` globs mapped to the role
 
+- Replace the placeholder with the arguments before spawning.
 - The subagent drafts the role document and its mapping and returns them for approval; nothing is written until the user explicitly approves (the approval-gate Invariant applies inside the subagent — it MUST NOT write before approval). When the subagent returns, reproduce its full output to the user exactly as written so the user can give informed approval — do not summarize, condense, paraphrase, or omit sections, and do not repeat work or add your own commentary.
 
 **Other LLM assistants:**

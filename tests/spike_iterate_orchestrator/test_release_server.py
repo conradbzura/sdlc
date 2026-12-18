@@ -24,23 +24,23 @@ def root(tmp_path, monkeypatch, mocker):
 
 
 async def _register(routes):
-    reply = await release_server.sdlc_review_register(NEXT_ROUND, routes, str(SEEDED_RELATIVE))
+    reply = await release_server.sdlc_spike_register(NEXT_ROUND, routes, str(SEEDED_RELATIVE))
     return re.fullmatch(r"Round token: ([0-9a-f]{16})", reply).group(1)
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_register_should_refuse_a_document_outside_the_reviews_directory(root):
+async def test_sdlc_spike_register_should_refuse_a_document_outside_the_reviews_directory(root):
     """Test the dispatch record lives beside a round document only.
 
     Given:
         A round document path not under `.sdlc/reviews`.
     When:
-        sdlc_review_register is called.
+        sdlc_spike_register is called.
     Then:
         It should return the refusal rather than raise.
     """
     # Act
-    reply = await release_server.sdlc_review_register("notes/review-1.2.md", reviewers(r1=[]))
+    reply = await release_server.sdlc_spike_register("notes/review-1.2.md", reviewers(r1=[]))
 
     # Assert
     assert reply.startswith("Refused (document): notes/review-1.2.md is not under .sdlc/reviews/<review>/")
@@ -52,14 +52,14 @@ async def test_sdlc_review_register_should_refuse_a_document_outside_the_reviews
     ids=["lookalike", "another-tree", "no-review-directory"],
 )
 @pytest.mark.asyncio
-async def test_sdlc_review_register_should_refuse_a_document_its_token_tools_could_not_find(root, document, tmp_path):
+async def test_sdlc_spike_register_should_refuse_a_document_its_token_tools_could_not_find(root, document, tmp_path):
     """Test a round registers only where the token tools look for it.
 
     Given:
         A path that merely contains `.sdlc/reviews`, a `.sdlc/reviews` of
         another directory, or a document directly in `.sdlc/reviews`.
     When:
-        sdlc_review_register is called.
+        sdlc_spike_register is called.
     Then:
         It should return the document refusal and write no dispatch record.
     """
@@ -67,7 +67,7 @@ async def test_sdlc_review_register_should_refuse_a_document_its_token_tools_cou
     path = str(tmp_path / document) if document.startswith("elsewhere") else document
 
     # Act
-    reply = await release_server.sdlc_review_register(path, reviewers(r1=[]))
+    reply = await release_server.sdlc_spike_register(path, reviewers(r1=[]))
 
     # Assert
     assert reply.startswith("Refused (document):")
@@ -75,18 +75,18 @@ async def test_sdlc_review_register_should_refuse_a_document_its_token_tools_cou
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_register_should_return_the_refusal_when_registration_is_refused(root):
+async def test_sdlc_spike_register_should_return_the_refusal_when_registration_is_refused(root):
     """Test a registry refusal comes back as the tool's reply.
 
     Given:
         A reviewer routed an id the seeded document does not have.
     When:
-        sdlc_review_register is called.
+        sdlc_spike_register is called.
     Then:
         It should return the seeded_ids refusal.
     """
     # Act
-    reply = await release_server.sdlc_review_register(NEXT_ROUND, reviewers(r1=["B9"]), str(SEEDED_RELATIVE))
+    reply = await release_server.sdlc_spike_register(NEXT_ROUND, reviewers(r1=["B9"]), str(SEEDED_RELATIVE))
 
     # Assert
     assert reply.startswith("Refused (seeded_ids)")
@@ -194,7 +194,7 @@ async def test_release_server_should_register_its_tools_beside_the_shipped_ones(
 
     # Assert
     assert release_server.mcp is server.mcp
-    assert {"sdlc_review_register", "sdlc_review_submit", "sdlc_review_dispose", "sdlc_review_dispatch"} <= names
+    assert {"sdlc_spike_register", "sdlc_review_submit", "sdlc_review_dispose", "sdlc_review_dispatch"} <= names
     assert {"sdlc_review", "sdlc_iterate_round", "sdlc_review_findings"} <= names
 
 

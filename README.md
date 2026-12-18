@@ -53,7 +53,7 @@ cd sdlc
 pip install -e .
 ```
 
-You now have twenty-two tools available: the pipeline stages `sdlc_issue`, `sdlc_implement`, `sdlc_test`, `sdlc_commit`, `sdlc_pr`, and `sdlc_review`; the loop `sdlc_iterate`, with its state tools `sdlc_iterate_gate`, `sdlc_iterate_freeze`, `sdlc_iterate_check`, `sdlc_iterate_round`, `sdlc_iterate_record`, `sdlc_iterate_origin`, `sdlc_iterate_churn`, and `sdlc_iterate_revert`; plus the supporting tools `sdlc_review_findings`, `sdlc_review_facets`, `sdlc_understand_chat`, `sdlc_guides_for`, `sdlc_roles`, `sdlc_role_scope`, and `sdlc_role`.
+You now have twenty-five tools available: the pipeline stages `sdlc_issue`, `sdlc_implement`, `sdlc_test`, `sdlc_commit`, `sdlc_pr`, and `sdlc_review`, with the review's later phases `sdlc_review_register`, `sdlc_review_consolidate` and `sdlc_review_finalize`; the loop `sdlc_iterate`, with its state tools `sdlc_iterate_gate`, `sdlc_iterate_freeze`, `sdlc_iterate_check`, `sdlc_iterate_round`, `sdlc_iterate_record`, `sdlc_iterate_origin`, `sdlc_iterate_churn`, and `sdlc_iterate_revert`; plus the supporting tools `sdlc_review_findings`, `sdlc_review_facets`, `sdlc_understand_chat`, `sdlc_guides_for`, `sdlc_roles`, `sdlc_role_scope`, and `sdlc_role`.
 
 ### End-to-End Example
 
@@ -91,7 +91,7 @@ If you have a PR template defined in your `.github` dir, the agent will follow t
 
 **6. Review the PR (Optional)**
 
-The agent calls `sdlc_review` with either the PR number or a set of local file paths/globs (exactly one). It runs one or more reviewer roles (N reviewers per role) over the target — the PR diff in PR mode, or the named files' whole contents in paths mode — each confined to the files its role is mapped to, then consolidates their findings — deduped, merged across roles, highest severity wins — into a single local document. In PR mode that document lives at `.sdlc/reviews/issue-#<N>/review-<iteration>.md`; in paths mode it lives at `.sdlc/reviews/<slug>/review-<iteration>.md`, where `<slug>` is derived deterministically from the paths so repeated reviews of the same target accumulate together. The document groups findings by severity (blocking first), gives each a stable ID, a `Reference` and a `Basis` — `defect` (a failing test or command), `criterion` (an acceptance criterion quoted verbatim), `rule` (a guide rule quoted verbatim) or `judgement` — and pre-selects a recommended remediation per finding with alternatives and an `Other` slot (PR-mode documents also map each finding to its touched commit for fixups; paths-mode documents omit commit attribution). Gating follows the basis rather than the role: a blocking finding resting on judgement is escalated to you rather than silently demoted. The document is written automatically as the final step — the consolidated findings are presented for visibility, then written without an approval gate; each run lands at the next unused `review-<iteration>.md` (resolved deterministically by the tool), so an earlier round is never overwritten. Nothing is posted to GitHub. In PR mode this document is exactly what `sdlc_implement` consumes to drive fixups — see the next step.
+The agent calls `sdlc_review` with either the PR number or a set of local file paths/globs (exactly one). It runs one or more reviewer roles (N reviewers per role) over the target — the PR diff in PR mode, or the named files' whole contents in paths mode — each confined to the files its role is mapped to, then consolidates their findings — deduped, merged across roles, highest severity wins — into a single local document. In PR mode that document lives at `.sdlc/reviews/issue-#<N>/review-<iteration>.md`; in paths mode it lives at `.sdlc/reviews/<slug>/review-<iteration>.md`, where `<slug>` is derived deterministically from the paths so repeated reviews of the same target accumulate together. The document groups findings by severity (blocking first), gives each a stable ID, a `Reference` and a `Basis` — `defect` (a failing test or command), `criterion` (an acceptance criterion quoted verbatim), `rule` (a guide rule quoted verbatim) or `judgement` — and pre-selects a recommended remediation per finding with alternatives and an `Other` slot (PR-mode documents also map each finding to its touched commit for fixups; paths-mode documents omit commit attribution). Gating follows the basis rather than the role: a blocking finding resting on judgement is escalated to you rather than silently demoted. The review's instructions arrive in three phases rather than all at once: `sdlc_review` returns the dispatch steps and a round token, `sdlc_review_register` records the reviewers before any is spawned, and `sdlc_review_consolidate` and `sdlc_review_finalize`, called with that token, return consolidation and the write, so each return stays small enough for the client to keep in context. A call made out of order is refused with a `Refused (<code>): …` error that names the call to make. The document is written automatically as the final step — the consolidated findings are presented for visibility, then written without an approval gate; each run lands at the next unused `review-<iteration>.md` (resolved deterministically by the tool), so an earlier round is never overwritten. Nothing is posted to GitHub. In PR mode this document is exactly what `sdlc_implement` consumes to drive fixups — see the next step.
 
 **7. Iterate or Merge**
 
@@ -128,6 +128,7 @@ sdlc/
         ├── attribution.py          # counterfactual origin, churn, revert planning
         ├── ledger.py               # the per-review iterate ledger
         ├── facets.py               # finding subsystems and knowledge-graph anchors
+        ├── dispatch_record.py      # review round tokens, dispatch records, the sealed-round check
         ├── nature-taxonomy.md      # the closed nature taxonomy, included byte for byte where it is used
         ├── AGENTS.md               # Technical reference for agent implementations
         ├── skills/                 # Canonical skill definitions (read by server)
@@ -163,7 +164,10 @@ sdlc/
 | `sdlc_test` | Analyze coverage and write comprehensive tests |
 | `sdlc_commit` | Stage and commit changes with atomic commits |
 | `sdlc_pr` | Review changes and create a draft pull request |
-| `sdlc_review` | Review an open PR (diff) or a set of local file paths/globs, writing a consolidated local review document under `.sdlc/reviews/`; `--verify <review #>` instead runs a further round of an existing review, seeded from its latest round and written beside it as a new file |
+| `sdlc_review` | Review an open PR (diff) or a set of local file paths/globs, writing a consolidated local review document under `.sdlc/reviews/`; `--verify <review #>` instead runs a further round of an existing review, seeded from its latest round and written beside it as a new file. Returns phase 1 of 3 (dispatch) and a round token |
+| `sdlc_review_register` | Record the reviewers a review round dispatches, before any is spawned; on a re-review, route the seeded findings to them and return the re-review dispatch protocol |
+| `sdlc_review_consolidate` | Return a review round's phase 2, consolidating the reviewers' findings, with the dispatch record |
+| `sdlc_review_finalize` | Return a review round's phase 3: finalizing and writing the document, with its template |
 | `sdlc_iterate` | Drive an issue through the pipeline and then repeated review and remediation rounds, in the main thread, after one up-front approval, until it terminates clean or escalates; `--resume` continues an escalated run |
 | `sdlc_iterate_gate` | Record the up-front gate: the approved file set, the budget and the push policy |
 | `sdlc_iterate_freeze` | Freeze the judge at round 1: hash the guides, roles, config, acceptance criteria and pre-existing tests |
@@ -173,7 +177,7 @@ sdlc/
 | `sdlc_iterate_origin` | Attribute a round's new findings: did each hold at the previous round's HEAD (`latent`), or did a remediation cause it (`regression of <id>@<k>`)? |
 | `sdlc_iterate_churn` | Check a staged remediation for reversing an earlier one before it is committed |
 | `sdlc_iterate_revert` | Revert the remediations the last round found caused a regression |
-| `sdlc_review_findings` | Return the full text of named findings from a review document — the endpoints inject the document as an outline with every finding body elided, and this fetches the ones you act on |
+| `sdlc_review_findings` | Fetch named findings' full bodies from a review document (`sdlc_implement --review` injects it as an outline; a re-review gets its enumeration from `sdlc_review_register`) |
 | `sdlc_review_facets` | Resolve each finding's subsystem, from the `subsystems` glob map in `.sdlc/config.json` or else its top-level directory, and its anchor in an Understand-Anything knowledge graph when the graph is at the round's HEAD |
 | `sdlc_understand_chat` | Query the codebase knowledge graph |
 | `sdlc_roles` | List the available review roles |

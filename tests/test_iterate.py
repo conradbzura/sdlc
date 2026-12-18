@@ -87,26 +87,6 @@ def _round(state, *findings, closed=(), rejected=(), pending=(), tokens_used=Non
 # ---------------------------------------------------------------------------
 
 
-def test_write_json_should_leave_no_temporary_file_when_the_data_cannot_be_serialised(tmp_path):
-    """Test a failed atomic write raises and cleans up after itself.
-
-    Given:
-        Data holding a value json cannot serialise.
-    When:
-        write_json writes it.
-    Then:
-        It should raise TypeError, leave no file at the path and no
-        temporary file beside it.
-    """
-    # Arrange
-    path = tmp_path / "out" / "data.json"
-
-    # Act & assert
-    with pytest.raises(TypeError):
-        iterate.write_json(path, {"bad": object()}, prefix=".tmp.")
-    assert list(path.parent.iterdir()) == []
-
-
 def test_timestamp_should_format_a_moment_in_utc():
     """Test the run's one timestamp writer.
 

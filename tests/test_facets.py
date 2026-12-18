@@ -20,8 +20,16 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from sdlc import facets, pr_state
-from sdlc.server import review_template, sdlc_review
+from sdlc.server import (
+    review_template,
+    sdlc_review,
+    sdlc_review_consolidate,
+    sdlc_review_finalize,
+    sdlc_review_register,
+)
 from skill_text import taxonomy_block
+
+pytestmark = pytest.mark.usefixtures("in_tmp_cwd")
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "src/sdlc/review-template.md"
@@ -92,7 +100,7 @@ async def test_nature_taxonomy_should_reach_every_assembled_template(tmp_path, m
     Given:
         The canonical taxonomy block.
     When:
-        An ordinary paths-mode review is assembled, and the iterate-inclusive
+        An ordinary paths-mode round is finalized, and the iterate-inclusive
         template resource is read.
     Then:
         Both should carry the block byte for byte — it is not fenced away
@@ -105,7 +113,11 @@ async def test_nature_taxonomy_should_reach_every_assembled_template(tmp_path, m
     block = taxonomy_block()
 
     # Act
-    ordinary = await sdlc_review(paths=["src/sdlc/server.py"])
+    dispatched = await sdlc_review(paths=["src/sdlc/server.py"])
+    token = re.search(r"^Round token: (\w+)$", dispatched, re.M).group(1)
+    await sdlc_review_register(token, [{"role": "general-purpose", "reviewer": "gp-1"}])
+    await sdlc_review_consolidate(token)
+    ordinary = await sdlc_review_finalize(token)
     resource = await review_template()
 
     # Assert

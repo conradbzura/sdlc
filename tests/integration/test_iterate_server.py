@@ -16,6 +16,7 @@ import pytest
 
 from sdlc import pr_state
 from sdlc.pr_state import GhUnavailable
+from sdlc.server import Refusal
 from sdlc.server import (
     sdlc_implement,
     sdlc_iterate,
@@ -28,6 +29,8 @@ from sdlc.server import (
     sdlc_iterate_revert,
     sdlc_iterate_round,
     sdlc_review,
+    sdlc_review_consolidate,
+    sdlc_review_register,
 )
 from server_helpers import (
     current_repo,
@@ -493,7 +496,9 @@ async def test_sdlc_iterate_check_should_not_pass_before_the_freeze(git_repo):
     When:
         sdlc_iterate_check is called.
     Then:
-        It should escalate as a check that could not run, not print PASS.
+        It should refuse as `not-frozen`, naming the freeze then the check
+        as the next calls, and leave the run running: an out-of-order call
+        is corrected and retried, not escalated.
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
@@ -501,13 +506,13 @@ async def test_sdlc_iterate_check_should_not_pass_before_the_freeze(git_repo):
     _git(git_repo, "commit", "-am", "fixup! x")
 
     # Act
-    result = await sdlc_iterate_check(40)
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_check(40)
 
     # Assert
-    assert not result.startswith("PASS")
-    assert result.startswith("ESCALATE (check-failed)")
-    assert "not frozen" in result
-    assert load_state()["status"] == "escalated"
+    assert refused.value.code == "not-frozen"
+    assert refused.value.next_call == "sdlc_iterate_freeze(40), then sdlc_iterate_check(40, 'HEAD')"
+    assert load_state()["status"] == "running"
 
 
 def _fake_gh(mocker, pr_number=45, issue_number=40):
@@ -536,8 +541,17 @@ def _fake_gh(mocker, pr_number=45, issue_number=40):
     mocker.patch.object(subprocess, "run", fake_run)
 
 
+async def _iterate_verify_round():
+    """Dispatch PR 45's next iterate re-review, register a reviewer per role, and consolidate it."""
+    dispatch = await sdlc_review(pr_number=45, verify=1, iterate=True)
+    token = re.search(r"^Round token: (\w+)$", dispatch, re.M).group(1)
+    roles = re.search(r"^Roles: (.+)$", dispatch, re.M).group(1).split(", ")
+    await sdlc_review_register(token, [{"role": role, "reviewer": f"{role}-1"} for role in roles])
+    return dispatch, await sdlc_review_consolidate(token)
+
+
 @pytest.mark.asyncio
-async def test_sdlc_review_should_carry_the_confirmation_answers_into_the_next_iterate_round(
+async def test_sdlc_review_consolidate_should_carry_the_confirmation_answers_into_the_next_iterate_round(
     git_repo, mocker
 ):
     """Test the round after a declined confirmation receives the answers from the state.
@@ -545,10 +559,12 @@ async def test_sdlc_review_should_carry_the_confirmation_answers_into_the_next_i
     Given:
         A frozen run whose confirm round's removal B1 the user declined.
     When:
-        sdlc_review is called with verify=1 and iterate=True for the PR.
+        The next iterate round of the PR is dispatched and
+        sdlc_review_consolidate is called with its token.
     Then:
-        It should carry a `Confirmation answers:` line naming B1 as declined
-        and nothing confirmed.
+        The consolidate return, where step 8 applies them, should carry a
+        `Confirmation answers:` line naming B1 as declined and nothing
+        confirmed; the dispatch should not.
     """
     # Arrange
     _fake_gh(mocker)
@@ -559,12 +575,13 @@ async def test_sdlc_review_should_carry_the_confirmation_answers_into_the_next_i
     await sdlc_iterate_record(40, event="confirm", declined=["B1"])
 
     # Act
-    result = await sdlc_review(pr_number=45, verify=1, iterate=True)
+    dispatch, result = await _iterate_verify_round()
 
     # Assert
     assert re.search(
         r"^Confirmation answers: confirmed none; declined `B1`$", result, re.MULTILINE
     )
+    assert not re.search(r"^Confirmation answers:", dispatch, re.MULTILINE)
 
 
 
@@ -845,13 +862,18 @@ async def test_sdlc_iterate_record_should_name_a_missing_ledger_argument(git_rep
     When:
         sdlc_iterate_record is called for hypothesis or finalize without its arguments.
     Then:
-        It should name what the event needs.
+        It should refuse as `missing-arguments`, naming what the event needs.
     """
     # Arrange
     await _frozen_after_round_1(git_repo, ("B1", {}))
 
-    # Act & assert
-    assert await sdlc_iterate_record(40, **kwargs) == message
+    # Act
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_record(40, **kwargs)
+
+    # Assert
+    assert refused.value.code == "missing-arguments"
+    assert refused.value.subject == message
 
 
 @pytest.mark.asyncio
@@ -863,16 +885,19 @@ async def test_sdlc_iterate_record_should_refuse_a_hypothesis_before_any_round(g
     When:
         sdlc_iterate_record records a hypothesis.
     Then:
-        It should refuse, saying no round has been recorded.
+        It should refuse as `no-round`, naming sdlc_iterate_round as the
+        call to make first.
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
 
     # Act
-    result = await sdlc_iterate_record(40, event="hypothesis", finding="B1", hypothesis="x")
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_record(40, event="hypothesis", finding="B1", hypothesis="x")
 
     # Assert
-    assert result.startswith("Event not recorded: no review round has been recorded")
+    assert refused.value.code == "no-round"
+    assert refused.value.next_call.startswith("sdlc_iterate_round(40, ")
 
 
 @pytest.mark.asyncio
@@ -952,16 +977,17 @@ async def test_sdlc_iterate_origin_should_refuse_a_malformed_finding(git_repo):
     When:
         sdlc_iterate_origin is called with a finding carrying an unknown key.
     Then:
-        It should say the origin was not attributed.
+        It should refuse as `invalid-findings`.
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
 
     # Act
-    result = await sdlc_iterate_origin(40, [{"id": "B2", "line": 3}])
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_origin(40, [{"id": "B2", "line": 3}])
 
     # Assert
-    assert result.startswith("Origin not attributed:")
+    assert refused.value.code == "invalid-findings"
 
 
 @pytest.mark.asyncio
@@ -1023,7 +1049,7 @@ async def test_sdlc_iterate_revert_should_revert_the_planned_commit(git_repo, mo
         Round 2 planned the revert of B1's remediation.
     When:
         sdlc_iterate_revert is called, then sdlc_iterate_check on the result,
-        then the next iterate review is assembled.
+        then the next iterate review is dispatched and consolidated.
     Then:
         The revert commit should undo it with the Reverts: trailer, the state
         should record it without charging B1 again (the round charged the
@@ -1038,7 +1064,7 @@ async def test_sdlc_iterate_revert_should_revert_the_planned_commit(git_repo, mo
     # Act
     result = await sdlc_iterate_revert(40)
     check = await sdlc_iterate_check(40)
-    review = await sdlc_review(pr_number=45, verify=1, iterate=True)
+    _, review = await _iterate_verify_round()
 
     # Assert
     state = load_state()
@@ -1325,36 +1351,39 @@ async def test_sdlc_iterate_churn_should_refuse_before_the_freeze(git_repo):
     When:
         sdlc_iterate_churn is called.
     Then:
-        It should say churn was not checked and to treat it as an escalation.
+        It should refuse as `not-frozen`, naming the freeze then the churn
+        check as the next calls.
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
 
     # Act
-    result = await sdlc_iterate_churn(40, "B1")
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_churn(40, "B1")
 
     # Assert
-    assert result.startswith("Churn not checked: the judge is not frozen")
-    assert result.endswith("Treat it as an escalation.")
+    assert refused.value.code == "not-frozen"
+    assert refused.value.next_call == "sdlc_iterate_freeze(40), then sdlc_iterate_churn(40, 'B1')"
 
 
 @pytest.mark.asyncio
-async def test_sdlc_review_should_name_no_reverted_remediation_before_a_revert(git_repo, mocker):
+async def test_sdlc_review_consolidate_should_name_no_reverted_remediation_before_a_revert(git_repo, mocker):
     """Test the next round is told of a revert only once it has been made.
 
     Given:
         Round 2 planned a revert that has not been carried out.
     When:
-        the next iterate review is assembled.
+        The next iterate review is dispatched and sdlc_review_consolidate is
+        called with its token.
     Then:
-        It should carry no Reverted remediations: line.
+        Its return should carry no Reverted remediations: line.
     """
     # Arrange
     await _planned_revert(git_repo)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
 
     # Act
-    review = await sdlc_review(pr_number=45, verify=1, iterate=True)
+    _, review = await _iterate_verify_round()
 
     # Assert
     assert not re.search(r"^Reverted remediations:", review, re.MULTILINE)

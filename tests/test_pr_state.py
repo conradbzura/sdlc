@@ -2,22 +2,25 @@
 
 import json
 import re
+import shutil
+import string
 import subprocess
 import tempfile
 import textwrap
 from pathlib import Path
 
 import pytest
-from hypothesis import assume, example, given, settings
+from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
-from sdlc import pr_state
+from sdlc import dispatch_record, pr_state
 from sdlc.server import REVIEW_TEMPLATE_PATH
 from sdlc.pr_state import (
     BASES,
     Finding,
     Findings,
     GhUnavailable,
+    RETURN_LIMIT,
     PrContext,
     ReviewFinding,
     ReviewFindings,
@@ -890,6 +893,62 @@ class TestFindings:
 
 
 class TestReviewFindings:
+    def test_enumeration_should_list_every_finding_without_titles_and_name_the_ids(self):
+        """Test the overflow rendering keeps every id inline and drops titles and bodies.
+
+        Given:
+            ReviewFindings carrying a blocking and an advisory finding, one
+            closed id and one rejected id.
+        When:
+            enumeration() is called.
+        Then:
+            Each finding should be one tab-separated line of id, severity,
+            reference and touched commit, with no title or Issue text; the
+            `Ids:` line should name both; and the ledgers' ids should follow.
+        """
+        # Arrange
+        review = ReviewFindings(
+            issue_number=42,
+            iteration=3,
+            path=".sdlc/reviews/issue-#42/review-3.md",
+            findings=[
+                ReviewFinding(
+                    id="B1",
+                    title="Rename foo to bar",
+                    severity="blocking",
+                    reference="`src/a.py:1`",
+                    issue="The symbol foo should be bar.",
+                    remediation="- [x] Rename.",
+                    touched_commit="`abc1234`",
+                ),
+                ReviewFinding(
+                    id="A1",
+                    title="Group the imports",
+                    severity="advisory",
+                    reference="`src/b.py:2`",
+                    issue="Imports are mixed.",
+                    remediation="- [x] Group.",
+                    touched_commit="",
+                ),
+            ],
+            closed=["B2"],
+            rejected=["A9"],
+        )
+
+        # Act
+        rendered = review.enumeration()
+
+        # Assert
+        lines = rendered.splitlines()
+        b1 = next(line for line in lines if "B1" in line and "\t" in line)
+        a1 = next(line for line in lines if "A1" in line and "\t" in line)
+        assert b1.split("\t")[1:] == ["blocking", "`src/a.py:1`", "`abc1234`"]
+        assert a1.split("\t")[1:] == ["advisory", "`src/b.py:2`", "none"]
+        assert "Rename foo to bar" not in rendered and "The symbol foo" not in rendered
+        assert any(line.strip().startswith("Ids:") and "B1" in line and "A1" in line for line in lines)
+        assert "Closed this round: B2" in rendered
+        assert "Rejected in earlier passes: A9" in rendered
+
     def test_format_should_render_header_and_finding_details(self):
         """Test ReviewFindings.format renders the header and each finding.
 
@@ -1165,34 +1224,6 @@ class TestReviewFindings:
             "Review document: .sdlc/reviews/issue-#7/review-1.md"
         )
 
-    def test_format_should_label_the_header_when_a_label_is_given(self):
-        """Test ReviewFindings.format honors an explicit header label.
-
-        Given:
-            ReviewFindings and the label the re-review seeding block uses.
-        When:
-            format(label="Seeded from") is called.
-        Then:
-            The header line should carry that label instead of the default,
-            so the seeded block cannot be mistaken for the write target.
-        """
-        # Arrange
-        review = ReviewFindings(
-            issue_number=7,
-            iteration=1,
-            path=".sdlc/reviews/issue-#7/review-1.md",
-            findings=[],
-        )
-
-        # Act
-        rendered = review.format(label="Seeded from")
-
-        # Assert
-        assert rendered.startswith(
-            "Seeded from: .sdlc/reviews/issue-#7/review-1.md"
-        )
-        assert "Review document:" not in rendered
-
     def test_disclose_should_carry_the_enumeration_without_the_bodies(
         self,
         tmp_path, monkeypatch
@@ -1202,7 +1233,7 @@ class TestReviewFindings:
         Given:
             A parsed review document with findings in three tiers.
         When:
-            disclose is called, as both endpoints now call it.
+            disclose is called, as `sdlc_implement --review` calls it.
         Then:
             It should keep the provenance header, carry every finding's heading
             and reference, and elide the issue text — so the enumeration a pass
@@ -1262,32 +1293,6 @@ class TestReviewFindings:
         assert "## Cross-cutting decisions" in block
         assert "## Cross-cutting decisions" not in rendered
 
-
-    def test_disclose_should_label_the_header_when_a_label_is_given(
-        self,
-        tmp_path, monkeypatch
-    ):
-        """Test a re-review's provenance line cannot be read as a write target.
-
-        Given:
-            A re-review injects both a `Review document:` write-target directive
-            and the seeded document's provenance.
-        When:
-            disclose is called with the seeded label.
-        Then:
-            The header should use that label, keeping the two apart exactly as
-            the full rendering does.
-        """
-        # Arrange
-        monkeypatch.chdir(tmp_path)
-        path = _reviews_document(tmp_path, _review_document(blocking=_BLOCKING_FINDING))
-        parsed = parse_review_document(path, issue_number=42, iteration=1)
-
-        # Act
-        block = parsed.disclose(label="Seeded from")
-
-        # Assert
-        assert block.startswith(f"Seeded from: {path}")
 
     def test_format_should_render_the_origin(self, tmp_path):
         """Test the rendered feedback block carries each finding's origin.
@@ -2276,6 +2281,104 @@ def test_render_findings_should_name_an_id_it_could_not_find(tmp_path, monkeypat
     assert "not found" in result.lower()
 
 
+def _sized_finding(finding_id, size):
+    """Render a finding block whose Issue paragraph is ``size`` characters long."""
+    marker = " **(BLOCKING)**" if finding_id.startswith("B") else ""
+    return (
+        f"### {finding_id} — Finding {finding_id}{marker} — general-purpose (1/1)\n"
+        f"**Reference:** `src/m_{finding_id}.py:1`\n\n"
+        f"**Issue:** {'x' * size}\n\n"
+        "**Remediation:**\n- [x] Fix it.\n- [ ] Other: ___\n"
+    )
+
+
+def _sized_document(tmp_path, blocking_sizes, advisory_sizes):
+    """Write a document of blocking then advisory findings with the given Issue sizes."""
+    blocking = "\n---\n\n".join(_sized_finding(f"B{n}", size) for n, size in enumerate(blocking_sizes, 1))
+    advisory = "\n---\n\n".join(_sized_finding(f"A{n}", size) for n, size in enumerate(advisory_sizes, 1))
+    return _reviews_document(tmp_path, _review_document(blocking=blocking, advisory=advisory))
+
+
+_FETCHED = re.compile(r"^  \d+\. \[\w+\] (\S+) — ", re.M)
+_REST = re.compile(r"^  Not rendered \(return limit\): .*sdlc_review_findings\('[^']+', \[([^\]]*)\]\)", re.M)
+
+
+def _fetch_all(path, ids):
+    """Follow each `Not rendered` line to exhaustion; return every result."""
+    results = [render_findings(path, ids)]
+    while (rest := _REST.search(results[-1])) and len(results) <= len(ids) + 1:
+        results.append(render_findings(path, re.findall(r'"([^"]+)"', rest[1])))
+    return results
+
+
+_SIZES = st.lists(st.integers(min_value=0, max_value=70_000), max_size=4)
+
+
+# The working directory is set once per test and every example rewrites the
+# same document under it, so sharing the function-scoped fixtures is safe.
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(blocking=_SIZES, advisory=_SIZES, data=st.data())
+def test_render_findings_should_page_any_request_within_the_return_limit(blocking, advisory, data, tmp_path, monkeypatch):
+    """Test the paging loop bounds every return and loses no finding.
+
+    Given:
+        A document of up to four blocking and four advisory findings, each
+        Issue between empty and longer than the return limit, and a request
+        of existing and unknown ids in any order, repeats included.
+    When:
+        render_findings is called, then called again with each `Not
+        rendered` line's ids until none is named.
+    Then:
+        Every return rendering more than one body should be within
+        RETURN_LIMIT, every return should render at least one body when any
+        requested id exists, and the returns together should render each
+        requested existing id exactly once, in severity order.
+    """
+    # Arrange
+    assume(blocking or advisory)
+    monkeypatch.chdir(tmp_path)
+    shutil.rmtree(tmp_path / ".sdlc", ignore_errors=True)
+    path = _sized_document(tmp_path, blocking, advisory)
+    existing = [f"B{n}" for n in range(1, len(blocking) + 1)] + [f"A{n}" for n in range(1, len(advisory) + 1)]
+    ids = data.draw(st.lists(st.sampled_from(existing + ["Z1", "Z2"]), min_size=1, max_size=10))
+
+    # Act
+    results = _fetch_all(path, ids)
+
+    # Assert
+    fetched = [_FETCHED.findall(result) for result in results]
+    for result, rendered in zip(results, fetched):
+        if len(rendered) > 1:
+            assert len(result) <= RETURN_LIMIT
+        if set(ids) & set(existing):
+            assert rendered
+    assert [i for batch in fetched for i in batch] == [i for i in existing if i in ids]
+
+
+def test_render_findings_should_render_one_oversized_finding_and_name_the_rest(tmp_path, monkeypatch):
+    """Test a finding larger than the limit is still served, alone.
+
+    Given:
+        A blocking finding whose Issue alone exceeds RETURN_LIMIT, and a
+        small advisory finding.
+    When:
+        render_findings is called with both ids.
+    Then:
+        It should render the oversized finding and name the other on its
+        `Not rendered` line.
+    """
+    # Arrange
+    monkeypatch.chdir(tmp_path)
+    path = _sized_document(tmp_path, [RETURN_LIMIT + 1_000], [10])
+
+    # Act
+    result = render_findings(path, ["B1", "A1"])
+
+    # Assert
+    assert _FETCHED.findall(result) == ["B1"]
+    assert re.findall(r'"([^"]+)"', _REST.search(result)[1]) == ["A1"]
+
+
 def test_render_findings_should_refuse_a_path_outside_the_reviews_directory(
     tmp_path, monkeypatch
 ):
@@ -2713,6 +2816,418 @@ def test_load_review_findings_should_raise_when_no_review_dir(tmp_path, monkeypa
 
     # Act & assert
     with pytest.raises(ValueError, match="does not exist"):
+        pr_state.load_review_findings(7)
+
+
+_AT = "2026-01-01T00:00:00Z"
+
+
+def _phased_round(directory, *, finalized, sealed):
+    """Write review-1.md as a phased round: a dispatch record names it.
+
+    ``finalized`` marks the record's finalize phase served; ``sealed``
+    writes its token on the header's `**Round token:**` line.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    document = directory / "review-1.md"
+    token = dispatch_record.mint(directory, at=_AT, document=document.as_posix())
+    if finalized:
+        path = dispatch_record.record_path(directory, token)
+        dispatch_record.advance(path, dispatch_record.load(path), "finalized", at=_AT)
+    body = _review_document(blocking=_BLOCKING_FINDING)
+    if sealed:
+        body = body.replace("\n", f"\n\n**Round token:** `{token}`\n", 1)
+    document.write_text(body)
+    return document, token
+
+
+def test_parse_review_document_should_parse_a_document_written_before_phases(tmp_path):
+    """Test a round with no dispatch record and no metadata token reads as before.
+
+    Given:
+        A review-1.md no dispatch record names and with no metadata.
+    When:
+        parse_review_document is called with the seal checked.
+    Then:
+        It should return what the unsealed read returns.
+    """
+    # Arrange
+    document = tmp_path / "review-1.md"
+    document.write_text(_review_document(blocking=_BLOCKING_FINDING))
+
+    # Act
+    result = parse_review_document(document, 7, 1)
+
+    # Assert
+    assert result == parse_review_document(document, 7, 1, sealed=False)
+
+
+@pytest.mark.parametrize("finalized", [False, True])
+def test_parse_review_document_should_raise_when_a_phased_round_lacks_its_token(tmp_path, finalized):
+    """Test a phased round written without its finalized token is refused.
+
+    Given:
+        A review-1.md that a dispatch record names, whose header carries no
+        token, the record finalized or not.
+    When:
+        parse_review_document is called.
+    Then:
+        It should raise UnsealedRound.
+    """
+    # Arrange
+    document, _ = _phased_round(tmp_path, finalized=finalized, sealed=False)
+
+    # Act & assert
+    with pytest.raises(dispatch_record.UnsealedRound):
+        pr_state.parse_review_document(document, 7, 1)
+
+
+def test_parse_review_document_should_raise_when_the_sealing_token_was_never_finalized(tmp_path):
+    """Test a header token is a seal only once its round was finalized.
+
+    Given:
+        A phased review-1.md whose header carries its token, but whose
+        record was never finalized.
+    When:
+        parse_review_document is called.
+    Then:
+        It should raise UnsealedRound.
+    """
+    # Arrange
+    document, _ = _phased_round(tmp_path, finalized=False, sealed=True)
+
+    # Act & assert
+    with pytest.raises(dispatch_record.UnsealedRound):
+        pr_state.parse_review_document(document, 7, 1)
+
+
+def test_parse_review_document_should_parse_a_sealed_round(tmp_path):
+    """Test a sealed phased round parses.
+
+    Given:
+        A phased review-1.md sealed by its finalized token, with metadata
+        recording the same token.
+    When:
+        parse_review_document is called.
+    Then:
+        It should return the document's findings.
+    """
+    # Arrange
+    document, token = _phased_round(tmp_path, finalized=True, sealed=True)
+    Path(pr_state.metadata_path(document)).write_text(json.dumps({"round_token": token}))
+
+    # Act
+    result = pr_state.parse_review_document(document, 7, 1)
+
+    # Assert
+    assert [f.id for f in result.findings] == ["B1"]
+
+
+def test_parse_review_document_should_parse_a_finalized_round_whose_records_were_lost(tmp_path):
+    """Test finalized metadata stands in for a dispatch record that was not kept.
+
+    Given:
+        A sealed phased review-1.md whose metadata records its token and
+        `finalized_at`, and whose `dispatch/` directory is then removed.
+    When:
+        parse_review_document is called.
+    Then:
+        It should return the document's findings.
+    """
+    # Arrange
+    document, token = _phased_round(tmp_path, finalized=True, sealed=True)
+    Path(pr_state.metadata_path(document)).write_text(
+        json.dumps({"round_token": token, "finalized_at": _AT})
+    )
+    shutil.rmtree(tmp_path / dispatch_record.DISPATCH_DIR)
+
+    # Act
+    result = pr_state.parse_review_document(document, 7, 1)
+
+    # Assert
+    assert [f.id for f in result.findings] == ["B1"]
+
+
+def test_parse_review_document_should_refuse_a_round_whose_record_is_unreadable(tmp_path):
+    """Test a corrupted dispatch record fails closed rather than unphasing its round.
+
+    Given:
+        A sealed phased review-1.md whose round.json is then truncated, and
+        no metadata recording a round token.
+    When:
+        parse_review_document is called.
+    Then:
+        It should raise UnsealedRound naming the record as unreadable,
+        rather than parse the document as a round written before phases.
+    """
+    # Arrange
+    document, token = _phased_round(tmp_path, finalized=True, sealed=True)
+    path = dispatch_record.record_path(tmp_path, token)
+    path.write_text(path.read_text()[:20])
+
+    # Act & assert
+    with pytest.raises(dispatch_record.UnsealedRound, match=re.escape(f"{token}/round.json (unreadable)")):
+        pr_state.parse_review_document(document, 7, 1)
+
+
+def test_parse_review_document_should_refuse_a_lost_record_without_finalized_metadata(tmp_path):
+    """Test metadata that only proves dispatch does not stand in for a lost record.
+
+    Given:
+        A sealed phased review-1.md whose metadata records its token but no
+        `finalized_at`, and whose `dispatch/` directory is then removed.
+    When:
+        parse_review_document is called.
+    Then:
+        It should raise UnsealedRound.
+    """
+    # Arrange
+    document, token = _phased_round(tmp_path, finalized=True, sealed=True)
+    Path(pr_state.metadata_path(document)).write_text(json.dumps({"round_token": token}))
+    shutil.rmtree(tmp_path / dispatch_record.DISPATCH_DIR)
+
+    # Act & assert
+    with pytest.raises(dispatch_record.UnsealedRound):
+        pr_state.parse_review_document(document, 7, 1)
+
+
+def test_parse_review_document_should_let_a_live_unfinalized_record_decide(tmp_path):
+    """Test finalized metadata does not override a record that exists.
+
+    Given:
+        A sealed phased review-1.md whose record was never finalized, but
+        whose metadata claims `finalized_at`.
+    When:
+        parse_review_document is called.
+    Then:
+        It should raise UnsealedRound.
+    """
+    # Arrange
+    document, token = _phased_round(tmp_path, finalized=False, sealed=True)
+    Path(pr_state.metadata_path(document)).write_text(
+        json.dumps({"round_token": token, "finalized_at": _AT})
+    )
+
+    # Act & assert
+    with pytest.raises(dispatch_record.UnsealedRound):
+        pr_state.parse_review_document(document, 7, 1)
+
+
+def test_parse_review_document_should_raise_when_only_the_metadata_records_a_token(tmp_path):
+    """Test the metadata alone marks a round as phased.
+
+    Given:
+        A review-1.md no record names, whose metadata records a round token
+        and whose header carries none.
+    When:
+        parse_review_document is called.
+    Then:
+        It should raise UnsealedRound.
+    """
+    # Arrange
+    document = tmp_path / "review-1.md"
+    document.write_text(_review_document(blocking=_BLOCKING_FINDING))
+    Path(pr_state.metadata_path(document)).write_text(json.dumps({"round_token": "0123456789abcdef"}))
+
+    # Act & assert
+    with pytest.raises(dispatch_record.UnsealedRound):
+        pr_state.parse_review_document(document, 7, 1)
+
+
+def test_parse_review_document_should_read_an_unsealed_round_when_not_sealed(tmp_path):
+    """Test a reader that only shows a document can read an unsealed round.
+
+    Given:
+        A phased review-1.md whose header lacks its token.
+    When:
+        parse_review_document is called with sealed=False.
+    Then:
+        It should return the document's findings.
+    """
+    # Arrange
+    document, _ = _phased_round(tmp_path, finalized=False, sealed=False)
+
+    # Act
+    result = parse_review_document(document, 7, 1, sealed=False)
+
+    # Assert
+    assert [f.id for f in result.findings] == ["B1"]
+
+
+def test_parse_review_document_should_name_the_record_that_made_a_round_phased(tmp_path):
+    """Test the unsealed refusal says where the claim on the document lives.
+
+    Given:
+        A review-1.md an unfinalized dispatch record names, with no token.
+    When:
+        parse_review_document is called.
+    Then:
+        The UnsealedRound message should name that record's path.
+    """
+    # Arrange
+    document, token = _phased_round(tmp_path, finalized=False, sealed=False)
+
+    # Act & assert
+    with pytest.raises(dispatch_record.UnsealedRound, match=re.escape(f"dispatch/{token}/round.json")):
+        parse_review_document(document, 7, 1)
+
+
+@pytest.mark.parametrize(
+    ("heading", "roles"),
+    [
+        ("### B1 — A title **(BLOCKING)** — general-purpose (3/3 reviewers; 2 rated blocking, 1 advisory), python (1/3)", ("general-purpose", "python")),
+        ("### B1 — A title — with a dash **(BLOCKING)** — `aie` (1/1)", ("aie",)),
+        ("### B1 — A title with no attribution **(BLOCKING)**", ()),
+        ("### B1 — A title **(BLOCKING)** — general-purpose, aie — 2/2 reviewers", ()),
+        ("### B1 — A title **(BLOCKING)** — general-purpose (2/2), aie (1/2) — independent rediscovery", ()),
+    ],
+)
+def test_parse_review_document_should_read_the_roles_a_heading_records(tmp_path, heading, roles):
+    """Test a finding's role attribution is parsed off its heading.
+
+    Given:
+        A blocking finding whose heading carries an attribution with
+        parenthesised agreement (commas inside), a backticked stem, none,
+        or trailing prose after the roles.
+    When:
+        parse_review_document is called.
+    Then:
+        The finding's roles should be the stems in order, or none when any
+        part of the attribution is not a stem, and its title should not
+        include them.
+    """
+    # Arrange
+    document = tmp_path / "review-1.md"
+    document.write_text(_review_document(blocking=_BLOCKING_FINDING.replace(_BLOCKING_FINDING.splitlines()[0], heading, 1)))
+
+    # Act
+    finding = parse_review_document(document, 7, 1).findings[0]
+
+    # Assert
+    assert finding.roles == roles
+    assert not set(roles) & set(finding.title.split())
+
+
+def test_parse_review_document_should_read_the_roles_of_an_advisory_heading(tmp_path):
+    """Test an advisory finding's roles come after the last separator.
+
+    Given:
+        An advisory heading whose title itself contains ` — `.
+    When:
+        parse_review_document is called.
+    Then:
+        Its roles should be read from the attribution after the last
+        separator only.
+    """
+    # Arrange
+    document = tmp_path / "review-1.md"
+    document.write_text(_review_document(advisory="### A1 — Split — on a dash — docs (2/3), qa (1/3)\n**Reference:** `a.md`\n\nProse.\n- [x] Fix it.\n"))
+
+    # Act
+    finding = parse_review_document(document, 7, 1).findings[0]
+
+    # Assert
+    assert finding.roles == ("docs", "qa")
+    assert finding.title == "Split — on a dash"
+
+
+_STEMS = st.text(alphabet=string.ascii_lowercase + string.digits + "-_.", min_size=1, max_size=12).filter(
+    lambda stem: stem[0].isalnum()
+)
+_AGREEMENT = st.text(alphabet=string.ascii_letters + string.digits + " /;,-", max_size=24).filter(
+    lambda text: "—" not in text
+)
+
+
+@st.composite
+def _attributions(draw):
+    """Draw stems and an attribution naming them, each with an optional parenthetical."""
+    stems = draw(st.lists(_STEMS, min_size=1, max_size=5))
+    parts = []
+    for stem in stems:
+        part = f"`{stem}`" if draw(st.booleans()) else stem
+        if draw(st.booleans()):
+            inner = draw(_AGREEMENT)
+            nested = f" ({draw(_AGREEMENT)})" if draw(st.booleans()) else ""
+            part += f" ({inner}{nested})"
+        parts.append(part)
+    return stems, ", ".join(parts)
+
+
+def _parse_heading(directory, attribution):
+    """Parse a one-finding document whose blocking heading carries ``attribution``."""
+    heading = f"### B1 — A title **(BLOCKING)** — {attribution}"
+    document = directory / "review-1.md"
+    document.write_text(_review_document(blocking=_BLOCKING_FINDING.replace(_BLOCKING_FINDING.splitlines()[0], heading, 1)))
+    return parse_review_document(document, 7, 1).findings[0]
+
+
+@settings(max_examples=100, deadline=None)
+@given(attribution=_attributions())
+def test_parse_review_document_should_read_any_attribution_of_stems_and_parentheticals(attribution, tmp_path_factory):
+    """Test any attribution built from stems and parentheticals parses to its stems.
+
+    Given:
+        An attribution of one to five role stems, each optionally
+        backticked and followed by an agreement parenthetical that may hold
+        commas and one nested pair, joined with `, `.
+    When:
+        parse_review_document reads a heading carrying it.
+    Then:
+        The finding's roles should be exactly those stems, deduplicated in
+        first-seen order.
+    """
+    # Arrange
+    stems, text = attribution
+
+    # Act
+    finding = _parse_heading(tmp_path_factory.mktemp("roles"), text)
+
+    # Assert
+    assert finding.roles == tuple(dict.fromkeys(stems))
+
+
+@settings(max_examples=100, deadline=None)
+@given(attribution=_attributions(), segment=st.sampled_from(["two words", "a!b", "x?", "independent rediscovery"]))
+def test_parse_review_document_should_read_no_roles_from_an_attribution_with_a_segment_that_is_not_a_stem(
+    attribution, segment, tmp_path_factory
+):
+    """Test one unreadable segment makes the whole attribution unreadable.
+
+    Given:
+        An attribution of stems and parentheticals, with a segment holding a
+        space or punctuation appended.
+    When:
+        parse_review_document reads a heading carrying it.
+    Then:
+        The finding should record no roles.
+    """
+    # Arrange
+    _, text = attribution
+
+    # Act
+    finding = _parse_heading(tmp_path_factory.mktemp("roles"), f"{text}, {segment}")
+
+    # Assert
+    assert finding.roles == ()
+
+
+def test_load_review_findings_should_raise_when_the_latest_round_is_unsealed(tmp_path, monkeypatch):
+    """Test the reader every consumer loads through refuses an unsealed round.
+
+    Given:
+        Issue 7's review-1.md is a phased round whose header lacks its token.
+    When:
+        load_review_findings(7) is called.
+    Then:
+        It should raise UnsealedRound.
+    """
+    # Arrange
+    monkeypatch.chdir(tmp_path)
+    _phased_round(tmp_path / ".sdlc" / "reviews" / "issue-#7", finalized=True, sealed=False)
+
+    # Act & assert
+    with pytest.raises(dispatch_record.UnsealedRound):
         pr_state.load_review_findings(7)
 
 
@@ -3259,6 +3774,50 @@ def test_convert_pr_review_to_document_should_write_and_round_trip(
     assert all(
         f.basis == "unrecorded" and f.escalated is None for f in result.findings
     )
+
+
+def test_convert_pr_review_to_document_should_release_an_abandoned_rounds_claim(
+    tmp_path, monkeypatch, mocker
+):
+    """Test a conversion takes a path an abandoned dispatch still names.
+
+    Given:
+        Issue 7's review directory, where a round was dispatched for
+        review-1.md and abandoned before consolidation: its unfinalized
+        dispatch record names review-1.md and step 2's metadata records its
+        token, but no document was written.
+    When:
+        A PR's review feedback is converted, which writes review-1.md.
+    Then:
+        The abandoned record should be deleted, the metadata should no
+        longer record a round token, and the converted document should be
+        read by the sealed reader the implement loop uses.
+    """
+    # Arrange
+    monkeypatch.chdir(tmp_path)
+    directory = Path(".sdlc/reviews/issue-#7")
+    directory.mkdir(parents=True)
+    token = dispatch_record.mint(directory, at=_AT, document=(directory / "review-1.md").as_posix())
+    Path(pr_state.metadata_path(directory / "review-1.md")).write_text(
+        json.dumps({"round_token": token, "pass": 1})
+    )
+    reviews = [{"author": {"login": "bob"}, "body": "Fix the doc gap."}]
+    responses = {
+        _closing_graphql_args("conradbzura", "sdlc", 42): _closing_payload([7]),
+        _graphql_args("conradbzura", "sdlc", 42): _graphql_payload([]),
+        ("pr", "view", "42", "--json", "reviews"): _reviews_payload(reviews),
+    }
+    mocker.patch.object(subprocess, "run", _make_fake_subprocess_run(responses))
+    repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
+
+    # Act
+    pr_state.convert_pr_review_to_document("https://github.com/conradbzura/sdlc/pull/42", repo=repo)
+    result = pr_state.load_review_findings(7)
+
+    # Assert
+    assert len(result.findings) == 1
+    assert not dispatch_record.record_path(directory, token).exists()
+    assert pr_state.read_metadata(pr_state.metadata_path(directory / "review-1.md")) == {"pass": 1}
 
 
 def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
@@ -5920,6 +6479,61 @@ def test_read_metadata_should_return_the_object_or_empty(tmp_path, content, expe
 
     # Assert
     assert result == expected
+
+
+def test_write_metadata_should_round_trip_through_read_metadata(tmp_path):
+    """Test a round's metadata reads back as it was written.
+
+    Given:
+        A metadata object with a nested graph status, written over an
+        existing file.
+    When:
+        write_metadata is called and read_metadata reads the path.
+    Then:
+        It should return the object written, and no temporary file should
+        be left beside it.
+    """
+    # Arrange
+    path = tmp_path / "review-1.meta.json"
+    path.write_text('{"old": true}')
+    metadata = {"head": "abc", "round_token": "0123456789abcdef", "graph": {"status": "absent"}}
+
+    # Act
+    pr_state.write_metadata(path, metadata)
+
+    # Assert
+    assert pr_state.read_metadata(path) == metadata
+    assert [p.name for p in tmp_path.iterdir()] == ["review-1.meta.json"]
+
+
+_JSON_VALUES = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.text(max_size=12),
+    lambda children: st.lists(children, max_size=3) | st.dictionaries(st.text(max_size=8), children, max_size=3),
+    max_leaves=12,
+)
+
+
+@settings(max_examples=60, deadline=None)
+@given(metadata=st.dictionaries(st.text(max_size=8), _JSON_VALUES, max_size=6))
+def test_write_metadata_should_round_trip_any_json_object(metadata, tmp_path_factory):
+    """Test any JSON object written as metadata reads back equal.
+
+    Given:
+        Any JSON object of nulls, booleans, integers, strings, lists and
+        nested objects.
+    When:
+        write_metadata writes it and read_metadata reads it back.
+    Then:
+        The two should be equal.
+    """
+    # Arrange
+    path = tmp_path_factory.mktemp("meta") / "review-1.meta.json"
+
+    # Act
+    pr_state.write_metadata(path, metadata)
+
+    # Assert
+    assert pr_state.read_metadata(path) == metadata
 
 
 @pytest.mark.parametrize("line", ["**Anchor:** `function:a.py:f`", "**Anchor:**  @ `abc1234`", "**Anchor:** `n` @ "])

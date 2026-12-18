@@ -1,28 +1,54 @@
-"""Budget the assembled skill prompts and verify the rationale split holds.
+"""Budget the tool returns and skill prompts, and verify the rationale split holds.
 
-A skill is returned in full on every call of its tool, so its size is a cost
-paid per invocation rather than per release. `review.md` grew 2.95x in a single
-PR by a mechanism that repeats: a rule is missed mid-document, so the next pass
-promotes it into the Invariants block, which lengthens the document for the
-rule after that. These budgets exist to make that growth a deliberate, visible
-act rather than an accumulation.
+Every tool return is a cost paid per call rather than per release, and past
+50,000 characters a client saves it to a file instead of reading it inline,
+so each return — a review phase, a stage skill with its directives, a
+findings fetch — is held under `RETURN_LIMIT` in characters, directives
+included. The review skill is disclosed in phases, each budgeted per return;
+every other skill is returned whole and also carries a per-skill drift
+budget. `review.md` grew 2.95x in a single PR by a mechanism that repeats: a
+rule is missed mid-document, so the next pass promotes it into the
+Invariants block, which lengthens the document for the rule after that.
+These budgets exist to make that growth a deliberate, visible act rather
+than an accumulation.
 
-The numbers are bytes rather than tokens because bytes are deterministic;
-roughly four bytes to the token.
+The limits are characters, the unit a client's result limit counts in, and
+deterministic where tokens are not; roughly four to the token. The
+rationale resource, read on demand rather than returned by a call, keeps a
+byte budget on its file.
 """
 
 from __future__ import annotations
 
 import ast
+import json
 import re
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from sdlc import pr_state, server
 from sdlc.pr_state import parse_review_document
-from sdlc.server import review_skill, sdlc_review
+from sdlc.server import (
+    review_phase,
+    review_template,
+    sdlc_commit,
+    sdlc_implement,
+    sdlc_issue,
+    sdlc_pr,
+    sdlc_review,
+    sdlc_review_consolidate,
+    sdlc_review_finalize,
+    sdlc_review_findings,
+    sdlc_review_register,
+    sdlc_role,
+    sdlc_test,
+)
+from server_helpers import current_repo, write_review_doc
 from skill_text import ITERATE_BEGIN, ITERATE_END, _iterate_depths
+
+pytestmark = pytest.mark.usefixtures("in_tmp_cwd")
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "src/sdlc/skills"
@@ -99,8 +125,18 @@ SERVER = ROOT / "src/sdlc/server.py"
 # falls back to a runner on `PATH` when the runner is outside the groups it
 # syncs, so the corrected rule and the phase-2 example carrying it are
 # closure-path text every re-review needs.
-FRESH_PROMPT_BUDGET = 83_500
-REREVIEW_PROMPT_BUDGET = 107_100
+#
+# Replaced by per-return character budgets when the review was disclosed in
+# phases (#53). No call returns the whole skill any more: `sdlc_review`
+# returns the dispatch phase, and `sdlc_review_consolidate` and
+# `sdlc_review_finalize` return the other two. What a caller pays is one
+# return, and the number that matters for a return is the 50,000
+# characters past which Claude Code saves a tool result to a file and hands
+# the agent a path instead. Every return fits that limit, a `--verify`
+# dispatch included: the re-review dispatch protocol and the seeded
+# enumeration arrive with `sdlc_review_register`, so no phase has a budget
+# of its own above it.
+RETURN_LIMIT = 50_000
 
 # The rationale's own size. This REPLACES a combined skill-plus-rationale cap,
 # and the replacement is a real loosening, so here is the argument for it.
@@ -124,7 +160,11 @@ REREVIEW_PROMPT_BUDGET = 107_100
 # Raised to 43,000 with the finding basis: §R16 took the pin block's
 # explanation (failure against error, the editable-install trap, the
 # tautological pin) so the skill would not have to.
-RATIONALE_BUDGET = 43_000
+#
+# Raised to 43,700 (measured 43,682) when §R15.1 said why a re-review no
+# longer receives the outline: the reason sits here so the skill's register
+# phase need only name what the enumeration carries.
+RATIONALE_BUDGET = 43_700
 
 # The `iterate` skill, returned by `sdlc_iterate` and held in the main
 # thread's context for the whole loop, alongside every stage skill the loop
@@ -165,44 +205,14 @@ RATIONALE_BUDGET = 43_000
 # Raised to 21,100 (measured 20,955) for the invariant setting aside a graph
 # update a hook asks for mid-loop, and step 10's rule that a metadata-only
 # update is not a refresh: iterate-only text.
-ITERATE_SKILL_BUDGET = 21_100
-
-# The review skill as an iterate round assembles it: the re-review protocol
-# plus every iterate span. Measured at 109,554 bytes when the loop first
-# assembled it. It is budgeted separately from REREVIEW_PROMPT_BUDGET because
-# an ordinary re-review never pays for the iterate spans and must not be
-# allowed to grow into this headroom.
 #
-# Raised to 112,500 (measured 111,838) for the origin line the consolidator
-# writes from `sdlc_iterate_origin`, the dispositions section and the
-# reverted-remediations directive; every line is inside an iterate fence, so
-# the fresh and re-review assemblies are unchanged.
-#
-# Raised to 113,000 (measured 112,673) for the concrete `sdlc_iterate_origin`
-# request object, the omission definition, the restored finding's body source
-# and the reverted finding's `[x]` re-selection, all inside iterate fences.
-#
-# Raised to 113,500 (measured 113,187) for the origin round trip's resend
-# rule, the quoted line a judged origin cites, the reverted option's lookup
-# and the `applied` tie rule, all inside iterate fences.
-#
-# Raised to 114,000 (measured 113,714) for step 8's facets bullet, which every
-# mode carries (see REREVIEW_PROMPT_BUDGET), not for iterate text.
-#
-# Raised to 114,100 (measured 114,022) for the iterate-fenced rule fixing a
-# new finding's nature before its origin is attributed, and the facets
-# bullet's sentence giving a pre-facet carried finding its facets.
-#
-# Raised to 114,600 (measured 114,449) for the facets bullet's refusal,
-# absent-metadata and moved-reference sentences, which every mode carries;
-# the nature-before-origin rule moved into its own fenced bullet at no net
-# cost.
-#
-# Raised to 115,000 (measured 114,909) for the pin rule's runner clause above,
-# the artifact execution snippet printing its exit status and spelling out its
-# directory and cleanup, and the pending rule saying what confirming a
-# `defect` escalation does to its basis, the last two inside iterate fences.
-ITERATE_REREVIEW_PROMPT_BUDGET = 115_000
+# Raised to 21,700 (measured 21,594) when the escalation rule listed the
+# `Refused (<code>)` codes a stage or iterate tool may return, which are
+# retried rather than escalated, and the `unexpected-skill` rule said a skill
+# is told apart by its title, since the review now returns one phase of
+# three: iterate-only text that replaces the argument-refusal shapes it
+# listed before.
+ITERATE_SKILL_BUDGET = 21_700
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for
@@ -218,11 +228,11 @@ REMEDY = (
 
 @pytest.mark.asyncio
 async def test_sdlc_review_should_stay_within_the_fresh_prompt_budget():
-    """Test a fresh round's assembled prompt stays inside its budget.
+    """Test a fresh round's dispatch return stays inside the return limit.
 
     Given:
-        A fresh paths-mode review, which carries the skill, the template and
-        the directives.
+        A fresh paths-mode review, which returns the dispatch phase and its
+        directives.
     When:
         The prompt is assembled.
     Then:
@@ -233,59 +243,65 @@ async def test_sdlc_review_should_stay_within_the_fresh_prompt_budget():
     prompt = await sdlc_review(paths=["src/sdlc/server.py"])
 
     # Assert
-    assert len(prompt) <= FRESH_PROMPT_BUDGET, (
-        f"fresh review prompt is {len(prompt) - FRESH_PROMPT_BUDGET} bytes over "
-        f"its {FRESH_PROMPT_BUDGET}-byte budget. {REMEDY}"
+    assert len(prompt) <= RETURN_LIMIT, (
+        f"fresh review prompt is {len(prompt) - RETURN_LIMIT} characters over "
+        f"the {RETURN_LIMIT}-character return limit. {REMEDY}"
     )
 
 
-def test_review_skill_should_stay_within_the_rereview_budget():
-    """Test the full skill stays inside the re-review budget.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterate", [False, True], ids=["ordinary", "iterate"])
+@pytest.mark.parametrize("mode", ["pr", "paths"])
+async def test_every_rereview_phase_should_stay_within_the_return_limit(mode, iterate):
+    """Test each phase a re-review returns stays inside the return limit.
 
     Given:
-        The re-review assembly, which is the whole skill.
+        The re-review assembly of each phase, the template with the last
+        (the `sdlc://review-template` resource, whose iterate fields make it
+        an upper bound on an ordinary round's).
     When:
         Its size is measured.
     Then:
-        It should fit the budget, and the rationale should fit its own. The
-        two are budgeted separately because they are paid differently: the
-        skill on every call, the rationale only when an agent fetches it.
+        Every phase should fit the return limit, the dispatch and register
+        phases included, leaving room for their directives and the seeded
+        enumeration, which the per-return test measures. The skill is paid
+        on every call.
     """
     # Act
-    rereview = len(review_skill(rereview=True))
+    sizes = {
+        phase: len(review_phase(phase, rereview=True, iterate=iterate, mode=mode))
+        for phase in ("dispatch", "register", "consolidate", "finalize")
+    }
+    sizes["finalize"] += len(await review_template())
+
+    # Assert
+    for name, size in sizes.items():
+        assert size <= RETURN_LIMIT, (
+            f"the re-review {name} phase is {size - RETURN_LIMIT} characters over "
+            f"the return limit. {REMEDY}"
+        )
+
+
+def test_the_rationale_should_stay_within_its_budget():
+    """Test the rationale stays inside its own budget.
+
+    Given:
+        The rationale resource.
+    When:
+        Its size is measured.
+    Then:
+        It should fit its budget. It is read on demand, so this is a one-off
+        cost rather than a per-call one.
+    """
+    # Act
     rationale = RATIONALE.stat().st_size
 
     # Assert
-    assert rereview <= REREVIEW_PROMPT_BUDGET, (
-        f"re-review skill is {rereview - REREVIEW_PROMPT_BUDGET} bytes over "
-        f"budget. {REMEDY}"
-    )
     assert rationale <= RATIONALE_BUDGET, (
         f"the rationale is {rationale - RATIONALE_BUDGET} bytes over its "
         "budget. It is read on demand, so this is a one-off cost rather than "
         "a per-call one — but a document this size is one nobody finishes. "
         "Consider the templated `sdlc://review-rationale/{topic}` split."
-    )
-
-
-def test_the_iterate_review_assembly_should_stay_within_its_budget():
-    """Test an iterate round's review skill stays inside its own budget.
-
-    Given:
-        The review skill assembled for an iterate re-review, the largest
-        assembly any endpoint returns.
-    When:
-        Its size is measured.
-    Then:
-        It should fit the iterate budget. Every loop round pays it.
-    """
-    # Act
-    size = len(review_skill(rereview=True, iterate=True))
-
-    # Assert
-    assert size <= ITERATE_REREVIEW_PROMPT_BUDGET, (
-        f"the iterate re-review skill is {size - ITERATE_REREVIEW_PROMPT_BUDGET} "
-        f"bytes over budget. {REMEDY}"
     )
 
 
@@ -420,8 +436,8 @@ def test_the_rereview_fences_should_be_balanced_and_flat():
             assert depth >= 0, "re-review fence closed before it opened"
 
     # Act
-    fresh = review_skill(rereview=False)
-    rereview = review_skill(rereview=True)
+    fresh = review_phase(None, rereview=False)
+    rereview = review_phase(None, rereview=True)
 
     # Assert
     assert depth == 0, "a re-review fence was opened and never closed"
@@ -450,8 +466,8 @@ def test_the_fresh_assembly_should_carry_no_rereview_protocol():
         context — it describes a state the run can never reach.
     """
     # Act
-    fresh = review_skill(rereview=False)
-    rereview = review_skill(rereview=True)
+    fresh = review_phase(None, rereview=False)
+    rereview = review_phase(None, rereview=True)
 
     # Assert
     for protocol in REREVIEW_ONLY:
@@ -531,7 +547,7 @@ def test_the_ordinary_assemblies_should_carry_no_iterate_rule(rereview):
         No iterate rule and no iterate fence marker should survive in either.
     """
     # Act
-    ordinary = review_skill(rereview=rereview)
+    ordinary = review_phase(None, rereview=rereview)
 
     # Assert
     for rule in ITERATE_ONLY:
@@ -564,7 +580,7 @@ def test_the_iterate_assemblies_should_carry_every_iterate_rule(rereview, rule):
         both assemblies would make the ordinary-assembly check vacuous.
     """
     # Act
-    iterate = review_skill(rereview=rereview, iterate=True)
+    iterate = review_phase(None, rereview=rereview, iterate=True)
 
     # Assert
     assert rule in iterate, (
@@ -587,7 +603,7 @@ def test_every_assembly_should_carry_the_basis_rules(rereview, iterate):
         It should carry every basis rule.
     """
     # Act
-    text = review_skill(rereview=rereview, iterate=iterate)
+    text = review_phase(None, rereview=rereview, iterate=iterate)
 
     # Assert
     for rule in BASIS_RULES_EVERY_MODE:
@@ -630,8 +646,8 @@ def test_each_ordinary_assembly_should_be_its_iterate_assembly_minus_whole_spans
     spans = _iterate_span_lines(SKILL.read_text(), rereview=rereview)
 
     # Act
-    ordinary = review_skill(rereview=rereview)
-    iterate = review_skill(rereview=rereview, iterate=True)
+    ordinary = review_phase(None, rereview=rereview)
+    iterate = review_phase(None, rereview=rereview, iterate=True)
 
     # Assert
     assert spans
@@ -663,8 +679,8 @@ def test_the_fresh_assembly_should_orphan_no_rationale_pointer():
         cannot rot: a fence added anywhere is checked the moment it lands.
     """
     # Arrange
-    fresh = review_skill(rereview=False).splitlines()
-    rereview = review_skill(rereview=True).splitlines()
+    fresh = review_phase(None, rereview=False).splitlines()
+    rereview = review_phase(None, rereview=True).splitlines()
 
     def preceding(lines, index):
         cursor = index - 1
@@ -718,7 +734,7 @@ def test_the_fresh_assembly_should_define_every_marker_it_carries():
         invariant that had itself been fenced away.
     """
     # Act
-    fresh = review_skill(rereview=False)
+    fresh = review_phase(None, rereview=False)
 
     # Assert
     if "**(re-review)**" in fresh:
@@ -745,8 +761,8 @@ def test_the_fresh_assembly_should_keep_every_mode_independent_block():
         fresh prompt silently, and an absence check cannot detect a deletion.
     """
     # Act
-    fresh = review_skill(rereview=False)
-    rereview = review_skill(rereview=True)
+    fresh = review_phase(None, rereview=False)
+    rereview = review_phase(None, rereview=True)
 
     # Assert
     for block in MODE_INDEPENDENT:
@@ -758,7 +774,10 @@ def test_the_fresh_assembly_should_keep_every_mode_independent_block():
 
 
 def _cited_anchors() -> set[str]:
-    return set(re.findall(r"§(R\d+(?:\.\d+)?)", SKILL.read_text()))
+    # A refusal's governing text reaches the agent exactly where it applies,
+    # so a pointer there (the `verify-target` refusal's) leads to the
+    # rationale as surely as one in the skill does.
+    return set(re.findall(r"§(R\d+(?:\.\d+)?)", SKILL.read_text() + SERVER.read_text()))
 
 
 def _rationale_sections() -> set[str]:
@@ -790,7 +809,8 @@ def test_every_rationale_section_should_be_cited():
     Given:
         The rationale's sections.
     When:
-        They are checked against the skill's citations.
+        They are checked against the citations in the skill and in the
+        server's refusal texts.
     Then:
         Each should be cited by at least one pointer. Rationale nothing leads
         an agent to is rationale nobody reads, and this is the direction that
@@ -871,25 +891,29 @@ def test_the_rationale_should_carry_no_rules():
     assert "**This document carries NO rules.**" in RATIONALE.read_text()
 
 
-def _registered(kind: str) -> set[str]:
-    """Names registered with `@mcp.<kind>()` in server.py.
-
-    Resources are keyed by their URI argument; tools have none, so they are
-    keyed by the decorated function's name.
-    """
+def _registered_resources() -> set[str]:
+    """URIs registered with `@mcp.resource(<uri>)` in server.py."""
     tree = ast.parse(SERVER.read_text())
     found = set()
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for d in node.decorator_list:
-            if not (isinstance(d, ast.Call) and getattr(d.func, "attr", None) == kind):
+            if not isinstance(d, ast.Call):
                 continue
-            if d.args and isinstance(d.args[0], ast.Constant):
+            name = getattr(d.func, "attr", None) or getattr(d.func, "id", None)
+            if name == "resource" and d.args and isinstance(d.args[0], ast.Constant):
                 found.add(d.args[0].value)
-            else:
-                found.add(node.name)
     return found
+
+
+async def _registered_tools() -> set[str]:
+    """Names of the tools the server registers, narrowed to those `sdlc.server` defines."""
+    return {
+        t.name
+        for t in await server.mcp.list_tools()
+        if getattr(getattr(server, t.name, None), "__module__", None) == "sdlc.server"
+    }
 
 
 def test_every_registered_resource_should_be_documented():
@@ -912,7 +936,7 @@ def test_every_registered_resource_should_be_documented():
         the half that matters: a tool a consumer is required to call.
     """
     # Arrange
-    uris = _registered("resource")
+    uris = _registered_resources()
     agents = AGENTS.read_text()
 
     # Act
@@ -923,12 +947,13 @@ def test_every_registered_resource_should_be_documented():
     assert not undocumented, f"undocumented resources: {undocumented}"
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("document", [AGENTS, README], ids=lambda p: p.name)
-def test_every_registered_tool_should_be_documented(document):
+async def test_every_registered_tool_should_be_documented(document):
     """Test both user-facing documents list every registered tool.
 
     Given:
-        The `@mcp.tool` registrations in server.py.
+        The tools the server lists, narrowed to those `sdlc.server` defines.
     When:
         They are checked against AGENTS.md and README.md.
     Then:
@@ -937,14 +962,14 @@ def test_every_registered_tool_should_be_documented(document):
         one that shipped undocumented.
     """
     # Arrange
-    tools = _registered("tool")
+    tools = await _registered_tools()
     text = document.read_text()
 
     # Act
     undocumented = sorted(t for t in tools if f"`{t}`" not in text)
 
     # Assert
-    assert tools, "no tools found in server.py"
+    assert tools, "the server lists no tools"
     assert not undocumented, f"undocumented in {document.name}: {undocumented}"
 
 
@@ -963,15 +988,63 @@ def test_other_skills_should_stay_within_their_budget(skill, budget):
     Given:
         Each bundled skill other than the review skill.
     When:
-        Its size is measured.
+        Its length in characters is measured.
     Then:
         It should fit a common budget. review.md reached 7.7x the next
         largest skill before anyone measured; this is the measurement.
     """
-    # Act & assert
-    assert skill.stat().st_size <= budget, (
-        f"{skill.name} is {skill.stat().st_size - budget} bytes over budget"
-    )
+    # Act
+    size = len(skill.read_text())
+
+    # Assert
+    assert size <= budget, f"{skill.name} is {size - budget} characters over budget"
+
+
+async def _stage_return(name, iterate, mocker, tmp_path):
+    """Call the stage tool that returns skill ``name``, with its directives."""
+    mocker.patch.object(pr_state, "resolve_repo", current_repo)
+    if name == "issue":
+        return await sdlc_issue(40)
+    if name == "role":
+        return await sdlc_role("architect")
+    if name.startswith("implement"):
+        routed = {
+            "implement": None,
+            "implement-continue": pr_state.PrContext(pr_number=45, head_ref="40-x", url="https://example/pr/45"),
+        }.get(name)
+        if name == "implement-feedback":
+            path = write_review_doc(tmp_path, ".sdlc/reviews/issue-#40", 1)
+            routed = pr_state.parse_review_document(path, issue_number=40, iteration=1)
+        mocker.patch.object(pr_state, "dispatch", lambda number, repo=None, review=None: routed)
+        return await sdlc_implement(number=40, iterate=iterate)
+    if name == "test":
+        return await sdlc_test(40, iterate=iterate)
+    if name == "commit":
+        return await sdlc_commit(iterate=iterate)
+    return await sdlc_pr(40, iterate=iterate)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterate", [False, True], ids=["ordinary", "iterate"])
+@pytest.mark.parametrize(
+    "name", ["issue", "role", "implement", "implement-continue", "implement-feedback", "test", "commit", "pr"]
+)
+async def test_every_stage_return_should_fit_the_return_limit(name, iterate, mocker, tmp_path):
+    """Test each stage tool's whole return, directives included, fits the limit.
+
+    Given:
+        A stage tool, called ordinarily or as an iterate stage (the issue
+        and role tools take no iterate flag, so both calls are the same).
+    When:
+        Its return is measured in characters.
+    Then:
+        It should be at most RETURN_LIMIT.
+    """
+    # Act
+    result = await _stage_return(name, iterate, mocker, tmp_path)
+
+    # Assert
+    assert len(result) <= RETURN_LIMIT, f"the {name} return is {len(result) - RETURN_LIMIT} characters over. {REMEDY}"
 
 
 def _synthetic_review_document(findings: int) -> str:
@@ -1032,3 +1105,306 @@ def test_the_disclosed_document_should_cost_a_fraction_of_the_full_render(tmp_pa
     for n in range(1, 51):
         assert f"### B{n} —" in disclosed, n
     assert disclosed.count("body elided") == 50
+
+
+# The seeded outline of the largest existing chain (#32's) was 47.5 KB; 200
+# synthetic findings outline to 48.3 KB, so a `--verify` round seeded with
+# them is at least as large as any the tool has been asked to serve.
+LARGEST_CHAIN_FINDINGS = 200
+
+# One `--verify` round's payload: its four returns, on the largest chain,
+# PR mode, iterate, under three roles of three reviewers each, directives
+# and the target-repo line included, every seeded finding recording all three
+# roles so every reviewer is routed every id. Measured at 174,698 when the
+# re-review protocol and the seeded enumeration moved into
+# `sdlc_review_register`'s return. The per-return limit decides whether a
+# client keeps a return in context; this is what one round costs in all.
+VERIFY_ROUND_PAYLOAD_BUDGET = 176_000
+
+# A five-round iterate run: a fresh round 1 and four `--verify` rounds, each
+# seeded with 140 findings (a 33.8 KB outline, the size of #41's second
+# review), under three roles of three reviewers each, every reviewer routed
+# every seeded id. Every return of every phase is counted, directives and
+# the target-repo line included. Measured at 837,818 characters when the
+# review was disclosed in phases (#53). The total is not what phasing
+# shrinks — each phase restates the invariants that govern it — so the
+# budget exists to make its growth a visible act, as the per-skill budgets
+# do; what phasing bought is that every return but a `--verify` dispatch
+# lands in context inline.
+FIVE_ROUND_FINDINGS = 140
+FIVE_ROUND_PAYLOAD_BUDGET = 850_000
+
+_ROLES = ["general-purpose", "aie", "python"]
+_PER_ROLE = 3
+
+
+def _seal(text: str, token: str) -> str:
+    """Put the round token on the document's header line, as the template asks."""
+    title, rest = text.split("\n", 1)
+    return f"{title}\n\n**Round token:** `{token}`\n{rest}"
+
+
+async def _run_round(mode: str, *, verify: int | None, iterate: bool, per_role: int = _PER_ROLE) -> list[str]:
+    """Run one round through its four calls and return every return, in order.
+
+    Every reviewer of every role is registered; on a re-review the server
+    routes each seeded finding to every reviewer of the roles it records.
+    """
+    target = {"pr_number": 10} if mode == "pr" else {"paths": ["src/sdlc/server.py"]}
+    dispatch = await sdlc_review(
+        **target, roles=_ROLES, subagents=per_role, verify=verify, iterate=iterate
+    )
+    token = re.search(r"^Round token: ([0-9a-f]{16})$", dispatch, re.M).group(1)
+    reviewers = [
+        {"role": role, "reviewer": f"{role}-{n}"}
+        for role in _ROLES
+        for n in range(1, per_role + 1)
+    ]
+    register = await sdlc_review_register(token, reviewers)
+    consolidate = await sdlc_review_consolidate(token)
+    finalize = await sdlc_review_finalize(token)
+    return [dispatch, register, consolidate, finalize]
+
+
+def _review_dir(mode: str) -> Path:
+    return Path(".sdlc/reviews") / ("issue-#7" if mode == "pr" else "server")
+
+
+def _stub_gh(mocker) -> None:
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    mocker.patch.object(pr_state, "resolve_repo", current_repo)
+
+
+def _seed_largest_chain(mode: str) -> None:
+    directory = _review_dir(mode)
+    directory.mkdir(parents=True)
+    (directory / "review-1.md").write_text(_all_roles(_synthetic_review_document(LARGEST_CHAIN_FINDINGS)))
+
+
+def _all_roles(document: str) -> str:
+    """Attribute every finding to all three roles, so every reviewer is routed every id."""
+    return document.replace("— general-purpose (1/1)", "— general-purpose (1/1), aie (1/1), python (1/1)")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_role", [_PER_ROLE, 2 * _PER_ROLE], ids=["3-per-role", "6-per-role"])
+@pytest.mark.parametrize("iterate", [False, True], ids=["ordinary", "iterate"])
+@pytest.mark.parametrize("verify", [False, True], ids=["fresh", "verify"])
+@pytest.mark.parametrize("mode", ["pr", "paths"])
+async def test_every_review_return_should_fit_the_return_limit(mocker, mode, verify, iterate, per_role):
+    """Test each call of a round returns less than a client saves to a file.
+
+    Given:
+        A round in each target mode, fresh or a `--verify` seeded with a
+        document as large as the largest chain's, ordinary or iterate, under
+        three roles of three or six reviewers each, directives included.
+    When:
+        The round is run through sdlc_review, sdlc_review_register,
+        sdlc_review_consolidate and sdlc_review_finalize.
+    Then:
+        Every return should be at most 50,000 characters, the `--verify`
+        dispatch included, and a re-review's register return should carry
+        the whole seeded enumeration.
+    """
+    # Arrange
+    _stub_gh(mocker)
+    if verify:
+        _seed_largest_chain(mode)
+
+    # Act
+    returns = await _run_round(mode, verify=1 if verify else None, iterate=iterate, per_role=per_role)
+
+    # Assert
+    for name, text in zip(("dispatch", "register", "consolidate", "finalize"), returns):
+        assert len(text) <= RETURN_LIMIT, f"{name} is {len(text):,} characters. {REMEDY}"
+    if verify:
+        enumeration = returns[1][returns[1].index("Seeded findings ("):]
+        assert all(f"- B{n} | blocking |" in enumeration for n in range(1, LARGEST_CHAIN_FINDINGS + 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterate", [False, True], ids=["ordinary", "iterate"])
+@pytest.mark.parametrize("findings", [FIVE_ROUND_FINDINGS, LARGEST_CHAIN_FINDINGS])
+async def test_implement_with_a_large_review_should_fit_the_return_limit(mocker, findings, iterate):
+    """Test the feedback walk-through's return fits the limit on a large review.
+
+    Given:
+        A review of 140 or 200 findings for issue 7, whose outline would
+        carry `implement-feedback` past 50,000 characters.
+    When:
+        sdlc_implement(7, review=1) is called, ordinary or iterate.
+    Then:
+        The return should be at most 50,000 characters and should list
+        every finding id the document holds in place of the outline.
+    """
+    # Arrange
+    _stub_gh(mocker)
+    directory = _review_dir("pr")
+    directory.mkdir(parents=True)
+    (directory / "review-1.md").write_text(_synthetic_review_document(findings))
+
+    # Act
+    result = await sdlc_implement(7, review=1, iterate=iterate)
+
+    # Assert
+    assert len(result) <= RETURN_LIMIT, f"sdlc_implement --review is {len(result):,} characters. {REMEDY}"
+    assert "body elided" not in result
+    assert all(f"  B{n}\tblocking\t`src/sdlc/module_{n}.py:{n * 7}`\t`abc{n:04d}`" in result for n in range(1, findings + 1))
+
+
+@pytest.mark.asyncio
+async def test_implement_with_a_small_review_should_carry_the_whole_outline(mocker):
+    """Test the outline is kept whenever it fits.
+
+    Given:
+        A fifty-finding review for issue 7.
+    When:
+        sdlc_implement(7, review=1) is called.
+    Then:
+        The return should carry the outline, every body elided behind its
+        marker, rather than the one-line enumeration.
+    """
+    # Arrange
+    _stub_gh(mocker)
+    directory = _review_dir("pr")
+    directory.mkdir(parents=True)
+    (directory / "review-1.md").write_text(_synthetic_review_document(50))
+
+    # Act
+    result = await sdlc_implement(7, review=1)
+
+    # Assert
+    assert len(result) <= RETURN_LIMIT
+    assert result.count("body elided") == 50
+    assert "\t`abc0001`" not in result
+
+
+_RENDERED = re.compile(r"^  \d+\. \[\w+\] (\S+) — ", re.M)
+_NOT_RENDERED = re.compile(r"^  Not rendered \(return limit\): .*sdlc_review_findings\('([^']+)', \[([^\]]*)\]\)", re.M)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_findings_should_cut_a_fetch_past_the_return_limit_and_name_the_rest():
+    """Test a whole chain's bodies can be fetched without a return passing the limit.
+
+    Given:
+        A 200-finding review document.
+    When:
+        sdlc_review_findings is called with every id, then with the ids each
+        return's `Not rendered` line names, until a return names none.
+    Then:
+        Every return should be at most 50,000 characters, the first should
+        be cut, and the returns together should render every id once, in
+        order.
+    """
+    # Arrange
+    directory = _review_dir("paths")
+    directory.mkdir(parents=True)
+    document = directory / "review-1.md"
+    document.write_text(_synthetic_review_document(LARGEST_CHAIN_FINDINGS))
+    ids = [f"B{n}" for n in range(1, LARGEST_CHAIN_FINDINGS + 1)]
+
+    # Act
+    returns, rendered, request = [], [], (str(document), ids)
+    while request is not None and len(returns) <= LARGEST_CHAIN_FINDINGS:
+        result = await sdlc_review_findings(*request)
+        returns.append(result)
+        rendered += _RENDERED.findall(result)
+        rest = _NOT_RENDERED.search(result)
+        request = (rest[1], re.findall(r'"([^"]+)"', rest[2])) if rest else None
+
+    # Assert
+    assert len(returns) > 1
+    assert max(len(r) for r in returns) <= RETURN_LIMIT, f"a findings fetch is {max(len(r) for r in returns):,} characters. {REMEDY}"
+    assert "cut at the return limit" in returns[0]
+    assert rendered == ids
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_findings_should_return_a_fetch_that_fits_whole():
+    """Test a batch under the limit is not cut.
+
+    Given:
+        A 200-finding review document.
+    When:
+        sdlc_review_findings is called with five ids.
+    Then:
+        It should render all five and carry no `Not rendered` line.
+    """
+    # Arrange
+    directory = _review_dir("paths")
+    directory.mkdir(parents=True)
+    document = directory / "review-1.md"
+    document.write_text(_synthetic_review_document(LARGEST_CHAIN_FINDINGS))
+
+    # Act
+    result = await sdlc_review_findings(str(document), ["B1", "B2", "B3", "B4", "B5"])
+
+    # Assert
+    assert result.startswith(f"Findings from {document.resolve()} (5 of 5 requested):")
+    assert _RENDERED.findall(result) == ["B1", "B2", "B3", "B4", "B5"]
+    assert "Not rendered" not in result
+
+
+@pytest.mark.asyncio
+async def test_a_verify_round_should_stay_within_its_payload_budget(mocker):
+    """Test one `--verify` round's whole payload is budgeted.
+
+    Given:
+        A PR-mode iterate `--verify` round seeded with the largest chain,
+        under three roles of three reviewers each.
+    When:
+        Its four returns are summed.
+    Then:
+        The total should fit the per-round payload budget.
+    """
+    # Arrange
+    _stub_gh(mocker)
+    _seed_largest_chain("pr")
+
+    # Act
+    total = sum(len(text) for text in await _run_round("pr", verify=1, iterate=True))
+
+    # Assert
+    assert total <= VERIFY_ROUND_PAYLOAD_BUDGET, (
+        f"one --verify round receives {total:,} characters of review instructions, "
+        f"{total - VERIFY_ROUND_PAYLOAD_BUDGET:,} over budget. {REMEDY}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_five_round_iterate_run_should_stay_within_its_payload_budget(mocker):
+    """Test the review instructions a whole iterate run receives are budgeted.
+
+    Given:
+        A PR-mode iterate run: a fresh round 1, then four `--verify` rounds,
+        each round written and sealed with its token before the next is
+        dispatched, every seeded round holding 140 findings.
+    When:
+        Every return of every round is summed.
+    Then:
+        The total should fit the five-round payload budget, and each round
+        after the first should have seeded from the round before it.
+    """
+    # Arrange
+    _stub_gh(mocker)
+    document = _all_roles(_synthetic_review_document(FIVE_ROUND_FINDINGS))
+    total = 0
+    documents = []
+
+    # Act
+    for round in range(1, 6):
+        returns = await _run_round("pr", verify=None if round == 1 else 1, iterate=True)
+        total += sum(len(text) for text in returns)
+        token = re.search(r"^Round token: ([0-9a-f]{16})$", returns[0], re.M).group(1)
+        written = re.search(r"^Review document: (.+)$", returns[-1], re.M).group(1)
+        Path(written).write_text(_seal(document, token))
+        Path(pr_state.metadata_path(written)).write_text(json.dumps({"round_token": token}))
+        documents.append(Path(written).name)
+
+    # Assert
+    assert documents == ["review-1.md", "review-1.2.md", "review-1.3.md", "review-1.4.md", "review-1.5.md"]
+    assert total <= FIVE_ROUND_PAYLOAD_BUDGET, (
+        f"a five-round iterate run receives {total:,} characters of review "
+        f"instructions, {total - FIVE_ROUND_PAYLOAD_BUDGET:,} over budget. {REMEDY}"
+    )
