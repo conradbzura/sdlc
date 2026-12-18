@@ -111,6 +111,8 @@ Once you trust the gates, `sdlc_iterate 42` runs steps 2 to 7 for you. It asks o
 
 Each finding the loop raises after round 1 is attributed to its cause: did it already hold before the last round of fixes (`latent` — the earlier review missed it), or did a fix introduce it (`regression of <id>@<k>`, found by bisecting that round's remediation commits)? A fix that caused a regression while its own finding stayed open is reverted, two rounds of too many regressions stop the run, and a fix that undoes an earlier one escalates as churn. Everything lands in a per-review ledger, `.sdlc/reviews/issue-#42/iterate-<#>.json`: open counts by tier and origin, each remediation's hypothesis and whether it was strategy right, strategy wrong or execution poor, reverts, and the resume state.
 
+How much of `latent` is just a fresh reviewer seeing differently? Set `"control-round": true` in the `iterate` section (or say yes at the gate) and the loop spends one extra review round re-reviewing round 1's code, unchanged, before the first fix. Whatever that round adds or flips is noise, recorded in the ledger as a `noise_floor`; later rounds' new latents are reported `within noise` or `above noise`, a round counts toward `stall-rounds` only when it closes more than the noise would (a defect closed by its pin always counts), and the release of new low-evidence latents (`latent-release-from-round`, default 3) starts right after the control when it measured some.
+
 ## Project Structure
 
 ```
@@ -169,7 +171,7 @@ sdlc/
 | `sdlc_review_consolidate` | Return a review round's phase 2, consolidating the reviewers' findings, with the dispatch record |
 | `sdlc_review_finalize` | Return a review round's phase 3: finalizing and writing the document, with its template |
 | `sdlc_iterate` | Drive an issue through the pipeline and then repeated review and remediation rounds, in the main thread, after one up-front approval, until it terminates clean or escalates; `--resume` continues an escalated run |
-| `sdlc_iterate_gate` | Record the up-front gate: the approved file set, the budget and the push policy |
+| `sdlc_iterate_gate` | Record the up-front gate: the approved file set, the budget, the push policy and the control round |
 | `sdlc_iterate_freeze` | Freeze the judge at round 1: hash the guides, roles, config, acceptance criteria and pre-existing tests |
 | `sdlc_iterate_check` | Run the frozen-judge and scope checks on one remediation commit |
 | `sdlc_iterate_round` | Fold a review round into the run and return the loop's verdict, enforcing the caps |
