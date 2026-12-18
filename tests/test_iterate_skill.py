@@ -77,6 +77,112 @@ def test_iterate_skill_should_run_in_the_main_thread():
     assert "MUST NOT reimplement a stage" in model
 
 
+def test_iterate_skill_should_give_the_present_reason_the_review_stays_in_the_main_thread():
+    """Test the execution model states why the review stays here, as present fact.
+
+    Given:
+        The spike measured on the CLI that a subagent receives each phase-2
+        reply only at its next tool call, and the review skill does not
+        wait for it.
+    When:
+        The execution model is read.
+    Then:
+        It should give that reason bounded to the CLI, name no pending
+        follow-up, and no longer claim a review run inside a subagent
+        cannot do it.
+    """
+    # Arrange
+    model = _section(_text(), "## Execution model")
+
+    # Act & assert
+    assert "on the CLI" in model
+    assert "only at its next tool call" in model
+    assert "loses it if it returns first" in model
+    assert "does not wait for the replies" in model
+    assert "until a follow-up" not in model
+    assert "cannot do that" not in model
+
+
+def test_agents_md_should_give_the_reason_the_review_stays_in_the_main_thread():
+    """Test AGENTS.md's loop paragraph gives the same reason as the skill.
+
+    Given:
+        AGENTS.md's iterate loop paragraph.
+    When:
+        It is read.
+    Then:
+        It should keep the review in the main thread because a subagent
+        receives each phase-2 reply only at its next tool call and the
+        review skill does not wait, naming no pending follow-up.
+    """
+    # Arrange
+    loop = _line(AGENTS.read_text(), "`sdlc_iterate <issue#> [--resume]` returns")
+
+    # Act & assert
+    assert "the review stays in the main thread" in loop
+    assert "only at its next tool call" in loop
+    assert "does not wait for the replies" in loop
+    assert "until a follow-up" not in loop
+    assert "cannot do that" not in loop
+
+
+def test_agents_md_should_bound_the_measured_premise_to_session_spawned_subagents():
+    """Test AGENTS.md states the measured premise no broader than measured.
+
+    Given:
+        The spike measured nested dispatch on the CLI from a subagent the
+        session spawned; a workflow step's subagent has no Agent tool.
+    When:
+        The loop paragraph is read.
+    Then:
+        It should say a session-spawned subagent on the CLI can message
+        each reviewer twice, and exclude workflow-step subagents.
+    """
+    # Arrange
+    loop = _line(AGENTS.read_text(), "`sdlc_iterate <issue#> [--resume]` returns")
+
+    # Act & assert
+    assert "on the Claude Code CLI a subagent spawned by the session" in loop
+    assert "not by a workflow step, which has no Agent tool" in loop
+    assert "message each one twice" in loop
+
+
+def test_agents_md_should_point_to_the_spike_for_the_version_and_untried_entry_points():
+    """Test AGENTS.md leaves the run-bound details one hop away.
+
+    Given:
+        The spike's README records the version measured and the entry
+        points not tried.
+    When:
+        The loop paragraph is read.
+    Then:
+        It should name the spike and point to its README's Environment
+        section for both.
+    """
+    # Arrange
+    loop = _line(AGENTS.read_text(), "`sdlc_iterate <issue#> [--resume]` returns")
+
+    # Act & assert
+    assert "`spikes/iterate_orchestrator/` measured a fresh orchestrator per round" in loop
+    assert "README's Environment section" in loop
+    assert "entry points not tried" in loop
+
+
+def test_agents_md_should_list_the_spike_as_unpackaged_in_the_layout():
+    """Test the directory layout lists the spike and marks it unpackaged.
+
+    Given:
+        AGENTS.md's directory layout block.
+    When:
+        It is read.
+    Then:
+        It should list `spikes/iterate_orchestrator/` as a spike that is
+        not packaged.
+    """
+    # Act & assert
+    assert re.search(r"^├── spikes/iterate_orchestrator/ +← Spike: .*\(not packaged\)$", AGENTS.read_text(), re.MULTILINE)
+
+
 def test_iterate_skill_should_declare_no_subagent_support():
     """Test the skill's own front matter rules out running it in a subagent.
 
