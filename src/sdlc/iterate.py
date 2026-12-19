@@ -120,6 +120,25 @@ TOKEN_ROLES = ("main", "reviewers", "other")
 # naming its configuration directory, which holds `projects/`.
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
+# Phrases that narrate the loop rather than describe the code: the review's
+# vocabulary and step 9.1's narration opener. Matched case-insensitively at
+# word boundaries in every added line and commit message (`residue`).
+RESIDUE_PHRASES = (
+    "per review",
+    "per the review",
+    "review round",
+    "review finding",
+    "fixed per",
+    "as the reviewer",
+    "now we",
+)
+# Commit-message lines the lint never reads: the trailers the loop writes on
+# purpose (`commit.md`, `sdlc_iterate_revert`), which are the record a reader
+# of `git log` uses to find the review.
+RESIDUE_TRAILERS = ("Remediates:", "Pin:", "Reverts:")
+RESIDUE_KINDS = ("id", "phrase", "path")
+# The subject prefixes git's autosquash reads (`strip_squash_prefixes`).
+SQUASH_PREFIXES = ("fixup! ", "amend! ", "squash! ")
 
 # The caps the run's state snapshots at the gate and refreshes at a resume.
 # `budget`, `push` and `models` are excluded from the refresh report: the run
@@ -299,6 +318,26 @@ class RoundVerdict:
     repeat: bool = False
 
 
+@dataclass(frozen=True)
+class ResidueHit:
+    """One trace of the loop in the finalized branch: its kind, the text matched, and where.
+
+    ``kind`` is one of `RESIDUE_KINDS`; ``where`` is ``<path>:<line>`` for an
+    added line, ``commit <sha7>`` for a commit message and ``body:<line>``
+    for a text checked on its own (`residue_in_text`); ``text`` is the line,
+    stripped.
+    """
+
+    kind: str
+    match: str
+    where: str
+    text: str
+
+    def render(self) -> str:
+        line = self.text if len(self.text) <= 120 else self.text[:119] + "…"
+        return f"{self.where}: {self.kind} `{self.match}` — {line}"
+
+
 def state_path(issue_number: int, root: Path | None = None) -> Path:
     """Return the state file of the iterate run for ``issue_number``."""
     return (root or Path(".")) / STATE_ROOT / f"issue-#{issue_number}" / "state.json"
@@ -411,6 +450,9 @@ def new_state(
         "tokens_source": None,
         "sessions": sessions,
         "frozen": None,
+        # The base the `finalize` event recorded, which the residue lint
+        # (`resolve_base`) reads from; a state written before it has no key.
+        "finalize_base": None,
         "rounds": [],
         "attempts": {},
         "stages": {},
@@ -2201,12 +2243,261 @@ def check_unchecked(
     return state, None, []
 
 
+def reviews_of(state: dict) -> list[int]:
+    """Return the review numbers the run's recorded rounds belong to."""
+    numbers = []
+    for summary in state["rounds"]:
+        iteration = pr_state.iteration_of(summary["document"])
+        if iteration is not None and iteration not in numbers:
+            numbers.append(iteration)
+    return numbers
+
+
+def chain_ids(state: dict) -> list[str]:
+    """Return every finding id this run's round documents issued, open, closed or rejected.
+
+    Read from each recorded round's open findings, `Closed this round`,
+    `Rejected in earlier passes`, `Pending confirmation` and dispositions,
+    in order of first appearance. Raises ``ValueError`` naming a round
+    document that cannot be read, so the lint cannot pass without its ids.
+    """
+    ids: list[str] = []
+    for summary in state["rounds"]:
+        document = summary["document"]
+        try:
+            parsed = pr_state.parse_review_document(
+                document, state["issue"], pr_state.iteration_of(document) or 1, sealed=False
+            )
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"round document {document} cannot be read: {exc}") from exc
+        for found in (
+            [f.id for f in parsed.findings],
+            parsed.closed,
+            parsed.rejected,
+            parsed.pending_confirmation,
+            list(parsed.dispositions),
+        ):
+            ids += [i for i in found if i not in ids]
+    return ids
+
+
+def artifact_patterns(state: dict) -> list[str]:
+    """Return the regular expressions that match a path to this run's artifacts.
+
+    The run's issue directories under ``.sdlc/reviews/`` and
+    ``.sdlc/iterate/``, the ledger of each review it recorded and the file
+    name of each round document. Each holds the run's literal numbers, so a
+    template form (``issue-#<N>``, ``review-<iteration>.md``) never matches.
+    """
+    patterns = [
+        rf"\.sdlc/(?:reviews|iterate)/issue-#{state['issue']}(?!\d)",
+    ]
+    names: list[str] = []
+    for summary in state["rounds"]:
+        name = PurePath(summary["document"]).name
+        if name not in names:
+            names.append(name)
+    patterns += [rf"(?<![\w.-])iterate-{n}\.json" for n in reviews_of(state)]
+    patterns += [rf"(?<![\w.-]){re.escape(name)}" for name in names]
+    return patterns
+
+
+def residue_in_text(
+    text: str,
+    state: dict,
+    *,
+    kinds: Iterable[str] = RESIDUE_KINDS,
+    ids: list[str] | None = None,
+) -> list[ResidueHit]:
+    """Return the residue hits in ``text``, each located ``body:<line>``.
+
+    ``kinds`` selects the rules (`RESIDUE_KINDS`); ``ids`` are the chain's
+    finding ids, read from the round documents (`chain_ids`) when ``None``.
+    """
+    return _scan_lines(
+        [(f"body:{n}", line) for n, line in enumerate(text.splitlines(), 1)],
+        _residue_rules(state, kinds, ids),
+    )
+
+
+def residue(repo: Path, state: dict, base: str) -> list[ResidueHit]:
+    """Return the traces the loop left on ``base..HEAD``: added lines and commit messages.
+
+    An added line of ``git diff <base> HEAD`` (outside the loop's own
+    ``.sdlc/reviews`` and ``.sdlc/iterate``, which hold the ids by design)
+    is located ``<path>:<line>``; a commit message line, ``commit <sha7>``,
+    with the `RESIDUE_TRAILERS` lines exempt. Messages are read as the
+    autosquash will leave them: a ``fixup!`` commit's message is not read
+    when its target is in range (an untargeted one survives, and is read),
+    and an ``amend!`` commit's message, without its ``amend! …`` first
+    line, replaces that of the in-range commit it targets and is located
+    at the target (a ``squash!`` message survives, and is read). A hit is
+    a finding id this run's chain issued (`chain_ids`) at a word boundary,
+    a `RESIDUE_PHRASES` phrase, or a path to this run's artifacts
+    (`artifact_patterns`). ``base`` is resolved to a commit before git
+    reads it, so it is never taken for an option. Raises ``ValueError``
+    when ``base`` is not a commit, git cannot read the range, or a round
+    document cannot be read.
+    """
+    rules = _residue_rules(state, RESIDUE_KINDS, None)
+    top = attribution.toplevel(repo)
+    base = attribution.git(top, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
+    diff = attribution.git(
+        top, "diff", "-U0", "--no-color", "--no-ext-diff", base, "HEAD", "--", ".",
+        *attribution.CLEAN_PATHSPEC,
+    )
+    lines = [
+        (f"{path}:{number}", text)
+        for path, sign, number, text in attribution.diff_hunks(diff)
+        if sign == "+"
+    ]
+    log = attribution.git(top, "log", "--reverse", "--format=%H%x00%B%x1e", f"{base}..HEAD")
+    commits = []
+    for record in log.split("\x1e"):
+        sha, _, message = record.strip("\n").partition("\0")
+        if sha:
+            commits.append((sha, message))
+    for sha, message in _autosquashed(commits):
+        lines += [
+            (f"commit {sha[:7]}", line)
+            for line in message.splitlines()
+            if not line.lstrip().startswith(RESIDUE_TRAILERS)
+        ]
+    return _scan_lines(lines, rules)
+
+
+def resolve_base(repo: Path, state: dict) -> str:
+    """Return the base the residue lint reads from.
+
+    The merge-base of HEAD with the default branch of ``upstream`` (when
+    the repository has that remote) or ``origin``, read from
+    ``refs/remotes/<remote>/HEAD`` as the review's metadata resolves it, and
+    the base the ``finalize`` event recorded (``finalize_base``): when both
+    resolve, the earlier of the two (their own merge-base), so the recorded
+    base can widen the lint's range but never shorten it; when one does, that
+    one. Raises ``ValueError`` when neither is available.
+    """
+    recorded = state.get("finalize_base")
+    top = attribution.toplevel(repo)
+    remote = "upstream" if "upstream" in attribution.git(top, "remote").split() else "origin"
+    try:
+        ref = attribution.git(top, "symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD").strip()
+        default = attribution.git(top, "merge-base", "HEAD", ref).strip()
+    except ValueError as exc:
+        if recorded:
+            return recorded
+        raise ValueError(
+            f"no base to lint from: no finalize event recorded one, and the default branch of "
+            f"'{remote}' cannot be resolved (`git remote set-head {remote} -a` fixes it): {exc}"
+        ) from exc
+    if not recorded:
+        return default
+    try:
+        return attribution.git(
+            top, "merge-base", "--end-of-options", recorded, default
+        ).strip()
+    except ValueError:
+        return default
+
+
+# server._listed shapes a refusal subject, but this module cannot import it, so hits get their own capped list here.
+def render_residue(hits: list[ResidueHit], limit: int = 40) -> str:
+    """Render residue hits one per line, the first ``limit`` of them and a count of the rest."""
+    lines = [hit.render() for hit in hits[:limit]]
+    if len(hits) > limit:
+        lines.append(f"… and {len(hits) - limit} more")
+    return "\n".join(lines)
+
+
+def strip_squash_prefixes(subject: str) -> str:
+    """Return ``subject`` without its leading `SQUASH_PREFIXES`, as git's autosquash reads it."""
+    while subject.startswith(SQUASH_PREFIXES):
+        subject = subject.split(" ", 1)[1]
+    return subject
+
+
 def timestamp(now: datetime | None = None) -> str:
     """Return ``now`` (the current time when ``None``) in the run's UTC format.
 
     The format is ``YYYY-MM-DDTHH:MM:SSZ``; `_parse_iso` reads it back.
     """
     return _now(now).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# A `RESIDUE_PHRASES` phrase at word boundaries, any case and spacing (`_residue_rules`).
+_PHRASE = re.compile(
+    r"\b(?:" + "|".join(re.escape(p).replace(r"\ ", r"\s+") for p in RESIDUE_PHRASES) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _residue_rules(
+    state: dict, kinds: Iterable[str], ids: list[str] | None
+) -> list[tuple[str, re.Pattern]]:
+    kinds = set(kinds)
+    rules: list[tuple[str, re.Pattern]] = []
+    if "id" in kinds:
+        chain = chain_ids(state) if ids is None else ids
+        if chain:
+            by_length = sorted(chain, key=len, reverse=True)
+            rules.append(("id", re.compile(r"\b(?:" + "|".join(map(re.escape, by_length)) + r")\b")))
+    if "phrase" in kinds:
+        rules.append(("phrase", _PHRASE))
+    if "path" in kinds:
+        rules += [("path", re.compile(p)) for p in artifact_patterns(state)]
+    return rules
+
+
+def _scan_lines(
+    lines: list[tuple[str, str]], rules: list[tuple[str, re.Pattern]]
+) -> list[ResidueHit]:
+    hits = []
+    for where, line in lines:
+        for kind, pattern in rules:
+            hits += [
+                ResidueHit(kind, match.group(0), where, line.strip())
+                for match in pattern.finditer(line)
+            ]
+    return hits
+
+
+
+def _autosquashed(commits: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Return ``(sha, message)`` for each message the autosquash leaves.
+
+    ``commits`` are ``(sha, message)`` oldest first. A ``fixup!`` message
+    whose target is in range is dropped; an ``amend!`` message, without its
+    first line, replaces its target's, kept at the target's sha; any other
+    message, a ``squash!`` or a ``fixup!``/``amend!`` with no target in
+    range among them, is kept as it stands, at its own sha. The target is found as git finds it: the earlier commit whose
+    subject is the one named (its own prefixes stripped), else whose sha
+    starts with it, else whose subject starts with it.
+    """
+    kept: list[list[str]] = []
+    slots: list[int | None] = []
+    subjects: list[str] = []
+    for sha, message in commits:
+        first, _, rest = message.partition("\n")
+        named = strip_squash_prefixes(first)
+        target = None
+        if first.startswith(SQUASH_PREFIXES) and named:
+            earlier = range(len(subjects))
+            target = next((j for j in earlier if subjects[j] == named), None)
+            if target is None and re.fullmatch(r"[0-9a-f]{4,40}", named):
+                target = next((j for j in earlier if commits[j][0].startswith(named)), None)
+            if target is None:
+                target = next((j for j in earlier if subjects[j].startswith(named)), None)
+        subjects.append(first)
+        slot = slots[target] if target is not None else None
+        if first.startswith("fixup! ") and slot is not None:
+            slots.append(slot)
+        elif first.startswith("amend! ") and slot is not None:
+            kept[slot][1] = rest.lstrip("\n")
+            slots.append(slot)
+        else:
+            slots.append(len(kept))
+            kept.append([sha, message])
+    return [(sha, message) for sha, message in kept]
 
 
 def _now(now: datetime | None) -> datetime:

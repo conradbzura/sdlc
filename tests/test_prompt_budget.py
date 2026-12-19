@@ -252,8 +252,23 @@ RATIONALE_BUDGET = 43_700
 # 25,800 (measured 25,800) when step 2 said what to do with a gate `Note:`
 # that names another session model than the plan stated. Raised to 26,100
 # (measured 26,043) when step 2 ended the run on a no to that question and
-# step 1 said when a resume's remediator `Note:` needs the user.
-ITERATE_SKILL_BUDGET = 26_100
+# step 1 said when a resume's remediator `Note:` needs the user. Raised to
+# 26,550 (measured 26,534) when the finalize pass called the residue lint,
+# the finish named its refusal, and the summary printed its counts from
+# `sdlc_iterate_summary`, and to 26,700 (measured 26,689) when the
+# escalation rules named the lint's hit listing a success shape and step 9.1
+# said a hit in a commit message is reworded, not fixed up — iterate-only
+# text, so unfenceable. Raised to 27,750 (measured 27,729) when step 9.1
+# stripped only residue hits with a non-interactive amend! command, step 9.2
+# linted the regrouped messages before the push, and step 10 listed the
+# summary's tokens, rendered the per-round attribution and the detail, and
+# said what to do when the summary cannot be rendered — iterate-only text.
+# Raised to 28,800 (measured 28,756) when step 9.4 held the push for a clean
+# lint, step 9.2 guarded its second autosquash, the residue escalation was
+# named and settled, step 10 printed the finish's Residue block, linted the
+# `never` hand-off's description, and the Escalation section excepted an
+# unrenderable summary — iterate-only text.
+ITERATE_SKILL_BUDGET = 28_800
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from sdlc import iterate, ledger
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "src/sdlc/skills"
 ITERATE = SKILLS / "iterate.md"
@@ -315,8 +317,8 @@ def test_iterate_skill_should_autosquash_only_in_the_finalize_pass():
     When:
         Its autosquash commands are found.
     Then:
-        There should be exactly one, inside the finalize pass, described as
-        the run's only history rewrite.
+        There should be exactly one, inside the finalize pass, described with
+        the regroup as the run's only history rewrites.
     """
     # Arrange
     text = _text()
@@ -325,7 +327,7 @@ def test_iterate_skill_should_autosquash_only_in_the_finalize_pass():
     # Act & assert
     assert text.count("--autosquash") == 1
     assert "--autosquash" in finalize
-    assert "only history rewrite" in finalize
+    assert "the run's only history rewrites" in finalize
 
 
 def test_iterate_skill_should_review_committed_state_only():
@@ -1012,6 +1014,8 @@ def test_review_skill_should_fence_the_clean_tree_rule():
         "sdlc_iterate_origin",
         "sdlc_iterate_churn",
         "sdlc_iterate_revert",
+        "sdlc_iterate_lint",
+        "sdlc_iterate_summary",
     ],
 )
 def test_agents_md_should_list_each_iterate_tool(tool):
@@ -2493,7 +2497,7 @@ def test_iterate_skill_should_report_each_rounds_models_in_the_summary():
         ran on another model.
     """
     # Arrange
-    bullet = _line(_section(_text(), "### 10. Summary"), "- reads the ledger")
+    bullet = _line(_section(_text(), "### 10. Summary"), "- gives the attribution as `{{per_round}}`")
 
     # Act & assert
     assert "each round's `models`, with any note that a reviewer ran on another model" in bullet
@@ -2555,3 +2559,407 @@ def test_agents_md_should_describe_the_ledgers_models_and_the_comparison():
     for metric in ("`latent`", "`strategy-right`", "`strategy-wrong`", "`execution-poor`", "tokens per round"):
         assert metric in comparing, metric
     assert "`unrecorded`" in comparing
+
+
+# ---------------------------------------------------------------------------
+# The residue lint and the rendered summary
+# ---------------------------------------------------------------------------
+
+
+def test_iterate_skill_should_strip_only_residue_hits_and_leave_the_rest_for_finish():
+    """Test step 9.1 strips the lint's residue hits once and leaves a legitimate hit to escalate.
+
+    Given:
+        The finalize pass's first step.
+    When:
+        It is read.
+    Then:
+        It should call sdlc_iterate_lint(<N>), strip only the hits that are
+        loop residue, leave a legitimate hit for `finish`, lint once more,
+        and not require `no hits`.
+    """
+    # Arrange
+    step = _line(_section(_text(), "### 9. Finalize pass"), "1. **Strip residue**")
+
+    # Act & assert
+    assert "`sdlc_iterate_lint(<N>)`" in step
+    assert "loop residue" in step and "legitimate" in step and "`finish`" in step
+    assert "Lint once more" in step
+    assert "until it answers `no hits`" not in step
+
+
+def test_iterate_skill_should_reword_a_message_hit_with_a_non_interactive_amend_commit():
+    """Test step 9.1 rewords a message hit with an amend! commit that needs no editor.
+
+    Given:
+        The finalize pass's first step.
+    When:
+        It is read.
+    Then:
+        It should name the `git commit --allow-empty -m "amend! …"` form and
+        not the editor-opening `--fixup=amend:` form.
+    """
+    # Arrange
+    step = _line(_section(_text(), "### 9. Finalize pass"), "1. **Strip residue**")
+
+    # Act
+    form = 'git commit --allow-empty -m "amend! <its subject>" -m "<the reworded message, trailers kept>"'
+
+    # Assert
+    assert form in step
+    assert "--fixup=amend" not in _text()
+
+
+def test_iterate_skill_should_lint_after_the_regroup_and_before_the_push():
+    """Test step 9 lints the regrouped messages before anything is pushed.
+
+    Given:
+        The finalize pass's autosquash and push steps.
+    When:
+        They are read.
+    Then:
+        Step 9.2 should call sdlc_iterate_lint(<N>) after sdlc_commit's
+        regroup and before the finalize event, and 9.4 push only when it
+        answered no hits, sending a legitimate hit to finish unpushed.
+    """
+    # Arrange
+    section = _section(_text(), "### 9. Finalize pass")
+    autosquash = _line(section, "2. **The deferred autosquash.**")
+    push = _line(section, "4. **Push**")
+
+    # Act
+    lint = autosquash.index("`sdlc_iterate_lint(<N>)`")
+
+    # Assert
+    assert autosquash.index("`sdlc_commit(iterate=True)`") < lint < autosquash.index('event="finalize"')
+    assert "only when 9.2's lint answered `no hits`" in push
+    assert "skip the push and `sdlc_pr` and go to `finish`" in push
+
+
+def test_iterate_skill_should_escalate_a_clean_finish_refused_for_residue():
+    """Test the finish names the residue refusal and its resume step, and lets another ending through.
+
+    Given:
+        The finalize pass's closing paragraph.
+    When:
+        It is read.
+    Then:
+        It should say a clean finish is refused while the lint finds residue,
+        escalating with reason residue and resume_step finalize, and that
+        another condition's Residue: block goes in the summary.
+    """
+    # Arrange
+    finish = _line(_section(_text(), "### 9. Finalize pass"), "Then call `sdlc_iterate_record(<N>, event=\"finish\"")
+
+    # Act & assert
+    assert "A `clean` finish is refused" in finish and 'resume_step="finalize"' in finish
+    assert "reason `residue`" in finish
+    assert "`Residue:`" in finish
+
+
+def test_iterate_skill_should_say_how_a_residue_escalation_is_settled():
+    """Test step 10 names the residue reason and the user's exits from it.
+
+    Given:
+        The summary step's condition and escalation bullets.
+    When:
+        They are read.
+    Then:
+        `residue` should be among the reasons, and the escalation bullet
+        should let the user strip the hits or end the run ended-by-user,
+        and forbid the agent stripping a legitimate hit to reach clean.
+    """
+    # Arrange
+    summary = _section(_text(), "### 10. Summary")
+
+    # Act
+    escalation = _line(summary, "- on an escalation")
+
+    # Assert
+    assert "`residue`" in _line(summary, "- **names the condition")
+    assert "on `residue`, lists the hits" in escalation
+    assert 'condition="ended-by-user"' in escalation
+    assert "never strips a legitimate hit to reach `clean`" in escalation
+
+
+def test_iterate_skill_should_print_the_finish_residue_block_outside_the_prose():
+    """Test step 10 prints a non-clean finish's Residue block verbatim, outside the prose.
+
+    Given:
+        The summary step.
+    When:
+        Its bullets are read.
+    Then:
+        One should print the finish reply's Residue block after the rendered
+        summary, outside prose.
+    """
+    # Arrange
+    summary = _section(_text(), "### 10. Summary")
+
+    # Act
+    bullet = _line(summary, "- on an ending other than `clean`")
+
+    # Assert
+    assert "`Residue` block verbatim after the rendered summary" in bullet
+    assert "outside `prose`" in bullet
+
+
+def test_iterate_skill_should_lint_and_render_the_never_hand_offs_description():
+    """Test step 10's `never` hand-off carries the body lint and the rendered counts.
+
+    Given:
+        The summary step's hand-off bullet.
+    When:
+        It is read.
+    Then:
+        It should name sdlc_iterate_lint with body= and sdlc_iterate_summary
+        for the description sdlc_pr writes after the loop.
+    """
+    # Arrange
+    handoff = _line(_section(_text(), "### 10. Summary"), "- names the PR and the head")
+
+    # Act
+    after = handoff[handoff.index("`sdlc_pr <N>`") :]
+
+    # Assert
+    assert "`sdlc_iterate_lint(<N>, body=…)`" in after
+    assert "`sdlc_iterate_summary(<N>, prose=…)`" in after and "no `{{condition}}`" in after
+
+
+def test_iterate_skill_should_print_the_summarys_counts_from_the_renderer():
+    """Test step 10's counts are rendered by sdlc_iterate_summary, never typed, and no round is named by number.
+
+    Given:
+        The summary step.
+    When:
+        It is read.
+    Then:
+        It should print sdlc_iterate_summary(<N>, prose=…) with each count a
+        {{token}}, name no round by number, and give the condition's detail
+        and the per-round attribution as {{detail}} and {{per_round}}.
+    """
+    # Arrange
+    summary = _section(_text(), "### 10. Summary")
+
+    # Act & assert
+    assert "`sdlc_iterate_summary(<N>, prose=…)`" in summary and "`{{token}}`" in summary
+    assert "naming no round by number" in summary
+    assert "with its detail, `{{detail}}`" in _line(summary, "- **names the condition")
+    assert _line(summary, "- gives the attribution as `{{per_round}}`")
+
+
+def test_iterate_skill_should_list_every_summary_token_in_step_10():
+    """Test step 10 lists exactly the tokens the renderer knows.
+
+    Given:
+        The summary step's opening paragraph, and ledger.SUMMARY_TOKENS.
+    When:
+        The backticked {{token}} run is read.
+    Then:
+        It should be the tokens of ledger.SUMMARY_TOKENS, in order.
+    """
+    # Arrange
+    opening = _line(_section(_text(), "### 10. Summary"), "End every run")
+
+    # Act
+    listed = re.search(r"`\{\{token\}\}` — ((?:`\{\{\w+\}\}`, )*`\{\{\w+\}\}`) —", opening).group(1)
+
+    # Assert
+    assert re.findall(r"\{\{(\w+)\}\}", listed) == list(ledger.SUMMARY_TOKENS)
+
+
+def test_iterate_skill_should_stop_without_escalating_when_the_summary_cannot_be_rendered():
+    """Test step 10 ends a run whose summary cannot be rendered without another escalation.
+
+    Given:
+        The summary step's opening paragraph.
+    When:
+        It is read.
+    Then:
+        On `Summary not rendered:` or a second `invalid-prose` it should
+        record no escalation, print the reply or the default rendering,
+        state no count, and stop, and the Escalation section should list
+        that as an exception to its general rule.
+    """
+    # Arrange
+    opening = _line(_section(_text(), "### 10. Summary"), "End every run")
+
+    rules = _line(_section(_text(), "## Escalation"), "An escalation ends the run")
+
+    # Act
+    rule = opening[opening.index("If it answers `Summary not rendered:`") :]
+    exceptions = rules[rules.index("Except:") :]
+
+    # Assert
+    assert "a second time, record no escalation" in rule
+    assert "`prose` omitted" in rule and "state no count, and stop" in rule
+    assert "at step 10, `Summary not rendered:` or a second `invalid-prose` is not an escalation" in exceptions
+
+
+def test_iterate_skill_should_list_the_lints_success_and_the_prose_refusal():
+    """Test the escalation rules read the lint's replies as success and retry an invalid-prose refusal.
+
+    Given:
+        The Escalation section's opening paragraph.
+    When:
+        Its success shapes and argument codes are read.
+    Then:
+        `no hits`, the lint's `<n> hit(s):` listing and the summary's prose
+        should be success shapes, a legitimate hit left for `finish` rather
+        than never escalated, and `invalid-prose` an argument code.
+    """
+    # Arrange
+    rules = _line(_section(_text(), "## Escalation"), "An escalation ends the run")
+    shapes = rules[rules.index("success shape (") : rules.index(") is an escalation")]
+    codes = rules[rules.index("argument codes") : rules.index("; order codes")]
+
+    # Act & assert
+    assert "`no hits`" in shapes and "the summary's prose" in shapes
+    assert "`<n> hit(s):`" in shapes and "left for `finish`" in shapes
+    assert "never escalated" not in shapes
+    assert "`invalid-prose`" in codes
+
+
+def test_pr_skill_should_take_loop_counts_from_the_renderer_and_lint_the_body():
+    """Test the PR description types no loop count and is linted before it is written.
+
+    Given:
+        pr.md's fenced Iterate mode, and the rest of the skill.
+    When:
+        They are read.
+    Then:
+        The fenced span should take counts from sdlc_iterate_summary with
+        step 10's tokens and pass the body to sdlc_iterate_lint(<N>, body=…),
+        and the rest of the skill mention neither.
+    """
+    # Arrange
+    fenced, rest = _waiver("pr")
+
+    # Act & assert
+    assert "`sdlc_iterate_summary(<N>, prose=…)`" in fenced and "step-10 tokens" in fenced
+    assert "`sdlc_iterate_lint(<N>, body=…)`" in fenced
+    assert "sdlc_iterate_lint" not in rest and "sdlc_iterate_summary" not in rest
+
+
+def test_pr_skill_should_state_no_condition_before_the_run_ends():
+    """Test the PR description renders no `{{condition}}` and never the default prose.
+
+    Given:
+        pr.md's fenced Iterate mode.
+    When:
+        It is read.
+    Then:
+        It should say the prose states no {{condition}} and is never omitted
+        for the default, since the run has not ended, and that after a second
+        invalid-prose the description states no loop count.
+    """
+    # Arrange
+    fenced, _ = _waiver("pr")
+
+    # Act & assert
+    assert "states no `{{condition}}`" in fenced and "never omitted for the default" in fenced
+    assert "After a second `invalid-prose`, the description states no loop count." in fenced
+
+
+def test_agents_md_should_call_the_lint_in_the_finalize_pass():
+    """Test AGENTS.md's Finalize pass names the lint and closes on the rejected-result sentence.
+
+    Given:
+        AGENTS.md's Finalize pass paragraph and the summary counts paragraph.
+    When:
+        They are read.
+    Then:
+        The Finalize pass should call sdlc_iterate_lint(<N>) and carry the
+        rules-failed sentence, which falls before the next paragraph's
+        heading and which the summary counts paragraph no longer carries.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+    finalize = _line(text, "**Finalize pass.**")
+
+    # Act
+    start = text.index("**Finalize pass.**")
+
+    # Assert
+    assert "`sdlc_iterate_lint(<N>)`" in finalize and "the rules failed" in finalize
+    assert start < text.index("the rules failed", start) < text.index("**The residue lint.**")
+    assert "the rules failed" not in _line(text, "**The summary's counts.**")
+
+
+def test_agents_md_should_describe_the_residue_lint():
+    """Test AGENTS.md states the lint's hit kinds, exemptions, tool forms and finish rule.
+
+    Given:
+        AGENTS.md's residue lint paragraphs, up to the summary counts.
+    When:
+        They are read.
+    Then:
+        It should name every phrase, the exempt trailers, the excluded
+        artifact directories, the functions holding the message and base
+        rules, the tool's base and body arguments, the amend! reword form,
+        the residue-only strip, the clean-only refusal's reason and resume
+        step, the user's ended-by-user exit, and the Residue block printed
+        outside the prose.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+    lint = text[text.index("**The residue lint.**") : text.index("**The summary's counts.**")]
+
+    # Act & assert
+    for phrase in iterate.RESIDUE_PHRASES:
+        assert f"`{phrase}`" in lint, phrase
+    for trailer in iterate.RESIDUE_TRAILERS:
+        assert f"`{trailer}`" in lint, trailer
+    assert "`.sdlc/reviews`" in lint and "`.sdlc/iterate`" in lint
+    assert "`iterate.residue`" in lint and "`iterate.resolve_base`" in lint
+    assert "`base=`" in lint and "`body=…`" in lint
+    assert 'git commit --allow-empty -m "amend! <its subject>"' in lint
+    assert "legitimate content" in lint
+    assert '`condition="clean"` is refused' in lint and 'resume_step="finalize"' in lint
+    assert "reason `residue`" in lint and '`condition="ended-by-user"`' in lint
+    assert "outside `prose`" in lint
+
+
+def test_agents_md_should_describe_the_rendered_summary_counts():
+    """Test AGENTS.md names every summary token, the count words, the refusal and the default prose.
+
+    Given:
+        AGENTS.md's summary counts paragraph, and the ledger's token list.
+    When:
+        It is read.
+    Then:
+        It should name every token, every count word, the invalid-prose
+        refusal and the default prose, say the rendering is
+        byte-identical, and lint the never hand-off's description.
+    """
+    # Arrange
+    counts = _line(AGENTS.read_text(), "**The summary's counts.**")
+
+    # Act & assert
+    for token in ledger.SUMMARY_TOKENS:
+        assert f"`{{{{{token}}}}}`" in counts, token
+    for word in ledger.COUNT_WORDS:
+        assert f"`{word}`" in counts or f"`{word.removesuffix('s')}`" in counts, word
+    assert "as `invalid-prose`" in counts
+    assert "`ledger.DEFAULT_SUMMARY_PROSE`" in counts
+    assert "same bytes" in counts and "`sdlc_iterate_summary(<N>, prose=…)`" in counts
+    assert "`sdlc_iterate_lint(<N>, body=…)`" in counts and "hand-off" in counts
+
+
+@pytest.mark.parametrize("tool", ["sdlc_iterate_lint", "sdlc_iterate_summary"])
+def test_readme_should_list_the_lint_and_the_summary(tool):
+    """Test the README's tool table and tool count include the new loop tools.
+
+    Given:
+        The README.
+    When:
+        It is read.
+    Then:
+        Its tool table should carry the tool and its tool list name it.
+    """
+    # Arrange
+    text = README.read_text()
+
+    # Act & assert
+    assert re.search(rf"^\| `{tool}` \|", text, re.MULTILINE)
+    assert f"`{tool}`" in _line(text, "You now have twenty-seven tools available")

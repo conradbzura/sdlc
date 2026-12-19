@@ -35,7 +35,7 @@ import subprocess
 import tarfile
 import tempfile
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 
@@ -48,6 +48,10 @@ ORIGINS = ("baseline", "latent", "regression", "undetermined", "unrecorded")
 # The guards that plan a revert, as the ledger and the revert commit name them.
 REVERT_ON_REGRESSION = "revert-on-regression"
 BALLOON = "balloon"
+
+# The tree the review's clean-tree test and the residue lint read:
+# everything outside the loop's own artifacts.
+CLEAN_PATHSPEC = (":(exclude,top).sdlc/reviews", ":(exclude,top).sdlc/iterate")
 
 _REGRESSION = re.compile(
     r"^regression\s+of\s+(?P<of>[^@]+?)\s*@\s*(?P<round>\d+)"
@@ -82,10 +86,6 @@ _NO_COMMIT_FOLLOWED = "it does not hold at the previous head and no commit follo
 _REMEDIATES = re.compile(r"^Remediates:\s*(?P<ids>.+?)\s*$", re.MULTILINE)
 _REVERTS = re.compile(r"^Reverts:\s*(?P<value>.+?)\s*$", re.MULTILINE)
 _REVERTED_SHA = re.compile(r"This reverts commit (?P<sha>[0-9a-f]{7,40})")
-
-# The tree the review's clean-tree test reads: everything outside the loop's
-# own artifacts.
-_CLEAN_PATHSPEC = (":(exclude,top).sdlc/reviews", ":(exclude,top).sdlc/iterate")
 
 
 @dataclass(frozen=True)
@@ -276,13 +276,32 @@ def remediation(repo: Path, sha: str) -> dict | None:
 def diff_lines(diff: str) -> dict[str, tuple[list[str], list[str]]]:
     """Return ``{path: (added lines, removed lines)}`` from a ``-U0`` diff.
 
-    File headers are read only between a ``diff --git`` line and the first
-    hunk, so a removed line that itself begins ``--`` is not mistaken for one.
-    The diff MUST come from `git`, which prints paths unquoted.
+    Read with `diff_hunks`, so the diff MUST come from `git`.
     """
     files: dict[str, tuple[list[str], list[str]]] = {}
+    for path, sign, _, text in diff_hunks(diff):
+        added, removed = files.setdefault(path, ([], []))
+        (added if sign == "+" else removed).append(text)
+    return files
+
+
+# A unified diff's hunk header: where the hunk's new side starts (`diff_hunks`).
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,\d+)? @@")
+
+
+def diff_hunks(diff: str) -> Iterator[tuple[str, str, int, str]]:
+    """Yield ``(path, sign, line, text)`` for each added or removed line of a ``-U0`` diff.
+
+    ``sign`` is ``"+"`` or ``"-"``; ``line`` is the new-side line number an
+    added line takes, or for a removed line the new-side position it was
+    removed at. ``path`` is the new path, or the old one for a deleted
+    file. File headers are read only between a ``diff --git`` line and the
+    first hunk, so a removed line that itself begins ``--`` is not mistaken
+    for one. The diff MUST come from `git`, which prints paths unquoted.
+    """
     current: str | None = None
     in_header = False
+    number = 0
     for line in diff.splitlines():
         if line.startswith("diff --git "):
             in_header, current = True, None
@@ -293,18 +312,18 @@ def diff_lines(diff: str) -> dict[str, tuple[list[str], list[str]]]:
                 current = path[2:] if path.startswith(("a/", "b/")) else path
         elif line.startswith("@@"):
             in_header = False
-            if current is not None:
-                files.setdefault(current, ([], []))
+            hunk = _HUNK.match(line)
+            number = int(hunk.group("start")) if hunk else 0
         elif current is not None and not in_header and line[:1] == "+":
-            files[current][0].append(line[1:])
+            yield current, "+", number, line[1:]
+            number += 1
         elif current is not None and not in_header and line[:1] == "-":
-            files[current][1].append(line[1:])
-    return files
+            yield current, "-", number, line[1:]
 
 
 def is_dirty(repo: Path) -> bool:
     """Return whether the tree differs from HEAD outside the loop's own artifacts."""
-    return bool(git(toplevel(repo), "status", "--porcelain", "--", ".", *_CLEAN_PATHSPEC).strip())
+    return bool(git(toplevel(repo), "status", "--porcelain", "--", ".", *CLEAN_PATHSPEC).strip())
 
 
 def blame_commit(repo: Path, path: str, line: int, rev: str = "HEAD") -> str | None:

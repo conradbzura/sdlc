@@ -70,7 +70,7 @@ class Refusal(ValueError):
         "one-target", "verify-target", "not-frozen", "no-round",
         "invalid-reviewers", "unregistered", "not-consolidated",
         "already-consolidated", "unknown-token", "unsealed-round",
-        "not-a-control-round",
+        "not-a-control-round", "invalid-prose",
     })
     # Codes that depend on the review on disk rather than on the call, so a
     # corrected call cannot clear them: the loop escalates them to the user.
@@ -132,6 +132,22 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: max(limit - 1, 0)] + "…"
 
 
+def _listed(items: list[str], noun: str, limit: int) -> str:
+    """Return ``<n> <noun>(s): a; b; …`` within ``limit`` characters.
+
+    Whole items only: as many as fit, then ``… and <m> more``, so no item is
+    cut mid-text and the count says how many were not shown.
+    """
+    head = f"{len(items)} {noun}(s): "
+    for shown in range(len(items), -1, -1):
+        listed = "; ".join(items[:shown])
+        rest = len(items) - shown
+        text = head + listed + (f"{'; ' if shown else ''}… and {rest} more" if rest else "")
+        if len(text) <= limit:
+            return text
+    return _clip(head, limit)
+
+
 class _Server(FastMCP):
     """FastMCP that returns a refusal as an `isError` result with its own text first.
 
@@ -161,16 +177,18 @@ class _Server(FastMCP):
     def _invalid_arguments(self, name: str, error: ValidationError) -> Refusal:
         """Return the refusal for arguments that failed the tool's schema.
 
-        Names the first few problems and counts the rest, so the subject
-        stays short whatever the number of malformed entries.
+        Lists whole problems within the subject limit and counts the rest
+        (`_listed`), so the subject stays short whatever the number of
+        malformed entries.
         """
-        errors = error.errors()
-        problems = "; ".join(
-            f"{'.'.join(str(p) for p in e.get('loc', ())) or 'arguments'}: {e.get('msg')}"
-            for e in errors[:3]
+        problems = _listed(
+            [
+                f"{'.'.join(str(p) for p in e.get('loc', ())) or 'arguments'}: {e.get('msg')}"
+                for e in error.errors()
+            ],
+            "problem",
+            Refusal.SUBJECT_LIMIT - len(f"{name} — "),
         )
-        if len(errors) > 3:
-            problems += f"; … and {len(errors) - 3} more"
         tool = self._tool_manager.get_tool(name)
         purpose = (tool.description or "").strip().split("\n\n")[0] if tool else ""
         return Refusal(
@@ -2091,8 +2109,9 @@ _NEXT_STEP = {
         'sdlc_iterate_record(event="confirm") naming every id'
     ),
     "clean": (
-        "step 9: finalize (strip residue, autosquash, full suite, push only "
-        'under each-round), then sdlc_iterate_record(event="finish", condition="clean")'
+        "step 9: finalize (strip residue and lint it (sdlc_iterate_lint), autosquash, "
+        'full suite, push only under each-round), then sdlc_iterate_record(event="finish", '
+        'condition="clean")'
     ),
     "stop": "step 10: the run is escalated; write the summary and stop",
     "control": (
@@ -2318,7 +2337,8 @@ async def sdlc_iterate_record(
 
     Only from the iterate skill. Events: `stage`, `escalate`, `confirm`,
     `finish`, `hypothesis`, `finalize`, `graph-refreshed`; `escalate` and
-    `finish` end the run.
+    `finish` end the run. `finish` with `condition="clean"` is refused while
+    the residue lint reports a hit or cannot run.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -2361,13 +2381,47 @@ async def sdlc_iterate_record(
                 raise _event_refusal(issue_number, "finish", "condition")
             if condition == "clean":
                 iterate_state.check_clean_finish(state)
+            residue = _finish_residue(state, condition)
             state = iterate_state.finish(state, condition=condition)
-            outcome = "finished"
+            outcome = "finished" + residue
     except Refusal:
         raise
     except ValueError as exc:
         return f"Event not recorded: {exc}"
     return outcome + _save(path, state, issue_number)
+
+
+def _lint(state: dict, base: str | None) -> list[iterate_state.ResidueHit]:
+    """Run the residue lint over ``base..HEAD`` (default: `iterate.resolve_base`); raise ``ValueError`` when it cannot run."""
+    top = _repo_top()
+    return iterate_state.residue(top, state, base or iterate_state.resolve_base(top, state))
+
+
+def _finish_residue(state: dict, condition: str) -> str:
+    """Lint the finalized branch before a ``finish`` records ``condition``; return its report.
+
+    A ``clean`` finish raises ``ValueError`` listing the hits, or saying the
+    lint could not run — the error runs toward a false escalation the user
+    resolves by reading the hits, never toward a missed one. Any other
+    condition is recorded whatever the lint finds, and the hits, or why the
+    lint did not run, are returned as a ``Residue:`` block for the summary.
+    """
+    try:
+        hits = _lint(state, None)
+    except ValueError as exc:
+        if condition == "clean":
+            raise ValueError(f"the residue lint could not run, so the run cannot finish clean: {exc}") from exc
+        return f"\nResidue: not linted: {exc}"
+    if not hits:
+        return ""
+    report = iterate_state.render_residue(hits)
+    if condition == "clean":
+        raise ValueError(
+            f"the finalized branch carries loop residue ({len(hits)} hit(s)); escalate with "
+            f'reason `residue` and `resume_step="finalize"` — the resumed finalize pass strips '
+            f"the residue among them; a legitimate hit is the user's to resolve:\n{report}"
+        )
+    return f"\nResidue: {len(hits)} hit(s), not refused for `{condition}`:\n{report}"
 
 
 def _event_refusal(issue_number: int, event: str, needs: str) -> Refusal:
@@ -2430,12 +2484,77 @@ def _record_ledger_event(
         )
     else:
         recorded = ledger.map_squashed(Path.cwd(), recorded, base)
+        # The residue lint (`sdlc_iterate_lint`, the finish) reads from it.
+        state["finalize_base"] = base
     try:
         ledger.update_recorded(path, recorded)
     except (OSError, ValueError, TypeError) as exc:
         # The hypothesis or the map is the event, and nothing can rebuild it.
         return f"Event not recorded: {exc}"
     return "recorded" + _save(iterate_state.state_path(issue_number), state, issue_number)
+
+
+@_tool("Lint the branch for loop residue", read_only=True)
+async def sdlc_iterate_lint(issue_number: int, base: str | None = None, body: str | None = None) -> str:
+    """Lint the iterate run's branch, or a PR `body`, for loop residue; records nothing.
+
+    Only from the iterate skill's finalize pass and `sdlc_pr` in iterate mode.
+    `base` (default: the merge-base with the default branch) sets the range;
+    `body` checks that text for ids and paths only, ignoring `base`. Returns
+    `no hits`, `<n> hit(s):` and the hits, or `Lint could not run:`.
+    """
+    try:
+        state = iterate_state.load(iterate_state.state_path(issue_number))
+        if body is not None:
+            hits = iterate_state.residue_in_text(body, state, kinds=("id", "path"))
+        else:
+            hits = _lint(state, base)
+    except ValueError as exc:
+        return f"Lint could not run: {exc}"
+    if not hits:
+        return "no hits"
+    return f"{len(hits)} hit(s):\n{iterate_state.render_residue(hits)}"
+
+
+@_tool("Render the iterate summary's counts", read_only=True)
+async def sdlc_iterate_summary(issue_number: int, prose: str | None = None) -> str:
+    """Render the iterate summary's counts from the ledger into `prose`'s `{{token}}`s.
+
+    Only from the iterate skill's summary and `sdlc_pr` in iterate mode.
+    Without `prose`, renders a default sentence set. Refused (`invalid-prose`)
+    when `prose` types a count or names an unknown token; `Summary not
+    rendered:` when a round document cannot be read.
+    """
+    path = iterate_state.state_path(issue_number)
+    try:
+        state = iterate_state.load(path)
+    except ValueError as exc:
+        return f"Summary not rendered: {exc}"
+    for summary in state["rounds"]:
+        document = summary["document"]
+        if ledger.parse_round(document, issue_number, pr_state.iteration_of(document) or 1) is None:
+            return f"Summary not rendered: round document {document} cannot be read"
+    text = ledger.DEFAULT_SUMMARY_PROSE if prose is None else prose
+    ledgers = [
+        built
+        for _, built in ledger.build_all(
+            state, issue_number=issue_number, repo=Path.cwd(), state_path=path.as_posix()
+        )
+    ]
+    counts = ledger.summary_counts(state, ledgers)
+    try:
+        return ledger.render_summary(text, counts)
+    except ValueError as exc:
+        raise Refusal(
+            "invalid-prose",
+            _listed(str(exc).splitlines(), "problem", Refusal.SUBJECT_LIMIT),
+            "Every count the summary states is rendered from the ledger: prose "
+            "writes `{{token}}` where it needs one, one of "
+            + ", ".join(ledger.SUMMARY_TOKENS)
+            + ", and types no number next to a count word.",
+            f"sdlc_iterate_summary({issue_number}, prose=…) with every typed count in "
+            "the draft replaced by its token, not only those listed",
+        ) from exc
 
 
 @_tool("Attribute new findings")

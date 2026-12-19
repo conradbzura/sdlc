@@ -1181,3 +1181,489 @@ def test_is_exact_revert_should_refuse_a_commit_without_the_trailer(repo):
 
     # Act & assert
     assert iterate.is_exact_revert(repo, state, plain) is False
+
+
+# ---------------------------------------------------------------------------
+# The residue lint
+# ---------------------------------------------------------------------------
+
+_LINT_ROUND = (
+    "# Review\n\n## Tier 1 — Blocking\n\n"
+    "### B1 — Off by one **(BLOCKING)** — general-purpose\n"
+    "**Reference:** `src/app.py:2`\n\n**Issue:** Off by one.\n\n"
+    "**Remediation:**\n- [x] Fix it.\n\n"
+    "## Tier 2 — Advisory\n\n## Rejected in earlier passes\n\n- `A2` — rejected\n\n"
+    "## Cross-cutting decisions\n\nNone.\n"
+)
+
+
+def _lint_state(repo: Path) -> dict:
+    """A run of issue #40 whose one round, review-1.md, issued B1 and rejected A2.
+
+    The round document is written untracked into the repository's own
+    ``.sdlc/reviews/issue-#40/``, where the loop writes it.
+    """
+    document = repo / ".sdlc/reviews/issue-#40/review-1.md"
+    document.parent.mkdir(parents=True)
+    document.write_text(_LINT_ROUND)
+    return {"issue": 40, "rounds": [{"document": str(document)}]}
+
+
+def test_residue_should_locate_a_hit_of_each_kind_in_added_lines_and_messages(repo):
+    """Test the lint reports chain ids, phrases and run paths with their file and line or commit.
+
+    Given:
+        A run that issued B1 and rejected A2, and a commit adding a comment
+        naming B1, a phrase, and a path to the run's review on lines 3–5 of
+        src/app.py, whose message says it was fixed per review A2.
+    When:
+        residue is called from the commit's parent.
+    Then:
+        It should report the id, phrase and path at src/app.py:3–5 and the
+        message's phrase and id at commit <sha7>, in that order.
+    """
+    # Arrange
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    sha = _commit(
+        repo,
+        {
+            "src/app.py": _APP.replace(
+                "    return a + b\n",
+                "    return a + b\n# guard B1\n# now we add the bound\n# see .sdlc/reviews/issue-#40/review-1.md\n",
+            )
+        },
+        "fix: Bound the sum\n\nFixed per review A2.",
+    )
+
+    # Act
+    hits = iterate.residue(repo, state, base)
+
+    # Assert
+    assert [(h.kind, h.match, h.where) for h in hits] == [
+        ("id", "B1", "src/app.py:3"),
+        ("phrase", "now we", "src/app.py:4"),
+        ("path", ".sdlc/reviews/issue-#40", "src/app.py:5"),
+        ("path", "review-1.md", "src/app.py:5"),
+        ("id", "A2", f"commit {sha[:7]}"),
+        ("phrase", "Fixed per", f"commit {sha[:7]}"),
+    ]
+    assert hits[0].text == "# guard B1"
+
+
+def test_residue_should_exempt_the_loops_trailers_but_not_the_subject(repo):
+    """Test the Remediates:, Pin: and Reverts: trailer lines are never read.
+
+    Given:
+        A run that issued B1, and a commit whose subject is clean and whose
+        trailers name B1 on Remediates:, Pin: and Reverts: lines; then a
+        commit whose subject names B1.
+    When:
+        residue is called from before both.
+    Then:
+        Only the second commit's subject should be a hit.
+    """
+    # Arrange
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    _commit(
+        repo,
+        {"src/app.py": _APP + "\n\nLIMIT = 3\n"},
+        "feat: Add a limit\n\nRemediates: B1\nPin: B1 tests/test_app.py::test_run\nReverts: B1 abc1234",
+    )
+    second = _commit(repo, {"src/app.py": _APP + "\n\nLIMIT = 4\n"}, "fix: Raise the limit for B1")
+
+    # Act
+    hits = iterate.residue(repo, state, base)
+
+    # Assert
+    assert [(h.kind, h.where, h.text) for h in hits] == [
+        ("id", f"commit {second[:7]}", "fix: Raise the limit for B1")
+    ]
+
+
+def test_residue_should_read_neither_lines_at_the_base_nor_removed_lines(repo):
+    """Test only the lines the range adds are linted.
+
+    Given:
+        A run that issued B1, a base whose src/app.py already says "fixed per
+        review B1", and a commit that removes that line and adds a clean one.
+    When:
+        residue is called from that base.
+    Then:
+        It should report nothing.
+    """
+    # Arrange
+    state = _lint_state(repo)
+    _commit(repo, {"src/app.py": _APP + "# fixed per review B1\n"}, "Seed")
+    base = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, {"src/app.py": _APP + "# bounded\n"}, "refactor: Bound it")
+
+    # Act & assert
+    assert iterate.residue(repo, state, base) == []
+
+
+def test_residue_should_skip_the_loops_own_artifact_directories(repo):
+    """Test a project that tracks its review documents is not refused for them.
+
+    Given:
+        A run that issued B1, and a commit adding a tracked review document
+        under .sdlc/reviews/ and a state file under .sdlc/iterate/, both
+        naming B1 and the run's paths.
+    When:
+        residue is called from before the commit.
+    Then:
+        It should report nothing.
+    """
+    # Arrange
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    _commit(
+        repo,
+        {
+            ".sdlc/reviews/issue-#40/review-1.md": _LINT_ROUND,
+            ".sdlc/iterate/issue-#40/notes.md": "B1 per review, see .sdlc/reviews/issue-#40/review-1.md\n",
+        },
+        "chore: Track the review",
+    )
+
+    # Act & assert
+    assert iterate.residue(repo, state, base) == []
+
+
+def test_residue_should_locate_a_hit_in_a_file_whose_name_has_a_space(repo):
+    """Test a path git ends with a tab in its header is located by its real name.
+
+    Given:
+        A run that issued B1, and a commit adding "docs/read me.md" whose
+        second line names B1.
+    When:
+        residue is called from before the commit.
+    Then:
+        It should locate the hit at "docs/read me.md:2".
+    """
+    # Arrange
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, {"docs/read me.md": "# Notes\nSee B1.\n"}, "docs: Add notes")
+
+    # Act
+    hits = iterate.residue(repo, state, base)
+
+    # Assert
+    assert [(h.match, h.where) for h in hits] == [("B1", "docs/read me.md:2")]
+
+
+def test_residue_should_raise_when_git_cannot_read_the_range(repo):
+    """Test an unreadable base is an error, not an empty report.
+
+    Given:
+        A run and a base that names no commit.
+    When:
+        residue is called.
+    Then:
+        It should raise ValueError.
+    """
+    # Act & assert
+    with pytest.raises(ValueError):
+        iterate.residue(repo, _lint_state(repo), "0" * 40)
+
+
+def test_residue_should_skip_a_fixup_message_whose_target_is_in_range(repo):
+    """Test a fixup! message, which the autosquash discards, is not linted.
+
+    Given:
+        A run that issued B1, an ordinary commit with a clean message, and a
+        fixup! commit of it whose body narrates the loop and names B1.
+    When:
+        residue is called from before both.
+    Then:
+        It should report nothing.
+    """
+    # Arrange
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, {"src/app.py": _APP + "\nLIMIT = 3\n"}, "fix: Bound the sum")
+    _commit(repo, {"src/app.py": _APP + "\nLIMIT = 4\n"}, "fixup! fix: Bound the sum\n\nNow we fix B1 per review.")
+
+    # Act
+    hits = iterate.residue(repo, state, base)
+
+    # Assert
+    assert hits == []
+
+
+def test_residue_should_read_an_amend_message_in_its_targets_place(repo):
+    """Test an amend! message replaces its target's and is located at the target.
+
+    Given:
+        A run that issued B1, an ordinary commit whose body names a review
+        round, and an amend! commit of it whose new message names B1.
+    When:
+        residue is called from before both.
+    Then:
+        It should report only the amend! message's id, located at the
+        ordinary commit, and nothing in the replaced message.
+    """
+    # Arrange
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    ordinary = _commit(
+        repo, {"src/app.py": _APP + "\nLIMIT = 3\n"}, "fix: Bound the sum\n\nThe review round found it."
+    )
+    _commit(
+        repo,
+        {"src/app.py": _APP + "\nLIMIT = 5\n"},
+        "amend! fix: Bound the sum\n\nfix: Bound the sum\n\nCloses B1.",
+    )
+
+    # Act
+    hits = iterate.residue(repo, state, base)
+
+    # Assert
+    assert [(h.kind, h.match, h.where) for h in hits] == [("id", "B1", f"commit {ordinary[:7]}")]
+
+
+@pytest.fixture
+def amend_reworded(repo):
+    """A run that issued B1, a commit whose subject holds a residue phrase, and the skill's amend! rewording it; returns ``(state, base)``."""
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, {"src/app.py": _APP + "\nLIMIT = 3\n"}, "fix: Bound the sum per review\n\nRemediates: B1")
+    _git(
+        repo,
+        "commit",
+        "--allow-empty",
+        "-m",
+        "amend! fix: Bound the sum per review",
+        "-m",
+        "fix: Bound the sum\n\nRemediates: B1",
+    )
+    return state, base
+
+
+def test_residue_should_clear_a_message_hit_reworded_by_the_skills_amend_command(repo, amend_reworded):
+    """Test the non-interactive amend! command step 9.1 prescribes clears a message hit before the autosquash.
+
+    Given:
+        A run that issued B1, a commit whose subject holds a residue phrase
+        and whose body carries a Remediates: trailer, and
+        `git commit --allow-empty -m "amend! <subject>" -m "<reworded message>"`
+        run after it.
+    When:
+        residue is called from before both.
+    Then:
+        It should report no hit.
+    """
+    # Arrange
+    state, base = amend_reworded
+
+    # Act
+    hits = iterate.residue(repo, state, base)
+
+    # Assert
+    assert hits == []
+
+
+def test_skills_amend_command_should_fold_into_its_target_on_the_autosquash(repo, amend_reworded):
+    """Test the autosquash folds the amend! commit step 9.1 prescribes into the commit it rewords.
+
+    Given:
+        A commit whose subject holds a residue phrase and whose body carries
+        a Remediates: trailer, and the skill's amend! command run after it.
+    When:
+        The autosquash runs from before both.
+    Then:
+        One commit should remain, carrying the reworded message with its
+        trailer.
+    """
+    # Arrange
+    _, base = amend_reworded
+
+    # Act
+    _git(repo, "-c", "sequence.editor=:", "rebase", "-i", "--autosquash", base)
+
+    # Assert
+    assert _git(repo, "log", "--format=%B", "-1") == "fix: Bound the sum\n\nRemediates: B1"
+    assert _git(repo, "rev-list", "--count", f"{base}..HEAD") == "1"
+
+
+def test_residue_should_read_an_amend_without_a_target_in_range_as_it_stands(repo):
+    """Test an amend! whose target is outside the range keeps its own message.
+
+    Given:
+        A run that issued B1, and an amend! commit naming a subject no commit
+        in the range has, whose body names B1.
+    When:
+        residue is called from before it.
+    Then:
+        It should report the id at the amend! commit itself.
+    """
+    # Arrange
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    amend = _commit(
+        repo, {"src/app.py": _APP + "\nLIMIT = 3\n"}, "amend! feat: Elsewhere\n\nfeat: Elsewhere\n\nCloses B1."
+    )
+
+    # Act
+    hits = iterate.residue(repo, state, base)
+
+    # Assert
+    assert [(h.kind, h.match, h.where) for h in hits] == [("id", "B1", f"commit {amend[:7]}")]
+
+
+def test_residue_should_read_a_fixup_without_a_target_in_range_and_skip_a_fixup_of_it(repo):
+    """Test a fixup! the autosquash cannot fold keeps its message, and one folded into it does not.
+
+    Given:
+        A run that issued B1, a fixup! commit naming a subject no commit in
+        the range has, whose body says it was fixed per review, and a
+        fixup! of that commit, naming its sha, whose body names B1.
+    When:
+        residue is called from before both.
+    Then:
+        It should report only the first commit's phrase, at its own sha.
+    """
+    # Arrange
+    state = _lint_state(repo)
+    base = _git(repo, "rev-parse", "HEAD")
+    orphan = _commit(
+        repo, {"src/app.py": _APP + "\nLIMIT = 3\n"}, "fixup! feat: Elsewhere\n\nFixed per review."
+    )
+    _commit(
+        repo,
+        {"src/app.py": _APP + "\nLIMIT = 4\n"},
+        f"fixup! {orphan[:7]}\n\nCloses B1.",
+    )
+
+    # Act
+    hits = iterate.residue(repo, state, base)
+
+    # Assert
+    assert [(h.kind, h.match, h.where) for h in hits] == [("phrase", "Fixed per", f"commit {orphan[:7]}")]
+
+
+def test_residue_should_refuse_a_base_that_git_would_read_as_an_option(repo, tmp_path):
+    """Test a base starting with a dash is resolved as a revision, never passed as an option.
+
+    Given:
+        A run, and a base of --output=<file>.
+    When:
+        residue is called with it.
+    Then:
+        It should raise ValueError, and no file should be written.
+    """
+    # Arrange
+    out = tmp_path / "out.diff"
+
+    # Act & assert
+    with pytest.raises(ValueError):
+        iterate.residue(repo, _lint_state(repo), f"--output={out}")
+    assert not out.exists()
+
+
+def _with_remote(repo: Path, tmp_path: Path, name: str, branch_commit: str) -> None:
+    """Add remote ``name`` whose default branch points at ``branch_commit``."""
+    _git(repo, "update-ref", f"refs/remotes/{name}/main", branch_commit)
+    _git(repo, "remote", "add", name, str(tmp_path / f"{name}.git"))
+    _git(repo, "symbolic-ref", f"refs/remotes/{name}/HEAD", f"refs/remotes/{name}/main")
+
+
+def test_resolve_base_should_use_the_recorded_finalize_base_without_a_default_branch(repo):
+    """Test the base the finalize event recorded is the lint's base when nothing else resolves.
+
+    Given:
+        A state carrying finalize_base, in a repository with no remote.
+    When:
+        resolve_base is called.
+    Then:
+        It should return the recorded base.
+    """
+    # Act & assert
+    assert iterate.resolve_base(repo, {"finalize_base": "abc1234"}) == "abc1234"
+
+
+def test_resolve_base_should_take_the_earlier_of_the_recorded_base_and_the_merge_base(repo, tmp_path):
+    """Test a recorded base can widen the lint's range but never shorten it.
+
+    Given:
+        origin's default branch at the second of three commits, and a
+        finalize_base first at HEAD, then at the first commit.
+    When:
+        resolve_base is called with each.
+    Then:
+        It should return the second commit for the later recorded base and
+        the first commit for the earlier one.
+    """
+    # Arrange
+    first = _git(repo, "rev-parse", "HEAD")
+    second = _commit(repo, {"src/app.py": _APP + "# two\n"})
+    head = _commit(repo, {"src/app.py": _APP + "# three\n"})
+    _with_remote(repo, tmp_path, "origin", second)
+
+    # Act
+    later = iterate.resolve_base(repo, {"finalize_base": head})
+    earlier = iterate.resolve_base(repo, {"finalize_base": first})
+
+    # Assert
+    assert later == second
+    assert earlier == first
+
+
+def test_resolve_base_should_use_the_merge_base_with_origins_default_branch(repo, tmp_path):
+    """Test the base falls back to the merge-base with origin's default branch.
+
+    Given:
+        A state with no finalize base, origin's default branch at the
+        initial commit, and two commits on top of it.
+    When:
+        resolve_base is called.
+    Then:
+        It should return the initial commit.
+    """
+    # Arrange
+    initial = _git(repo, "rev-parse", "HEAD")
+    _with_remote(repo, tmp_path, "origin", initial)
+    _commit(repo, {"src/app.py": _APP + "# one\n"})
+    _commit(repo, {"src/app.py": _APP + "# two\n"})
+
+    # Act & assert
+    assert iterate.resolve_base(repo, {}) == initial
+
+
+def test_resolve_base_should_prefer_upstream_when_it_is_a_remote(repo, tmp_path):
+    """Test a fork's lint reads from the upstream's default branch, not the fork's.
+
+    Given:
+        origin's default branch at the second commit and upstream's at the
+        first, with a third commit on HEAD.
+    When:
+        resolve_base is called.
+    Then:
+        It should return the first commit.
+    """
+    # Arrange
+    first = _git(repo, "rev-parse", "HEAD")
+    second = _commit(repo, {"src/app.py": _APP + "# two\n"})
+    _commit(repo, {"src/app.py": _APP + "# three\n"})
+    _with_remote(repo, tmp_path, "origin", second)
+    _with_remote(repo, tmp_path, "upstream", first)
+
+    # Act & assert
+    assert iterate.resolve_base(repo, {}) == first
+
+
+def test_resolve_base_should_raise_naming_the_fix_without_a_default_branch(repo):
+    """Test a repository with no resolvable default branch is an error the user can act on.
+
+    Given:
+        A repository with no remote and a state with no finalize base.
+    When:
+        resolve_base is called.
+    Then:
+        It should raise ValueError naming `git remote set-head origin -a`.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match=r"git remote set-head origin -a"):
+        iterate.resolve_base(repo, {"finalize_base": None})

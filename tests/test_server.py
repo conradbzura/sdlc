@@ -40,8 +40,10 @@ from sdlc.server import (
     sdlc_iterate_check,
     sdlc_iterate_freeze,
     sdlc_iterate_gate,
+    sdlc_iterate_lint,
     sdlc_iterate_record,
     sdlc_iterate_round,
+    sdlc_iterate_summary,
     sdlc_pr,
     sdlc_review,
     sdlc_review_facets,
@@ -5022,31 +5024,8 @@ async def test_sdlc_iterate_record_should_finish_on_the_condition_given():
     result = await sdlc_iterate_record(40, event="finish", condition="max-rounds")
 
     # Assert
-    assert result == "finished"
+    assert result.startswith("finished")
     assert load_state()["ended"]["condition"] == "max-rounds"
-
-
-@pytest.mark.asyncio
-async def test_sdlc_iterate_record_should_finish_clean_after_a_clean_round(tmp_path):
-    """Test a clean finish is accepted once the last round was clean.
-
-    Given:
-        A run whose only round had nothing gating.
-    When:
-        A finish event is recorded with condition clean.
-    Then:
-        It should answer finished.
-    """
-    # Arrange
-    await sdlc_iterate_gate(40, approved_files=["src/**"])
-    await sdlc_iterate_round(40, write_round(tmp_path, round=1, blocking=False))
-
-    # Act
-    result = await sdlc_iterate_record(40, event="finish", condition="clean")
-
-    # Assert
-    assert result == "finished"
-    assert load_state()["ended"]["condition"] == "clean"
 
 
 @pytest.mark.asyncio
@@ -5606,6 +5585,23 @@ class TestRefusal:
         assert refusal.code in server.Refusal.CODES
         assert refusal.code in server.Refusal.ESCALATES
 
+    def test___init___should_accept_invalid_prose_as_a_retried_argument_code(self):
+        """Test invalid-prose is an argument code the loop corrects and retries, not an escalation.
+
+        Given:
+            The refusal codes.
+        When:
+            An invalid-prose refusal is built.
+        Then:
+            Its code should be known and not in ESCALATES.
+        """
+        # Act
+        refusal = server.Refusal("invalid-prose", "x", "y", "z")
+
+        # Assert
+        assert refusal.code in server.Refusal.CODES
+        assert refusal.code not in server.Refusal.ESCALATES
+
     @settings(max_examples=60)
     @given(st.text(min_size=0, max_size=4_000), st.text(min_size=1, max_size=200).filter(lambda s: "\n" not in s))
     def test_render_should_stay_within_the_limit(self, governs, subject):
@@ -5751,8 +5747,9 @@ async def test_call_tool_should_name_a_few_validation_errors_and_count_the_rest(
     When:
         It is called through the server's call handler.
     Then:
-        The refusal should name three problems, count the other 97, end
-        with the `Next:` line and the retry instruction, and fit the limit.
+        The refusal should state the total, list whole problems within the
+        subject limit and count the ones not shown, end with the `Next:`
+        line and the retry instruction, and fit the limit.
     """
     # Act
     result = await server.mcp.call_tool("sdlc_guides_for", {"paths": [1] * 100, "kind": "test"})
@@ -5761,7 +5758,11 @@ async def test_call_tool_should_name_a_few_validation_errors_and_count_the_rest(
     text = result.content[0].text
     assert result.isError
     assert text.startswith("Refused (invalid-arguments): sdlc_guides_for — ")
-    assert "… and 97 more" in text.splitlines()[0]
+    subject = text.splitlines()[0].removeprefix("Refused (invalid-arguments): sdlc_guides_for — ")
+    listed, _, rest = subject.removeprefix("100 problem(s): ").rpartition("; … and ")
+    assert subject.startswith("100 problem(s): paths.0: ")
+    assert rest.endswith(" more")
+    assert len(listed.split("; ")) + int(rest.removesuffix(" more")) == 100
     assert "\nNext: call sdlc_guides_for again" in text
     assert text.endswith("Correct the call and retry once; a second refusal is reported, not retried.")
     assert len(text) <= server.Refusal.LIMIT
@@ -5861,7 +5862,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
         tools/list is dumped as compact JSON.
     Then:
         Every description should be at most 1,200 characters, averaging at
-        most 400, and the whole listing at most 21,600 characters.
+        most 400, and the whole listing at most 23,250 characters.
     """
     # Act
     tools = await _listing()
@@ -5870,7 +5871,11 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
     sizes = {t["name"]: len(t["description"]) for t in tools}
     assert max(sizes.values()) <= 1_200, sizes
     assert sum(sizes.values()) / len(sizes) <= 400, sizes
-    assert len(json.dumps(tools, separators=(",", ":"))) <= 21_600
+    # 22,800 (measured 22,757) since `sdlc_iterate_lint` and `sdlc_iterate_summary`;
+    # 23,150 (measured 23,136) since their docstrings name `base`, `body`,
+    # the default prose and each reply; 23,250 (measured 23,236) since
+    # `sdlc_iterate_record`'s names the clean finish's residue refusal.
+    assert len(json.dumps(tools, separators=(",", ":"))) <= 23_250
 
 
 @pytest.mark.asyncio
@@ -7827,3 +7832,301 @@ async def test_sdlc_iterate_round_should_record_the_rounds_models_and_note_a_mis
         "Note: a general-purpose reviewer ran on claude-opus-5-5, not sonnet: the Agent call's model did not take effect"
         in result.splitlines()
     )
+
+
+# ---------------------------------------------------------------------------
+# The residue lint and the rendered summary
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_check_a_body_for_ids_and_paths_only(tmp_path):
+    """Test the PR body check lists the chain's ids and the run's paths, not phrases.
+
+    Given:
+        A run whose round 1 issued B1, and a body naming B1, the run's
+        review directory and a listed phrase.
+    When:
+        sdlc_iterate_lint is called with the body.
+    Then:
+        It should list the id and the path hits with their lines.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Act
+    result = await sdlc_iterate_lint(40, body="Fixes B1.\nSee .sdlc/reviews/issue-#40/.\nFixed per review.\n")
+
+    # Assert
+    assert result.splitlines() == [
+        "2 hit(s):",
+        "body:1: id `B1` — Fixes B1.",
+        "body:2: path `.sdlc/reviews/issue-#40` — See .sdlc/reviews/issue-#40/.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_answer_no_hits_for_a_clean_body(tmp_path):
+    """Test a body naming no id and no path passes the check.
+
+    Given:
+        A run whose round 1 issued B1, and a body naming neither.
+    When:
+        sdlc_iterate_lint is called with the body.
+    Then:
+        It should answer "no hits".
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Act
+    result = await sdlc_iterate_lint(40, body="Bounds the sum.\n")
+
+    # Assert
+    assert result == "no hits"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_record_nothing_for_a_body(tmp_path):
+    """Test a body check leaves the run's state as it was.
+
+    Given:
+        A run whose round 1 issued B1, and a body naming B1.
+    When:
+        sdlc_iterate_lint is called with the body.
+    Then:
+        The state file should be unchanged.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+    before = STATE.read_text()
+
+    # Act
+    await sdlc_iterate_lint(40, body="Fixes B1.\n")
+
+    # Assert
+    assert STATE.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_say_it_could_not_run_without_a_state():
+    """Test a lint with no run to read says so rather than answering no hits.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate_lint is called.
+    Then:
+        It should answer "Lint could not run:" with the reason.
+    """
+    # Act
+    stateless = await sdlc_iterate_lint(40)
+
+    # Assert
+    assert stateless.startswith("Lint could not run: No iterate state")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_summary_should_render_the_default_prose_from_the_ledger(tmp_path):
+    """Test the summary renders every figure when the agent supplies no prose.
+
+    Given:
+        A run with one recorded round whose B1 gates.
+    When:
+        sdlc_iterate_summary is called without prose.
+    Then:
+        It should render the default prose with one round, one gating, the
+        running status with no detail and the round's own line, and leave
+        no token.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Act
+    result = await sdlc_iterate_summary(40)
+
+    # Assert
+    assert result.startswith("Ended: running (none). Rounds run: 1. Findings closed: 0; rejected: 0.")
+    assert "Remaining: 1 gating, 0 advisory debt, 0 incidental." in result
+    lines = result.splitlines()
+    assert lines[-2] == "Per round:"
+    assert lines[-1].startswith("- round 1: 0 regression(s), 0 revert(s), 0 latent;")
+    assert "{{" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_summary_should_render_the_agents_prose_byte_identically(tmp_path):
+    """Test the same ledger, state and prose render the same bytes.
+
+    Given:
+        A run with one recorded round.
+    When:
+        sdlc_iterate_summary is called twice with the same prose.
+    Then:
+        Both answers should be identical and carry the figures.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+    prose = "The loop ran {{rounds}} rounds and stopped {{condition}} with {{gating}} gating."
+
+    # Act
+    first = await sdlc_iterate_summary(40, prose=prose)
+    second = await sdlc_iterate_summary(40, prose=prose)
+
+    # Assert
+    assert first == second == "The loop ran 1 rounds and stopped running with 1 gating."
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_summary_should_record_nothing(tmp_path):
+    """Test rendering the summary leaves the run's state as it was.
+
+    Given:
+        A run with one recorded round.
+    When:
+        sdlc_iterate_summary is called with prose.
+    Then:
+        The state file should be unchanged.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+    before = STATE.read_text()
+
+    # Act
+    await sdlc_iterate_summary(40, prose="The loop ran {{rounds}} rounds.")
+
+    # Assert
+    assert STATE.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_summary_should_refuse_typed_counts_and_unknown_tokens(tmp_path):
+    """Test prose that types a count or names an unknown token is refused, listing each.
+
+    Given:
+        A run with one recorded round, and prose typing "closed 12" and
+        naming {{passes}}.
+    When:
+        sdlc_iterate_summary is called with it.
+    Then:
+        It should raise Refusal invalid-prose naming both, the tokens, and
+        a retry call that always passes prose.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_summary(40, prose="We closed 12 over {{passes}}.")
+
+    # Assert
+    text = str(refused.value)
+    assert refused.value.code == "invalid-prose"
+    assert "typed count `closed 12`" in text and "unknown token `{{passes}}`" in text
+    assert "{{token}}" in text and "advisory_debt" in text
+    assert refused.value.next_call == (
+        "sdlc_iterate_summary(40, prose=…) with every typed count in "
+        "the draft replaced by its token, not only those listed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_summary_should_count_every_problem_and_cut_none_mid_text(tmp_path):
+    """Test a refusal with more problems than fit states the total and lists only whole problems.
+
+    Given:
+        A run with one recorded round, and prose typing thirty counts.
+    When:
+        sdlc_iterate_summary is called with it.
+    Then:
+        It should raise Refusal invalid-prose whose subject leads with
+        "30 problem(s):", lists whole problems, ends "… and <m> more" with m
+        the number not shown, and tells the agent to correct every typed
+        count in the draft.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+    prose = " ".join(f"We closed {n}." for n in range(100, 130))
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_summary(40, prose=prose)
+
+    # Assert
+    subject = refused.value.subject
+    assert len(subject) <= server.Refusal.SUBJECT_LIMIT
+    assert subject.startswith("30 problem(s): ")
+    listed, _, more = subject.removeprefix("30 problem(s): ").rpartition("; … and ")
+    shown = listed.split("; ")
+    assert all(re.fullmatch(r"line 1: typed count `closed 1\d\d` — .*", p) for p in shown), shown
+    assert more == f"{30 - len(shown)} more"
+    assert "every typed count in the draft" in refused.value.next_call
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_summary_should_say_it_was_not_rendered_when_a_round_document_cannot_be_read(tmp_path):
+    """Test a summary whose recorded round document is gone states no figure.
+
+    Given:
+        A run with one recorded round whose document has been deleted.
+    When:
+        sdlc_iterate_summary is called.
+    Then:
+        It should answer "Summary not rendered:" naming the document, with
+        no rendered figure.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+    document = load_state()["rounds"][0]["document"]
+    Path(document).unlink()
+
+    # Act
+    result = await sdlc_iterate_summary(40)
+
+    # Assert
+    assert result == f"Summary not rendered: round document {document} cannot be read"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_summary_should_say_it_was_not_rendered_without_a_run():
+    """Test a summary of no run says so rather than rendering zeros.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate_summary is called.
+    Then:
+        It should answer "Summary not rendered:" with the reason.
+    """
+    # Act
+    result = await sdlc_iterate_summary(40)
+
+    # Assert
+    assert result.startswith("Summary not rendered: No iterate state")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["sdlc_iterate_lint", "sdlc_iterate_summary"])
+async def test_list_tools_should_list_the_lint_and_the_summary_read_only(name):
+    """Test both new loop tools are listed and record nothing.
+
+    Given:
+        The server's registered tools.
+    When:
+        The listing is read.
+    Then:
+        The tool should be listed with the read-only hint.
+    """
+    # Act
+    hints = {t["name"]: t["annotations"] for t in await _listing()}
+
+    # Assert
+    assert hints[name].get("readOnlyHint") is True

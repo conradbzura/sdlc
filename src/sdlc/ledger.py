@@ -24,7 +24,10 @@ and per-role totals. Each round's ``models`` records the model its
 reviewers ran on, by role, and the main thread's, which consolidated it
 and made the remediation before it (`iterate.round_models`), and the
 ledger records the models the gate approved; `compare_models` groups
-rounds across ledgers by those models.
+rounds across ledgers by those models. `summary_counts` derives the
+figures the iterate summary states from the ledgers and the run's state,
+and `render_summary` puts them into the agent's prose in place of its
+``{{token}}``s, refusing a count the prose types itself.
 
 Everything in it is derived except two fields recorded at the moment they
 are made (`RECORDED_FIELDS`): the remediator's hypotheses, which exist
@@ -43,6 +46,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
+from collections import Counter
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
@@ -65,7 +70,9 @@ from sdlc import attribution, guides, iterate, pr_state
 # role, the consolidator's and the remediator's, with their source and the
 # notes of a reviewer whose transcript disagrees); the ledger records the
 # models the gate approved (`model_settings`).
-SCHEMA_VERSION = 6
+# 7: each round records the ids in its `Rejected in earlier passes` ledger
+# (`rejected`), which `summary_counts` reads.
+SCHEMA_VERSION = 7
 
 # The group a round with no recorded model falls in (`compare_models`): a
 # ledger written before schema 6, or a round whose model nothing recorded.
@@ -84,6 +91,64 @@ STRATEGY_RIGHT, STRATEGY_WRONG, EXECUTION_POOR = OUTCOMES = (
 # Not the full list of what a rebuild needs: the state-derived fields named
 # in the module docstring need the run's state.
 RECORDED_FIELDS = ("hypotheses", "commits")
+
+# The figures the iterate summary states, each written `{{<token>}}` in the
+# agent's prose and rendered from the ledgers and the run's state
+# (`summary_counts`, `render_summary`).
+SUMMARY_TOKENS = (
+    "rounds",
+    "closed",
+    "rejected",
+    "confirmed",
+    "declined",
+    "gating",
+    "advisory_debt",
+    "incidental",
+    "regressions",
+    "reverts",
+    "latent",
+    "strategy_right",
+    "strategy_wrong",
+    "execution_poor",
+    "condition",
+    "detail",
+    "per_round",
+)
+# The words a typed count sits next to, each form as matched; the prose writes
+# the token instead. `_COUNT_WORD` is built from it.
+COUNT_WORDS = (
+    "round",
+    "rounds",
+    "finding",
+    "findings",
+    "closed",
+    "rejected",
+    "regression",
+    "regressions",
+    "revert",
+    "reverts",
+    "reverted",
+    "latent",
+    "latents",
+    "attempt",
+    "attempts",
+)
+# The prose `render_summary` uses when the agent supplies none: every token,
+# and no number of its own.
+DEFAULT_SUMMARY_PROSE = (
+    "Ended: {{condition}} ({{detail}}). Rounds run: {{rounds}}. Findings closed: {{closed}}; "
+    "rejected: {{rejected}}. Batched confirmation: {{confirmed}} confirmed, "
+    "{{declined}} declined. Remaining: {{gating}} gating, {{advisory_debt}} "
+    "advisory debt, {{incidental}} incidental. Attribution: {{regressions}} "
+    "regressions, {{reverts}} reverts, {{latent}} latent; remediations "
+    "{{strategy_right}} strategy-right, {{strategy_wrong}} strategy-wrong, "
+    "{{execution_poor}} execution-poor.\nPer round:\n{{per_round}}"
+)
+
+# A `{{token}}` in the summary's prose (`prose_problems`, `render_summary`),
+# on one line: a `{{…}}` broken across lines is plain text to both, so the
+# validator and the renderer always see the same tokens.
+_TOKEN = re.compile(r"\{\{[ \t]*([^{}\n]*?)[ \t]*\}\}")
 
 
 def producer() -> str:
@@ -165,21 +230,8 @@ def map_squashed(repo: Path, recorded: dict, base: str) -> dict:
         sha, _, subject = line.partition("\0")
         by_subject.setdefault(subject, sha)
     for commit in recorded["commits"]:
-        subject = commit["subject"]
-        while subject.startswith(("fixup! ", "squash! ", "amend! ")):
-            subject = subject.split(" ", 1)[1]
-        commit["final"] = by_subject.get(subject)
+        commit["final"] = by_subject.get(iterate.strip_squash_prefixes(commit["subject"]))
     return recorded
-
-
-def reviews_of(state: dict) -> list[int]:
-    """Return the review numbers the run's recorded rounds belong to."""
-    numbers = []
-    for summary in state["rounds"]:
-        iteration = pr_state.iteration_of(summary["document"])
-        if iteration is not None and iteration not in numbers:
-            numbers.append(iteration)
-    return numbers
 
 
 def current_review(state: dict) -> int | None:
@@ -266,6 +318,7 @@ def build(
                 ],
                 "deferred": pr_state.deferrals(findings),
                 "closed": list(document.closed) if document is not None else [],
+                "rejected": list(document.rejected) if document is not None else [],
                 "dispositions": {
                     i: d for i, d in dispositions.items() if d.get("disposition") != "unexamined"
                 },
@@ -345,12 +398,15 @@ def write(path: Path, ledger: dict) -> None:
     iterate.write_json(path, ledger, prefix=".iterate.")
 
 
-def write_all(
+def build_all(
     state: dict, *, issue_number: int, repo: Path, root: Path | None = None, state_path: str | None = None
-) -> list[Path]:
-    """Rebuild and write the ledger of every review the run's rounds belong to."""
-    written = []
-    for review in reviews_of(state):
+) -> list[tuple[Path, dict]]:
+    """Rebuild the ledger of every review the run's rounds belong to, each with its path.
+
+    In the order the run recorded the reviews; nothing is written.
+    """
+    built = []
+    for review in iterate.reviews_of(state):
         path = ledger_path(issue_number, review, root)
         ledger = build(
             state,
@@ -360,9 +416,18 @@ def write_all(
             recorded=load_recorded(path),
             state_path=state_path,
         )
+        built.append((path, ledger))
+    return built
+
+
+def write_all(
+    state: dict, *, issue_number: int, repo: Path, root: Path | None = None, state_path: str | None = None
+) -> list[Path]:
+    """Rebuild and write the ledger of every review the run's rounds belong to."""
+    built = build_all(state, issue_number=issue_number, repo=repo, root=root, state_path=state_path)
+    for path, ledger in built:
         write(path, ledger)
-        written.append(path)
-    return written
+    return [path for path, _ in built]
 
 
 def update_recorded(path: Path, recorded: dict) -> None:
@@ -492,6 +557,158 @@ def compare_models(ledgers: list[dict]) -> dict:
             if clean and len(seen) == 1:
                 groups[grouping][next(iter(seen))]["rounds_to_clean"].append(loop_rounds)
     return {grouping: {key: _finish_metrics(m) for key, m in sorted(found.items())} for grouping, found in groups.items()}
+
+
+def summary_counts(state: dict, ledgers: list[dict]) -> dict[str, int | str]:
+    """Return every `SUMMARY_TOKENS` figure from the run's ledgers and state.
+
+    ``ledgers`` are the run's ledgers, one per review, in the order the run
+    recorded them. Summed over every ledger's rounds: ``closed`` (each
+    round's `Closed this round`), ``regressions``, ``latent`` and the
+    attempt outcomes ``strategy_right``, ``strategy_wrong`` and
+    ``execution_poor``; ``rejected`` is each review's last round's rejected
+    ids that are not open there. From the last round: ``gating`` (the run's
+    state), ``advisory_debt`` (open advisories not gating) and
+    ``incidental``. From the state: ``rounds`` (counted rounds, the control
+    round excluded), ``confirmed`` and ``declined`` (every batched
+    confirmation's answers), ``reverts`` (every revert made), and
+    ``condition`` — the ending's condition, else the escalation's reason,
+    else the run's status — and ``detail``, the escalation's detail, else
+    ``none``. ``per_round`` is one line per counted round (`round_lines`).
+    """
+    counts: dict[str, int | str] = dict.fromkeys(SUMMARY_TOKENS, 0)
+    outcomes = {STRATEGY_RIGHT: "strategy_right", STRATEGY_WRONG: "strategy_wrong", EXECUTION_POOR: "execution_poor"}
+    for entry in ledgers:
+        rounds = entry.get("rounds") or []
+        for item in rounds:
+            counts["closed"] += len(item.get("closed") or [])
+            counts["regressions"] += len(item.get("regressions") or [])
+            counts["latent"] += len(item.get("latent") or [])
+            for attempt in item.get("attempts") or []:
+                if attempt.get("outcome") in outcomes:
+                    counts[outcomes[attempt["outcome"]]] += 1
+        if rounds:
+            last = rounds[-1]
+            open_ids = set(last.get("findings") or {})
+            counts["rejected"] += len([i for i in last.get("rejected") or [] if i not in open_ids])
+    last_round = state["rounds"][-1] if state["rounds"] else None
+    gating = set(last_round.get("gating", [])) if last_round else set()
+    counts["gating"] = len(gating)
+    last_findings = ((ledgers[-1].get("rounds") or [{}])[-1].get("findings") or {}) if ledgers else {}
+    for finding_id, facets in last_findings.items():
+        severity = (facets or {}).get("severity")
+        if severity == "advisory" and finding_id not in gating:
+            counts["advisory_debt"] += 1
+        elif severity == "incidental":
+            counts["incidental"] += 1
+    counts["rounds"] = iterate.loop_round(state)
+    for event in state["history"]:
+        if event["event"] == "confirm":
+            counts["confirmed"] += len(event.get("confirmed") or [])
+            counts["declined"] += len(event.get("declined") or [])
+    counts["reverts"] = len(state.get("reverts") or [])
+    if state.get("ended"):
+        counts["condition"] = state["ended"]["condition"]
+    elif state.get("escalation"):
+        counts["condition"] = state["escalation"]["reason"]
+    else:
+        counts["condition"] = state["status"]
+    detail = "" if state.get("ended") else (state.get("escalation") or {}).get("detail", "")
+    counts["detail"] = detail or "none"
+    counts["per_round"] = "\n".join(round_lines(ledgers)) or "none"
+    return counts
+
+
+def round_lines(ledgers: list[dict]) -> list[str]:
+    """Return the summary's attribution, one ``- round <k>: …`` line per counted round.
+
+    Each line gives the round's regressions, reverts, latent findings and
+    attempt outcomes, its ``noise`` mark when recorded, and its reviewer,
+    consolidator and remediator models with any note; a control round is
+    not counted, and a ledger with a ``noise_floor`` adds a line naming the
+    control round that measured it.
+    """
+    lines = []
+    for entry in ledgers:
+        for item in entry.get("rounds") or []:
+            if item.get("control"):
+                continue
+            outcomes = Counter(a.get("outcome") for a in item.get("attempts") or [])
+            parts = [
+                f"{len(item.get('regressions') or [])} regression(s), "
+                f"{len(item.get('reverts') or [])} revert(s), {len(item.get('latent') or [])} latent",
+                f"remediations {outcomes[STRATEGY_RIGHT]} strategy-right, "
+                f"{outcomes[STRATEGY_WRONG]} strategy-wrong, {outcomes[EXECUTION_POOR]} execution-poor",
+            ]
+            if item.get("noise"):
+                parts.append(str(item["noise"]))
+            models = _models_line(item.get("models"))
+            if models:
+                parts.append(models)
+            lines.append(f"- round {item.get('loop_round', item.get('round'))}: " + "; ".join(parts))
+        floor = entry.get("noise_floor")
+        if floor:
+            lines.append("- noise floor: measured by the control round")
+    return lines
+
+
+def _models_line(models: dict | None) -> str:
+    """Return a round's recorded models as one summary clause, or ``""`` when none were recorded."""
+    if not models:
+        return ""
+    named = [f"{role} {model}" for role, model in sorted((models.get("reviewers") or {}).items())]
+    named += [f"{who} {models[who]}" for who in ("consolidator", "remediator") if models.get(who)]
+    text = "models " + (", ".join(named) if named else "unrecorded")
+    notes = models.get("notes") or []
+    return text + ("".join(f" ({note})" for note in notes))
+
+
+# A typed count (`prose_problems`): a number, digits or a cardinal word up to
+# twenty, within one word of a `COUNT_WORDS` word on either side.
+_NUMBER = (
+    r"(?<![\w.#])(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+    r"|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)(?![\w])"
+)
+_COUNT_WORD = r"\b(?:" + "|".join(map(re.escape, COUNT_WORDS)) + r")\b"
+_TYPED_COUNT = re.compile(
+    rf"{_NUMBER}(?:\s+[A-Za-z-]+)?\s+{_COUNT_WORD}"
+    rf"|{_COUNT_WORD}\s*[:=]?\s*(?:[A-Za-z-]+\s*[:=]?\s*)?[(\[]?\s*{_NUMBER}",
+    re.IGNORECASE,
+)
+
+
+def prose_problems(prose: str) -> list[str]:
+    """Return what `render_summary` refuses in ``prose``, one line each, in order.
+
+    An unknown ``{{token}}`` (not in `SUMMARY_TOKENS`), and a number typed
+    within one word of a `COUNT_WORDS` word on either side (after it,
+    possibly in parentheses or brackets), digits or a cardinal word up to
+    twenty. Empty when the prose may be rendered.
+    """
+    problems = []
+    for number, line in enumerate(prose.splitlines(), 1):
+        for match in _TOKEN.finditer(line):
+            if match.group(1) not in SUMMARY_TOKENS:
+                problems.append(f"line {number}: unknown token `{match.group(0)}`")
+        bare = _TOKEN.sub("TOKEN", line)
+        for match in _TYPED_COUNT.finditer(bare):
+            problems.append(
+                f"line {number}: typed count `{' '.join(match.group(0).split())}` — write its {{{{token}}}}"
+            )
+    return problems
+
+
+def render_summary(prose: str, counts: dict[str, int | str]) -> str:
+    """Return ``prose`` with each ``{{token}}`` replaced by its figure in ``counts``.
+
+    Raises ``ValueError`` listing every `prose_problems` line when the prose
+    types a count or names an unknown token. The same prose and counts
+    always render the same bytes.
+    """
+    problems = prose_problems(prose)
+    if problems:
+        raise ValueError("\n".join(problems))
+    return _TOKEN.sub(lambda m: str(counts[m.group(1)]), prose)
 
 
 def _budget(summary: dict) -> dict:
