@@ -253,7 +253,7 @@ def test_iterate_skill_should_ask_for_one_up_front_approval_of_the_plans_terms()
     assert "the **push policy**" in step
     assert "for approval in the same answer" in step
     assert "before writing any code" in step
-    assert "pass `uncapped=True` only on that explicit yes" in step
+    assert "Pass `token_counts=True` only if you will supply `tokens_used` at every round, and `uncapped=True` only on that explicit yes" in step
 
 
 def test_iterate_skill_should_ask_the_user_only_at_the_gate_and_the_confirmation():
@@ -699,22 +699,24 @@ def test_iterate_skill_should_name_every_id_in_the_confirmation():
     assert "naming every id; an incomplete answer is refused" in step
 
 
-def test_iterate_skill_should_make_a_tokens_only_budget_without_counts_uncapped():
-    """Test the gate treats an unenforceable token cap as no cap.
+def test_iterate_skill_should_say_the_server_enforces_a_token_cap_from_the_transcripts():
+    """Test step 2 says where an enforceable token cap is counted from.
 
     Given:
         Step 2.
     When:
         It is read.
     Then:
-        It should say a token cap needs token counts, and pass token_counts
-        to the gate.
+        It should say the server enforces a token cap from the session's
+        transcripts, and otherwise only from reported counts, passing
+        token_counts to the gate.
     """
     # Arrange
     step = _section(_text(), "### 2. Implement, with the up-front gate")
 
     # Act & assert
-    assert "a budget whose only cap is tokens is then uncapped" in step
+    assert "from the session's Claude Code transcripts" in step
+    assert "only from counts it reports" in step
     assert "token_counts=" in step
 
 
@@ -1234,14 +1236,14 @@ def test_iterate_skill_should_forbid_estimating_token_use():
     When:
         They are read.
     Then:
-        Step 2 should say counts are unavailable unless the harness exposes
-        them, and step 6 should forbid an estimate.
+        Step 2 should say a client with no transcripts enforces a token cap
+        only from counts it reports, and step 6 should forbid an estimate.
     """
     # Arrange
     text = _text()
 
     # Act & assert
-    assert "token counts are unavailable unless it exposes them" in _section(text, "### 2. Implement, with the up-front gate")
+    assert "only from counts it reports" in _section(text, "### 2. Implement, with the up-front gate")
     assert "never an estimate" in _section(text, "### 6. Round 1: review and freeze")
     assert "estimate, if known" not in text
 
@@ -1868,7 +1870,7 @@ def test_iterate_skill_should_offer_the_control_round_at_the_gate():
     assert "part of the budget" in item
     assert "not `max-rounds`" in item
     assert "`control-round` in `Iterate caps`" in item
-    assert "control_round=…)" in step
+    assert "control_round=…, session_id=…)" in step
 
 
 def test_iterate_skill_should_run_the_control_round_after_the_freeze_and_before_remediation():
@@ -2053,3 +2055,289 @@ def test_agents_md_should_describe_the_control_round_and_the_calibration(paragra
     # Assert
     for token in tokens:
         assert token in text
+
+
+# ---------------------------------------------------------------------------
+# Token spend from the Claude Code transcripts
+# ---------------------------------------------------------------------------
+
+
+def _agents_paragraph(prefix: str) -> str:
+    return _line(AGENTS.read_text(), prefix)
+
+
+def test_iterate_skill_should_pass_the_shells_session_id_to_the_gate():
+    """Test the gate records the session the agent reads from its own shell.
+
+    Given:
+        The iterate skill's up-front gate step.
+    When:
+        It is read.
+    Then:
+        It should pass session_id to sdlc_iterate_gate, read with
+        `echo "$CLAUDE_CODE_SESSION_ID"`, and omit it when empty.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+
+    # Act & assert
+    assert "session_id=…)` before writing any code" in step
+    assert '`echo "$CLAUDE_CODE_SESSION_ID"`' in step
+    assert "omit it when empty" in step
+
+
+def test_iterate_skill_should_pass_the_session_id_on_a_resume():
+    """Test a resume records the session that resumed the run.
+
+    Given:
+        The iterate skill's start-or-resume step.
+    When:
+        It is read.
+    Then:
+        Unless the resume passed session_id, it should read the shell's
+        session id and record it through the gate, unconditionally and
+        without asking the user, an id already recorded being ignored.
+    """
+    # Arrange
+    step = _section(_text(), "### 1. Start or resume")
+
+    # Act
+    sentence = _line(step, "On a fresh start")
+
+    # Assert
+    assert "unless you passed `session_id`" in sentence
+    assert '`echo "$CLAUDE_CODE_SESSION_ID"`' in sentence
+    assert "`sdlc_iterate_gate(<N>, session_id=…)`" in sentence
+    assert "no user approval" in sentence
+    assert "already recorded is ignored" in sentence
+
+
+def test_iterate_skill_should_list_the_session_line_among_the_resume_directives():
+    """Test the Arguments section names the resume's Session: line.
+
+    Given:
+        The iterate skill's Arguments section.
+    When:
+        Its --resume directives are read.
+    Then:
+        They should name the `Session:` line and tell it apart from the
+        state's `Sessions:` list.
+    """
+    # Arrange
+    resume = _line(_section(_text(), "## Arguments"), "- **On `--resume` only:**")
+
+    # Act & assert
+    assert "`Session:`" in resume
+    assert "`Sessions:`" in resume
+
+
+def test_iterate_skill_should_name_the_remedy_for_an_unavailable_token_count():
+    """Test a budget stop for an unavailable count is not met by raising the cap.
+
+    Given:
+        The iterate skill's start-or-resume step.
+    When:
+        It is read.
+    Then:
+        It should name the `token count unavailable` stop, record the
+        session as its remedy when none is recorded, and when a recorded
+        session's transcript is missing or unreadable turn to another cap.
+    """
+    # Arrange
+    step = _section(_text(), "### 1. Start or resume")
+
+    # Act
+    sentence = _line(step, "On a fresh start")
+
+    # Assert
+    stop = sentence.index("token count unavailable")
+    remedy = sentence[stop:]
+    assert "not resolved by raising the cap" in remedy
+    assert "session_id=" in sentence
+    assert "no session is recorded" in remedy
+    assert "missing or unreadable" in remedy
+    assert "recording does not help" in remedy
+    assert "`token_counts=True`" in remedy[remedy.index("recording does not help") :]
+
+
+def test_iterate_skill_should_resolve_a_refused_gate_call_at_a_resume_inside_the_gate():
+    """Test a gate refusal at step 1 is not read as an escalation.
+
+    Given:
+        The Escalation section.
+    When:
+        Its `Gate not recorded:` carve-out is read.
+    Then:
+        It should cover step 1, where a resume records the session, as
+        well as step 2.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act
+    carve_out = section[: section.index("`Gate not recorded:`")].rsplit(";", 1)[1]
+
+    # Assert
+    assert "step 1 or 2" in carve_out
+
+
+def test_iterate_skill_should_state_the_transcript_counts_weights():
+    """Test the gate step tells the user how a token cap is counted.
+
+    Given:
+        The iterate skill's up-front gate step.
+    When:
+        It is read.
+    Then:
+        It should say the server enforces the cap from the transcripts and
+        give each usage field's weight.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+
+    # Act & assert
+    assert "token cap" in step
+    assert "Claude Code transcripts" in step
+    assert "input 1, cache write 1.25, cache read 0.05, output 5" in step
+
+
+def test_iterate_skill_should_let_the_round_tool_count_when_no_tokens_are_supplied():
+    """Test step 6 leaves the count to the tool unless the agent supplies one.
+
+    Given:
+        The iterate skill's round 1 step.
+    When:
+        It is read.
+    Then:
+        It should pass tokens_used only when the gate recorded
+        token_counts=True, weighted and never an estimate, and otherwise say
+        the tool counts the transcripts and names the source.
+    """
+    # Arrange
+    step = _section(_text(), "### 6. Round 1: review and freeze")
+
+    # Act
+    clause = step[step.index("`tokens_used=`") : step.index("and act on its first line")]
+
+    # Assert
+    assert "`token_counts=True`" in clause
+    assert "weighted" in clause
+    assert "never an estimate" in clause
+    assert "the tool counts the transcripts" in clause
+    assert "`tokens:`" in clause
+
+
+def test_iterate_skill_should_not_wait_for_the_harness_to_report_token_use():
+    """Test no text still says a token cap needs the harness to report usage.
+
+    Given:
+        The iterate skill and AGENTS.md.
+    When:
+        They are read.
+    Then:
+        Neither should say the harness reports the run's token use.
+    """
+    # Act & assert
+    for text in (_text(), AGENTS.read_text()):
+        assert "harness reports" not in text
+        assert "only when the harness" not in text
+
+
+def test_agents_md_should_describe_the_transcript_count():
+    """Test AGENTS.md's Token spend section states the count's cross-cutting rules.
+
+    Given:
+        AGENTS.md's Token spend paragraphs.
+    When:
+        They are read.
+    Then:
+        They should name the source line and the supplied-count fallback,
+        defer the counting rules to iterate.token_spend, and name the
+        transcript locations, the weights, rebuilds, the roles, and an
+        unavailable count as never zero.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+    start = text.index("**Token spend.**")
+    section = text[start : text.index("\n\n**", start)]
+
+    # Act & assert
+    assert "a supplied count still wins" in section
+    assert "`tokens: <n> weighted (transcripts)`" in section
+    assert "`tokens: <n> (reported)`" in section
+    assert "`iterate.token_spend`" in section
+    assert "`$CLAUDE_CONFIG_DIR/projects`" in section
+    assert "`~/.claude/projects`" in section
+    assert "`<session>/subagents/`" in section
+    assert "`input_tokens` 1" in section
+    assert "`cache_creation_input_tokens` 1.25" in section
+    assert "`cache_read_input_tokens` 0.05" in section
+    assert "`output_tokens` 5" in section
+    assert "**rebuilds**" in section
+    assert "`main`" in section and "`reviewers`" in section and "`other`" in section
+    assert "heuristic" in section
+    assert "**unavailable, never zero**" in section
+
+
+def test_agents_md_should_check_the_token_cap_against_the_weighted_spend():
+    """Test the caps say a token budget is checked against the weighted total.
+
+    Given:
+        AGENTS.md's `budget` cap entry.
+    When:
+        It is read.
+    Then:
+        It should name the weighted spend and why an unweighted sum is not used.
+    """
+    # Arrange
+    entry = _agents_paragraph("- `budget` — the defaults offered at the up-front gate.")
+
+    # Act & assert
+    assert "checked against the run's **weighted** token spend" in entry
+    assert "unweighted" in entry
+    assert "cache reads" in entry
+
+
+def test_agents_md_should_make_a_tokens_only_budget_enforceable_from_transcripts():
+    """Test the up-front gate paragraph states when a tokens-only budget is enforceable.
+
+    Given:
+        AGENTS.md's One up-front gate paragraph.
+    When:
+        It is read.
+    Then:
+        It should say a readable transcript (`transcripts`) or reported
+        counts make it enforceable, and the run's sessions paragraph
+        should record the sessions list with the agent's id first.
+    """
+    # Arrange
+    paragraph = _agents_paragraph("**One up-front gate.**")
+    sessions = _agents_paragraph("**The run's sessions.**")
+
+    # Act & assert
+    assert "`transcripts`" in paragraph
+    assert "enforceable" in paragraph
+    assert "with neither it counts as uncapped" in paragraph
+    assert "`sessions`" in sessions
+    assert "`sdlc_iterate(resume=True, session_id=…)` adds the new one" in sessions
+    assert "The agent's id comes first" in sessions
+
+
+def test_agents_md_should_list_the_ledgers_schema_5_budget_fields():
+    """Test the ledger paragraph names the budget fields schema 5 adds.
+
+    Given:
+        AGENTS.md's ledger paragraph.
+    When:
+        It is read.
+    Then:
+        It should name tokens_source, tokens_weighted, tokens_raw, rebuilds
+        and by_role under schema 5.
+    """
+    # Arrange
+    paragraph = _agents_paragraph("**The ledger.**")
+
+    # Act & assert
+    assert "schema 5, `tokens_source`" in paragraph
+    for field in ("`tokens_weighted`", "`tokens_raw`", "`rebuilds`", "`by_role`"):
+        assert field in paragraph

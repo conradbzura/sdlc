@@ -25,6 +25,10 @@ commit that should trip it.
   (``iterate.control-round``) measures the reviewers' recall noise as a
   ``noise_floor`` that calibrates ``stall-rounds`` and the latent release;
   it is recorded but not counted.
+* **Token spend** — `token_spend` counts what the run's sessions and
+  their subagents spent from Claude Code's transcripts, weighted per usage
+  field, so ``budget.tokens`` is enforced without the agent reporting a
+  count; a supplied ``tokens_used`` still wins.
 * **Attribution** — each round's findings carry the origin the consolidator
   recorded (`attribution`); a round's new regressions plan reverts (revert on
   regression, the balloon guard), and ``latent`` findings are recall noise
@@ -35,12 +39,16 @@ from __future__ import annotations
 
 import ast
 import copy
+import glob
 import hashlib
 import json
+import os
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
+from types import MappingProxyType
 
 from sdlc import attribution, guides, pr_state
 from sdlc.dispatch_record import write_json
@@ -92,6 +100,26 @@ FROZEN_JUDGE_KINDS = (
     SUPPRESSION_ADDED,
 )
 SCOPE_KINDS = (OUTSIDE_APPROVED_SET, PUBLIC_CONTRACT, DIFF_LIMIT)
+
+# The usage fields a transcript records per request, and the weight each
+# carries in the run's token spend: a cache read costs a twentieth of an
+# input token, a cache write a quarter more, an output token five times
+# (auto-optimize's `TOKEN_WEIGHTS`). Transcripts under-record output.
+TOKEN_WEIGHTS = MappingProxyType(
+    {
+        "input_tokens": 1.0,
+        "cache_creation_input_tokens": 1.25,
+        "cache_read_input_tokens": 0.05,
+        "output_tokens": 5.0,
+    }
+)
+# The roles a run's token spend is split into: the session's own thread,
+# the review rounds' reviewer subagents, and every other subagent.
+TOKEN_ROLES = ("main", "reviewers", "other")
+# The environment variable naming the Claude Code session, and the one
+# naming its configuration directory, which holds `projects/`.
+SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
+CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
 
 # The caps the run's state snapshots at the gate and refreshes at a resume.
 # `budget` and `push` are excluded from the refresh report: the run enforces
@@ -152,6 +180,50 @@ _CRITERIA_HEADING = re.compile(
     r"^(?P<hashes>#{1,6})\s+(?:expected\s+outcomes?|acceptance\s+criteria)\b",
     re.IGNORECASE | re.MULTILINE,
 )
+# A Claude Code session id: a UUID, so letters, digits and `-`. Anything
+# else is refused where an id enters the state, and is never a glob.
+_SESSION_ID = re.compile(r"[A-Za-z0-9-]+")
+
+
+class TranscriptsUnavailable(ValueError):
+    """The run's token spend cannot be counted from its transcripts.
+
+    Raised rather than a zero count: a session recorded with no transcript,
+    or a transcript that cannot be read, would otherwise read as nothing
+    spent and let the token cap pass.
+    """
+
+
+@dataclass(frozen=True)
+class TokenSpend:
+    """What a run's sessions and their subagents spent, from the transcripts.
+
+    ``weighted`` is the sum of each usage field times its `TOKEN_WEIGHTS`
+    weight, rounded; ``raw`` the unweighted total per field. ``turns``
+    counts requests, ``rebuilds`` the turns after a transcript's first
+    whose cache write is over half its context. ``by_role`` is the weighted
+    total per `TOKEN_ROLES` role.
+    """
+
+    weighted: int
+    raw: dict[str, int]
+    turns: int
+    rebuilds: int
+    by_role: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _TranscriptCost:
+    """What one transcript spent inside the run's windows (`_cost`).
+
+    The measures of `TokenSpend`, with ``weighted`` unrounded: `token_spend`
+    rounds once per role.
+    """
+
+    turns: int
+    weighted: float
+    raw: dict[str, int]
+    rebuilds: int
 
 
 @dataclass(frozen=True)
@@ -242,6 +314,8 @@ def new_state(
     tokens: int | None,
     uncapped: bool = False,
     token_counts: bool = False,
+    unreadable: Iterable[str] | None = None,
+    session: str | None = None,
     control_round: bool = False,
     root: Path | None = None,
     now: datetime | None = None,
@@ -250,9 +324,15 @@ def new_state(
 
     ``caps`` is the merged ``iterate`` config section; ``wall_clock``,
     ``tokens`` and ``push`` are what the user approved, which may differ from
-    the config's defaults. ``token_counts`` says the agent can report the
-    run's token use at each round; without it a token cap cannot be
-    enforced, so a budget whose only cap is tokens counts as uncapped.
+    the config's defaults. A token cap is enforced from the run's Claude
+    Code transcripts (`token_spend`) when a session is recorded and
+    ``unreadable`` (`unreadable_transcripts`) names none of its sessions —
+    ``None`` when the transcripts were not looked for — or from the count
+    the agent reports at each round when ``token_counts`` says it can; with
+    neither, a budget whose only cap is tokens counts as uncapped, and the
+    refusal names the sessions in ``unreadable``. ``session`` is the Claude
+    Code session that drives the run, the first of ``sessions``; one that is
+    not a session id raises ``ValueError``.
     ``control_round`` is whether the user approved the same-code control
     round, which costs one review round (`check_control`).
     Raises ``ValueError`` on a budget with no enforceable cap unless
@@ -262,6 +342,9 @@ def new_state(
     normalised to ``<dir>/**`` against ``root`` (default: the working
     directory), so approving ``src/sdlc/`` approves the files under it.
     """
+    unreadable = None if unreadable is None else list(unreadable)
+    sessions = sessions_with([], session)
+    transcripts = _transcripts_readable(sessions, unreadable)
     _validate_gate(
         push=push,
         wall_clock=wall_clock,
@@ -269,6 +352,8 @@ def new_state(
         approved_files=approved_files,
         uncapped=uncapped,
         token_counts=token_counts,
+        transcripts=bool(transcripts),
+        unreadable=unreadable or (),
     )
     moment = _now(now)
     return {
@@ -282,11 +367,14 @@ def new_state(
             "tokens": tokens,
             "uncapped": uncapped,
             "token_counts": token_counts,
+            "transcripts": bool(transcripts),
             "control-round": control_round,
         },
         "caps": copy.deepcopy(caps),
         "clock": {"elapsed": 0, "since": timestamp(moment)},
         "tokens_used": None,
+        "tokens_source": None,
+        "sessions": sessions,
         "frozen": None,
         "rounds": [],
         "attempts": {},
@@ -315,6 +403,8 @@ def amend_gate(
     tokens: int | None = None,
     uncapped: bool = False,
     token_counts: bool | None = None,
+    unreadable: Iterable[str] | None = None,
+    session: str | None = None,
     control_round: bool | None = None,
     root: Path | None = None,
     now: datetime | None = None,
@@ -327,14 +417,25 @@ def amend_gate(
     no enforceable cap needs ``uncapped`` — the explicit yes — again; a run
     already uncapped stays so while its budget is not changed. Each change is
     recorded in the history so the summary can say the gate moved mid-run.
+    ``session`` adds a session that drives the run (`add_session`), and
+    ``unreadable`` names the sessions, this one included, whose transcript
+    is missing or unreadable (`unreadable_transcripts`): the transcripts are
+    readable when it names none and a session is recorded, and ``None``
+    keeps the recorded answer.
     """
+    unreadable = None if unreadable is None else list(unreadable)
     state = copy.deepcopy(state)
+    added = add_session(state, session)
     budget = state["budget"]
     files = state["approved_files"] if approved_files is None else approved_files
     new_push = state["push"] if push is None else push
     new_wall_clock = resolve_budget_value(wall_clock, default=budget["wall-clock"], clear="none")
     new_tokens = resolve_budget_value(tokens, default=budget["tokens"], clear=0)
     new_counts = budget.get("token_counts", False) if token_counts is None else token_counts
+    observed = _transcripts_readable(state.get("sessions") or [], unreadable)
+    new_transcripts = budget.get("transcripts", False) if observed is None else observed
+    # Whether a transcript is readable is a fact the gate observes, not
+    # something the user approved: it does not void an explicit yes.
     budget_changed = (new_wall_clock, new_tokens, new_counts) != (
         budget["wall-clock"],
         budget["tokens"],
@@ -348,6 +449,8 @@ def amend_gate(
         approved_files=files,
         uncapped=new_uncapped,
         token_counts=new_counts,
+        transcripts=new_transcripts,
+        unreadable=unreadable or (),
     )
     changed: dict = {}
     if approved_files is not None:
@@ -363,11 +466,14 @@ def amend_gate(
         ("wall-clock", new_wall_clock),
         ("tokens", new_tokens),
         ("token_counts", new_counts),
+        ("transcripts", new_transcripts),
         ("uncapped", new_uncapped),
     ):
         if budget.get(key) != value:
             budget[key] = value
             changed[key] = value
+    if added:
+        changed["session"] = session
     state["history"].append({"at": timestamp(now), "event": "amend", "changed": changed})
     return state
 
@@ -418,6 +524,208 @@ def elapsed_seconds(state: dict, now: datetime | None = None) -> int:
     return elapsed
 
 
+def active_intervals(state: dict, now: datetime | None = None) -> list[tuple[datetime, datetime]]:
+    """Return the run's active windows, the time `elapsed_seconds` charges.
+
+    Read from the history: the gate opens the first window, an escalation
+    or the finish closes one, and a resume opens the next — closing a
+    window a session left open at the entry before it, as `resume` charges
+    the clock. A window still open ends at ``now``.
+    """
+    windows: list[tuple[datetime, datetime]] = []
+    opened: datetime | None = None
+    previous: datetime | None = None
+    for entry in state["history"]:
+        at = _parse_iso(entry["at"])
+        event = entry["event"]
+        if event == "gate" and opened is None and not windows:
+            opened = at
+        elif event in ("escalate", "finish") and opened is not None:
+            windows.append((opened, at))
+            opened = None
+        elif event == "resume":
+            if opened is not None and previous is not None:
+                windows.append((opened, max(previous, opened)))
+            opened = at
+        previous = at
+    if opened is not None:
+        windows.append((opened, max(_now(now), opened)))
+    return windows
+
+
+def render_tokens(count: int, source: str | None) -> str:
+    """Render a token count with its source, as the round tool's verdict names it.
+
+    ``<n> weighted (transcripts)`` for a transcript count, ``<n> (reported)``
+    for one the agent supplied, a bare ``<n>`` for a state written before
+    the source was recorded.
+    """
+    if source == "transcripts":
+        return f"{count} weighted (transcripts)"
+    if source == "reported":
+        return f"{count} (reported)"
+    return str(count)
+
+
+def projects_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Return the directory Claude Code keeps its session transcripts under.
+
+    ``$CLAUDE_CONFIG_DIR/projects``, else ``~/.claude/projects``.
+    """
+    environ = os.environ if environ is None else environ
+    config = environ.get(CONFIG_DIR_ENV)
+    return (Path(config) if config else Path.home() / ".claude") / "projects"
+
+
+def current_session(environ: Mapping[str, str] | None = None) -> str | None:
+    """Return the Claude Code session named in ``environ`` (default: this process's).
+
+    ``$CLAUDE_CODE_SESSION_ID``, or ``None`` when it is unset or is not a
+    session id (`_check_session`).
+    """
+    environ = os.environ if environ is None else environ
+    session = environ.get(SESSION_ENV)
+    return session if session and _SESSION_ID.fullmatch(session) else None
+
+
+def project_folder(path: str | Path) -> str:
+    """Return the folder name Claude Code keeps a directory's sessions under.
+
+    The directory with every character other than a letter, a digit or
+    ``-`` written ``-``.
+    """
+    return re.sub(r"[^A-Za-z0-9-]", "-", str(path))
+
+
+def find_transcript(projects: Path, session: str, cwd: Path | None = None) -> Path | None:
+    """Return the main transcript of ``session``, or ``None`` when there is none.
+
+    The folder of ``cwd`` (default: the working directory) first; a session
+    started in another directory is found by its id across every folder.
+    An id that is not a session id (`_check_session`) has none.
+    """
+    if not session or not _SESSION_ID.fullmatch(session):
+        return None
+    direct = projects / project_folder((cwd or Path.cwd()).resolve()) / f"{session}.jsonl"
+    if direct.is_file():
+        return direct
+    if not projects.is_dir():
+        return None
+    found = sorted(p for p in projects.glob(f"*/{glob.escape(session)}.jsonl") if p.is_file())
+    return found[0] if found else None
+
+
+def unreadable_transcripts(
+    sessions: Iterable[str], projects: Path, cwd: Path | None = None
+) -> list[str]:
+    """Return the sessions in ``sessions`` whose main transcript is missing or unreadable.
+
+    The transcripts are readable when this is empty and ``sessions`` is not:
+    with no session there is nothing to count from.
+    """
+    unreadable = []
+    for session in sessions:
+        path = find_transcript(projects, session, cwd)
+        if path is None or not os.access(path, os.R_OK):
+            unreadable.append(session)
+    return unreadable
+
+
+def token_spend(
+    state: dict,
+    projects: Path,
+    *,
+    roles: Iterable[str] = (),
+    cwd: Path | None = None,
+    now: datetime | None = None,
+) -> TokenSpend:
+    """Return what the run spent, from its sessions' Claude Code transcripts.
+
+    Every session in ``state["sessions"]`` is read: its main transcript and
+    every subagent transcript under ``<session>/subagents/``, at any depth
+    (a workflow's subagents sit a level deeper). Only usage inside the run's
+    active windows (`active_intervals`) counts, and only from the session's
+    first call to one of the run's tools for the issue — an assistant's
+    tool call, never a tool's output, which can name any run
+    (`_read_transcript`) — applied to its subagents too, so a session that
+    started on other work is not charged for it; a session that never makes
+    such a call is counted over the windows alone. A request is counted
+    once across the run: one that several transcripts hold (a resumed
+    session that replays history) is counted by the first that holds it,
+    every session's main transcript before any subagent's. Each subagent
+    is charged to the role `_agent_role` gives it; every other transcript
+    is ``main``. Each role's weighted total is rounded once and
+    ``weighted`` is their sum, so the roles add up to it.
+
+    Raises `TranscriptsUnavailable` — never a zero count — when no session
+    is recorded, a session's main transcript cannot be found, or any
+    transcript cannot be read.
+    """
+    sessions = list(state.get("sessions") or [])
+    if not sessions:
+        raise TranscriptsUnavailable("no Claude Code session is recorded for the run")
+    windows = active_intervals(state, now)
+    reviewer_names = [re.compile(rf"\b{re.escape(r)}-\d+\b") for r in roles]
+    raw = dict.fromkeys(TOKEN_WEIGHTS, 0)
+    by_role = dict.fromkeys(TOKEN_ROLES, 0.0)
+    turns = rebuilds = 0
+    counted: set[str] = set()
+    mains = []
+    for session in sessions:
+        main = find_transcript(projects, session, cwd)
+        if main is None:
+            raise TranscriptsUnavailable(f"no transcript of session {session} under {projects}")
+        # One pass over the main transcript yields its mention and its usage.
+        since, usage = _read_transcript(main, state["issue"])
+        mains.append((main, since, usage))
+    costs = [(_cost(usage, windows, since, counted), "main") for _, since, usage in mains]
+    for main, since, _ in mains:
+        folder = main.with_suffix("") / "subagents"
+        for path in sorted(folder.rglob("*.jsonl")) if folder.is_dir() else ():
+            _, usage = _read_transcript(path)
+            costs.append((_cost(usage, windows, since, counted), _agent_role(path, reviewer_names)))
+    for cost, role in costs:
+        turns += cost.turns
+        rebuilds += cost.rebuilds
+        by_role[role] += cost.weighted
+        for key, n in cost.raw.items():
+            raw[key] += n
+    rounded = {role: round(n) for role, n in by_role.items()}
+    return TokenSpend(
+        weighted=sum(rounded.values()),
+        raw=raw,
+        turns=turns,
+        rebuilds=rebuilds,
+        by_role=rounded,
+    )
+
+
+def sessions_with(sessions: Iterable[str], session: str | None) -> list[str]:
+    """Return ``sessions`` with ``session`` appended, as a new list.
+
+    ``None``, an empty id or one already in ``sessions`` adds nothing.
+    Raises ``ValueError`` on an id that is not a session id
+    (`_check_session`).
+    """
+    result = list(sessions)
+    if _check_session(session) and session not in result:
+        result.append(session)
+    return result
+
+
+def add_session(state: dict, session: str | None) -> bool:
+    """Record ``session`` among the sessions that drove the run, in place (`sessions_with`).
+
+    Returns whether it was added.
+    """
+    before = state.get("sessions") or []
+    after = sessions_with(before, session)
+    if len(after) == len(before):
+        return False
+    state["sessions"] = after
+    return True
+
+
 def escalate(
     state: dict,
     *,
@@ -441,7 +749,13 @@ def escalate(
     return state
 
 
-def resume(state: dict, *, caps: dict | None = None, now: datetime | None = None) -> dict:
+def resume(
+    state: dict,
+    *,
+    caps: dict | None = None,
+    session: str | None = None,
+    now: datetime | None = None,
+) -> dict:
     """Return ``state`` running again, its escalation moved into the history.
 
     A run whose session ended without an escalation is still ``running``; it
@@ -451,6 +765,9 @@ def resume(state: dict, *, caps: dict | None = None, now: datetime | None = None
     between sessions does not count against the wall-clock budget.
     ``caps``, when given, replaces the run's caps (`refresh_caps`), and the
     caps that changed are recorded in the ``resume`` history entry.
+    ``session``, when given and not yet recorded, is added to the sessions
+    that drove the run, and the entry names it: a resumed run spans
+    sessions, and `token_spend` reads each one's transcript.
     """
     if state["status"] == "finished":
         raise ValueError(
@@ -464,6 +781,8 @@ def resume(state: dict, *, caps: dict | None = None, now: datetime | None = None
         state, changed = refresh_caps(state, caps)
         if changed:
             entry["caps"] = changed
+    if add_session(state, session):
+        entry["session"] = session
     clock = state["clock"]
     if clock["since"] is not None:
         last = _parse_iso(state["history"][-1]["at"])
@@ -1067,6 +1386,8 @@ def record_round(
     document: pr_state.ReviewFindings,
     *,
     tokens_used: int | None = None,
+    spend: TokenSpend | None = None,
+    unavailable: str | None = None,
     head: str | None = None,
     control: bool = False,
     now: datetime | None = None,
@@ -1125,6 +1446,18 @@ def record_round(
       round is progress for ``stall-rounds`` only when it closed a
       ``defect`` by its pin or its other closures exceed the floor's
       ``close`` flips. The release starts at `latent_release_round`.
+
+    ``tokens_used`` is the run's token use as the agent reports it, and
+    ``spend`` the count `token_spend` made from the transcripts; a reported
+    count wins, so a client other than Claude Code can still supply one.
+    Either is what the ``budget`` checks against ``budget.tokens`` — the
+    transcript count weighted — and the round's summary records which
+    (``tokens_source``: ``reported`` or ``transcripts``), with the
+    transcript breakdown. A round with neither keeps the last count in the
+    state for the cap, records ``tokens_used`` as ``None``, and notes that
+    the token cap is not being enforced, with ``unavailable``, the reason
+    the transcripts could not be counted (`_count_lost` says when that is a
+    ``budget`` stop instead).
 
     ``head`` is the commit the round reviewed, from its metadata.
     Recording is idempotent: when ``document`` is the round recorded last,
@@ -1266,10 +1599,24 @@ def record_round(
         )
     )
     state["rounds"].append(summary)
+    source = None
     if tokens_used is not None:
-        state["tokens_used"] = tokens_used
+        state["tokens_used"], source = tokens_used, "reported"
+    elif spend is not None:
+        state["tokens_used"], source = spend.weighted, "transcripts"
+    if source is not None:
+        state["tokens_source"] = source
     summary["elapsed"] = elapsed_seconds(state, now)
-    summary["tokens_used"] = state.get("tokens_used")
+    # A round with no count of its own records none; the state keeps the
+    # last count, which the budget check reads.
+    summary["tokens_used"] = state.get("tokens_used") if source else None
+    summary["tokens_source"] = source
+    if source == "transcripts":
+        summary["tokens_weighted"] = spend.weighted
+        summary["tokens_raw"] = dict(spend.raw)
+        summary["turns"] = spend.turns
+        summary["rebuilds"] = spend.rebuilds
+        summary["by_role"] = dict(spend.by_role)
     state["history"].append(
         {"at": timestamp(now), "event": "round", "round": number, **({"control": True} if control else {})}
     )
@@ -1287,10 +1634,12 @@ def record_round(
     ] + summary["released"]
     gating = summary["gating"]
     notes = list(applied_notes)
-    if state["budget"].get("tokens") is not None and state.get("tokens_used") is None:
+    lost = None if source is not None else _count_lost(state, unavailable)
+    if state["budget"].get("tokens") is not None and source is None:
         notes.append(
-            f"The {state['budget']['tokens']}-token cap is not being enforced: no "
-            "token count has been supplied (tokens_used)."
+            f"The {state['budget']['tokens']}-token cap is not being enforced this round: "
+            "no token count was supplied (tokens_used) and none could be read from the "
+            f"session transcripts{f' ({unavailable})' if unavailable else ''}."
         )
     if summary["unrecorded"]:
         notes.append(
@@ -1309,7 +1658,7 @@ def record_round(
         attribution.plan_reverts(previous, summary) if previous is not None and not control else []
     )
     if control:
-        stop = _budget_stop(state, now)
+        stop = lost or _budget_stop(state, now)
         verdict = RoundVerdict(
             "stop" if stop else "control",
             *(stop or (None, "")),
@@ -1354,7 +1703,7 @@ def record_round(
             deferred=summary["deferred"],
             noise=summary["noise"],
         )
-    elif (stop := _stop_condition(state, now)) is not None:
+    elif (stop := lost or _stop_condition(state, now)) is not None:
         condition, detail = stop
         verdict = RoundVerdict(
             "stop",
@@ -1664,6 +2013,13 @@ def _parse_iso(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
+def _transcripts_readable(sessions: list[str], unreadable: list[str] | None) -> bool | None:
+    """Return whether the run's transcripts can be counted; ``None`` when not looked for."""
+    if unreadable is None:
+        return None
+    return bool(sessions) and not unreadable
+
+
 def _validate_gate(
     *,
     push: str,
@@ -1672,6 +2028,8 @@ def _validate_gate(
     approved_files: list[str],
     uncapped: bool,
     token_counts: bool,
+    transcripts: bool = False,
+    unreadable: Iterable[str] = (),
 ) -> None:
     """Raise ``ValueError`` when what the gate would record breaks its rules.
 
@@ -1684,11 +2042,13 @@ def _validate_gate(
         guides.parse_duration(wall_clock)
     if tokens is not None and (not isinstance(tokens, int) or tokens <= 0):
         raise ValueError("tokens must be a positive integer, or 0 / None for no cap")
-    enforceable = wall_clock is not None or (tokens is not None and token_counts)
+    enforceable = wall_clock is not None or (tokens is not None and (token_counts or transcripts))
     if not enforceable and not uncapped:
+        missing = ", ".join(unreadable)
         reason = (
-            "Its only cap is tokens, and without token counts (token_counts) "
-            "it cannot be enforced"
+            "Its only cap is tokens, and with no readable session transcript"
+            f"{f' (missing or unreadable: session {missing})' if missing else ''} "
+            "and no reported token counts (token_counts) it cannot be enforced"
             if tokens is not None
             else "It has neither a wall-clock nor a token cap"
         )
@@ -1718,6 +2078,169 @@ def _normalise_approved(entries: list[str], root: Path | None) -> list[str]:
         else:
             normalised.append(entry)
     return normalised
+
+
+def _transcript_records(path: Path) -> Iterable[dict]:
+    """Yield a transcript's JSON records line by line, skipping lines that do not parse.
+
+    Raises `TranscriptsUnavailable` when the transcript cannot be read, even
+    part-way through; `token_spend` then discards the whole count.
+    """
+    try:
+        with path.open(encoding="utf-8") as lines:
+            for line in lines:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TranscriptsUnavailable(f"transcript {path} cannot be read: {exc}") from exc
+
+
+def _read_transcript(
+    path: Path, issue_number: int | None = None
+) -> tuple[datetime | None, list[tuple[datetime, str | None, dict]]]:
+    """Return a transcript's mention of the issue's run and its usage records, in one pass.
+
+    The mention is the time of the first assistant tool call to one of the
+    run's tools for ``issue_number`` — never a tool's output or a user
+    record, which can name any run; ``None`` when there is none or no issue
+    is given. It is when a session's count starts (`token_spend`). Each
+    usage record is ``(at, request, usage)`` for an assistant message that
+    carries a timestamp and a usage block.
+    """
+    mention: datetime | None = None
+    mentioned = issue_number is None
+    usage: list[tuple[datetime, str | None, dict]] = []
+    for record in _transcript_records(path):
+        message = record.get("message")
+        if record.get("type") != "assistant" or not isinstance(message, dict):
+            continue
+        at = _record_time(record)
+        if not mentioned and _calls_run(message, issue_number):
+            mention, mentioned = at, True
+        if at is not None and isinstance(message.get("usage"), dict):
+            usage.append((at, record.get("requestId") or record.get("uuid"), message["usage"]))
+    return mention, usage
+
+
+# A transcript record that calls one of the run's tools: the mention a
+# session's count starts from (`_read_transcript`). An MCP client prefixes the
+# tool's name (`mcp__sdlc__sdlc_iterate_gate`).
+_ITERATE_TOOL = re.compile(r"(?:^|__)sdlc_iterate(?:_[a-z]+)?$")
+
+
+def _calls_run(message: dict, issue_number: int) -> bool:
+    """Return whether an assistant message calls one of the run's tools for the issue."""
+    content = message.get("content")
+    return any(
+        isinstance(block, dict)
+        and block.get("type") == "tool_use"
+        and _ITERATE_TOOL.search(str(block.get("name", "")))
+        and str((block.get("input") or {}).get("issue_number")) == str(issue_number)
+        for block in (content if isinstance(content, list) else [])
+    )
+
+
+def _cost(
+    records: list[tuple[datetime, str | None, dict]],
+    windows: list[tuple[datetime, datetime]],
+    since: datetime | None,
+    counted: set[str] | None = None,
+) -> _TranscriptCost:
+    """Return the spend of a transcript's usage records inside ``windows``, from ``since`` on.
+
+    A request in ``counted`` was counted by an earlier transcript and is
+    skipped; the requests counted here are added to it.
+    """
+    seen = set() if counted is None else counted
+    usage: dict[str | int, dict] = {}
+    for at, request, item in records:
+        if since is not None and at < since:
+            continue
+        if not any(start <= at <= end for start, end in windows):
+            continue
+        if request in seen:
+            continue
+        # A later record of the same request replaces its usage and keeps
+        # its place: turns stay in the order their requests began. A record
+        # with no request id is its own request.
+        usage[request if request is not None else len(usage)] = item
+    seen.update(key for key in usage if isinstance(key, str))
+    raw = dict.fromkeys(TOKEN_WEIGHTS, 0)
+    weighted = 0.0
+    rebuilds = 0
+    for index, item in enumerate(usage.values()):
+        counts = {key: _count(item.get(key)) for key in TOKEN_WEIGHTS}
+        for key, n in counts.items():
+            raw[key] += n
+        weighted += sum(n * TOKEN_WEIGHTS[key] for key, n in counts.items())
+        context = (
+            counts["input_tokens"]
+            + counts["cache_read_input_tokens"]
+            + counts["cache_creation_input_tokens"]
+        )
+        if index and counts["cache_creation_input_tokens"] > context / 2:
+            rebuilds += 1
+    return _TranscriptCost(turns=len(usage), weighted=weighted, raw=raw, rebuilds=rebuilds)
+
+
+def _record_time(record: dict) -> datetime | None:
+    """Return a transcript record's timestamp, or ``None`` when it has none."""
+    value = record.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _count(value: object) -> int:
+    """Return a usage field's count, ``0`` when absent or not a number."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+# A subagent label that says it reviews: one that starts with the word, so
+# "Review round 2" is a reviewer and "Address review findings" is not.
+_REVIEWER_WORD = re.compile(r"^\s*review(?:er)?s?\b", re.IGNORECASE)
+
+
+def _agent_role(path: Path, reviewer_names: list[re.Pattern]) -> str:
+    """Return a subagent transcript's `TOKEN_ROLES` role from the metadata beside it.
+
+    A ``<role>-<n>`` name or description is a reviewer; failing that, so is
+    a name or description that starts with the word "review". Every other
+    subagent is ``other``.
+    """
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    meta = meta if isinstance(meta, dict) else {}
+    labels = [str(meta.get(key) or "") for key in ("name", "description")]
+    if any(p.search(label) for label in labels for p in reviewer_names):
+        return "reviewers"
+    if any(_REVIEWER_WORD.search(label) for label in labels):
+        return "reviewers"
+    return "other"
+
+
+def _check_session(session: str | None) -> str | None:
+    """Return ``session`` when it is ``None``, empty or a session id; raise otherwise.
+
+    A session id is letters, digits and ``-`` (Claude Code's are UUIDs):
+    anything else is refused with ``ValueError`` before it enters the state,
+    since it is looked up by name under every project folder.
+    """
+    if session and not _SESSION_ID.fullmatch(session):
+        raise ValueError(
+            f"session_id {session!r} is not a Claude Code session id (letters, digits and '-')"
+        )
+    return session
 
 
 def _pause(state: dict, now: datetime | None) -> None:
@@ -1854,6 +2377,20 @@ def _summarise(document: pr_state.ReviewFindings, advisory_gates: bool) -> dict:
     }
 
 
+def _count_lost(state: dict, unavailable: str | None) -> tuple[str, str] | None:
+    """Return the ``budget`` stop for a lost transcript count, or ``None``.
+
+    Only when the token cap is the run's one enforceable cap: no wall
+    clock, no reported counts (``token_counts``) and not ``uncapped``.
+    """
+    budget = state["budget"]
+    if unavailable is None or budget.get("tokens") is None:
+        return None
+    if budget.get("wall-clock") is not None or budget.get("token_counts") or budget.get("uncapped"):
+        return None
+    return "budget", f"token count unavailable: {unavailable}"
+
+
 def _budget_stop(state: dict, now: datetime | None) -> tuple[str, str] | None:
     budget = state["budget"]
     if budget.get("wall-clock") is not None:
@@ -1863,7 +2400,10 @@ def _budget_stop(state: dict, now: datetime | None) -> tuple[str, str] | None:
             return "budget", f"wall clock {elapsed}s reached the {budget['wall-clock']} budget"
     if budget.get("tokens") is not None and state.get("tokens_used") is not None:
         if state["tokens_used"] >= budget["tokens"]:
-            return "budget", f"{state['tokens_used']} tokens reached the {budget['tokens']} budget"
+            return "budget", (
+                f"tokens {render_tokens(state['tokens_used'], state.get('tokens_source'))} "
+                f"reached the {budget['tokens']} budget"
+            )
     return None
 
 

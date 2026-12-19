@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import re
 import tempfile
 from datetime import UTC, datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
+from random import Random
 
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 from sdlc import guides, iterate, pr_state
@@ -170,6 +174,8 @@ def _run_states(draw):
         tokens=draw(st.sampled_from([None, 1_000, 1_000_000])),
         uncapped=True,
         token_counts=draw(st.booleans()),
+        unreadable=draw(st.sampled_from([None, [], ["s0"]])),
+        session=draw(st.none() | st.from_regex(r"[A-Za-z0-9-]{1,36}", fullmatch=True)),
         now=T0,
     )
     for _ in range(draw(st.integers(min_value=0, max_value=3))):
@@ -207,7 +213,8 @@ def test_save_should_round_trip_any_state(state):
 
     Given:
         A run state built from a gate with generated caps, push policy,
-        approved files (non-ASCII paths among them) and budget, then up to
+        approved files (non-ASCII paths among them), budget and recorded
+        session (possibly none), then up to
         three recorded rounds with generated findings and token counts, up
         to three recorded checked shas, optionally a confirm round that
         fills `to_confirm` and `outstanding`, and optionally an ending:
@@ -313,6 +320,7 @@ def test_new_state_should_record_what_the_gate_approved():
         "tokens": None,
         "uncapped": False,
         "token_counts": False,
+        "transcripts": False,
         "control-round": False,
     }
     assert state["caps"] == _caps()
@@ -493,6 +501,7 @@ def test_new_state_should_accept_a_tokens_only_budget_on_an_explicit_yes():
         "tokens": 1_000,
         "uncapped": True,
         "token_counts": False,
+        "transcripts": False,
         "control-round": False,
     }
 
@@ -5403,3 +5412,1830 @@ def test_record_round_should_say_nothing_about_noise_without_a_control_round():
     assert verdict.latent == ["A2"]
     assert verdict.noise is None
     assert state["rounds"][-1]["noise"] is None
+
+
+# ---------------------------------------------------------------------------
+# Token spend from the Claude Code transcripts
+# ---------------------------------------------------------------------------
+
+
+_SESSION = "11111111-2222-3333-4444-555555555555"
+
+
+def _at(seconds):
+    """Return a transcript timestamp ``seconds`` after T0, as Claude Code writes it."""
+    return (T0 + timedelta(seconds=seconds)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _usage(seconds, request, *, input=0, write=0, read=0, output=0):
+    """Return an assistant record carrying one request's usage."""
+    return {
+        "type": "assistant",
+        "timestamp": _at(seconds),
+        "requestId": request,
+        "message": {
+            "role": "assistant",
+            "usage": {
+                "input_tokens": input,
+                "cache_creation_input_tokens": write,
+                "cache_read_input_tokens": read,
+                "output_tokens": output,
+            },
+        },
+    }
+
+
+def _call(seconds, name="mcp__sdlc__sdlc_iterate_gate", issue=40):
+    """Return an assistant record calling ``name`` for ``issue``."""
+    return {
+        "type": "assistant",
+        "timestamp": _at(seconds),
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": name, "input": {"issue_number": issue}}],
+        },
+    }
+
+
+def _write_jsonl(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    return path
+
+
+def _main_transcript(projects, cwd, records, session=_SESSION):
+    """Write ``session``'s main transcript in the folder Claude Code keeps ``cwd`` under."""
+    return _write_jsonl(projects / iterate.project_folder(cwd.resolve()) / f"{session}.jsonl", records)
+
+
+def _subagent(main, name, records, *, meta=None, under=""):
+    """Write a subagent transcript under ``main``'s session, with its ``.meta.json``."""
+    folder = main.with_suffix("") / "subagents"
+    path = _write_jsonl((folder / under if under else folder) / f"{name}.jsonl", records)
+    if meta is not None:
+        path.with_suffix(".meta.json").write_text(json.dumps(meta))
+    return path
+
+
+def _session_state(*sessions, tokens=1_000_000):
+    state = iterate.new_state(
+        40,
+        caps=_caps(),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock="2h",
+        tokens=tokens,
+        session=sessions[0] if sessions else None,
+        now=T0,
+    )
+    for session in sessions[1:]:
+        iterate.add_session(state, session)
+    return state
+
+
+def _spend(state, projects, cwd, **kwargs):
+    return iterate.token_spend(state, projects, cwd=cwd, now=T0 + timedelta(hours=1), **kwargs)
+
+
+def _unreadable(path):
+    """Make ``path`` unreadable to its owner; skip when the suite runs as root."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    path.chmod(0)
+
+
+def test_TOKEN_WEIGHTS_should_weight_each_usage_field_as_the_issue_states():
+    """Test the weights the run's token spend is counted with.
+
+    Given:
+        The module's TOKEN_WEIGHTS.
+    When:
+        It is read.
+    Then:
+        It should weight input 1, cache write 1.25, cache read 0.05 and
+        output 5.
+    """
+    # Act & assert
+    assert iterate.TOKEN_WEIGHTS == {
+        "input_tokens": 1.0,
+        "cache_creation_input_tokens": 1.25,
+        "cache_read_input_tokens": 0.05,
+        "output_tokens": 5.0,
+    }
+
+
+def test_projects_dir_should_read_the_config_directory_from_the_environment(tmp_path):
+    """Test the transcripts are looked for under CLAUDE_CONFIG_DIR when it is set.
+
+    Given:
+        An environment naming a CLAUDE_CONFIG_DIR.
+    When:
+        projects_dir is called with it.
+    Then:
+        It should return that directory's projects folder.
+    """
+    # Act
+    projects = iterate.projects_dir({"CLAUDE_CONFIG_DIR": str(tmp_path)})
+
+    # Assert
+    assert projects == tmp_path / "projects"
+
+
+def test_projects_dir_should_default_to_the_home_claude_directory():
+    """Test the transcripts default to ~/.claude/projects.
+
+    Given:
+        An environment without CLAUDE_CONFIG_DIR.
+    When:
+        projects_dir is called with it.
+    Then:
+        It should return ~/.claude/projects.
+    """
+    # Act
+    projects = iterate.projects_dir({})
+
+    # Assert
+    assert projects == Path.home() / ".claude" / "projects"
+
+
+def test_project_folder_should_write_every_other_character_as_a_hyphen():
+    """Test the folder Claude Code keeps a directory's sessions under.
+
+    Given:
+        A directory path with slashes, dots, underscores and a space.
+    When:
+        project_folder is called with it.
+    Then:
+        It should keep letters, digits and hyphens and write the rest `-`.
+    """
+    # Act
+    folder = iterate.project_folder("/Users/a.b/my_repo x-1")
+
+    # Assert
+    assert folder == "-Users-a-b-my-repo-x-1"
+
+
+@settings(max_examples=100, deadline=None)
+@given(path=st.text(max_size=40))
+def test_project_folder_should_keep_the_length_and_only_the_safe_alphabet(path):
+    """Test the folder name is a character-for-character rewrite.
+
+    Given:
+        Any string, non-ASCII included.
+    When:
+        project_folder is called with it.
+    Then:
+        It should have the same length, hold only ASCII letters, digits and
+        `-`, and leave every safe character where it was.
+    """
+    # Act
+    folder = iterate.project_folder(path)
+
+    # Assert
+    assert len(folder) == len(path)
+    assert all(c.isascii() and (c.isalnum() or c == "-") for c in folder)
+    assert all(f == p for f, p in zip(folder, path) if p.isascii() and (p.isalnum() or p == "-"))
+
+
+def test_find_transcript_should_return_the_session_in_the_working_directorys_folder(tmp_path):
+    """Test a session started in the working directory is found in its folder.
+
+    Given:
+        A transcript of the session in the folder of the working directory,
+        and another of the same id in a different folder.
+    When:
+        find_transcript is called with that working directory.
+    Then:
+        It should return the one in the working directory's folder.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    cwd = tmp_path / "repo"
+    cwd.mkdir()
+    own = _main_transcript(projects, cwd, [])
+    _write_jsonl(projects / "-aaa-elsewhere" / f"{_SESSION}.jsonl", [])
+
+    # Act
+    found = iterate.find_transcript(projects, _SESSION, cwd)
+
+    # Assert
+    assert found == own
+
+
+def test_find_transcript_should_find_a_session_started_in_another_directory(tmp_path):
+    """Test a session whose starting directory is not the server's is found by its id.
+
+    Given:
+        A transcript of the session only in another directory's folder.
+    When:
+        find_transcript is called with a working directory it was not started in.
+    Then:
+        It should return that transcript.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    other = _write_jsonl(projects / "-Users-me-main-checkout" / f"{_SESSION}.jsonl", [])
+
+    # Act
+    found = iterate.find_transcript(projects, _SESSION, tmp_path / "worktree")
+
+    # Assert
+    assert found == other
+
+
+@pytest.mark.parametrize("session", [_SESSION, "../escape", "", "."])
+def test_find_transcript_should_return_none_without_a_transcript_of_that_id(tmp_path, session):
+    """Test a session with no transcript, or an id that is a path, finds nothing.
+
+    Given:
+        A projects directory holding one transcript, `escape.jsonl`, one
+        level above a folder, and no transcript of the session.
+    When:
+        find_transcript is called with the session id, a path, an empty id
+        or `.`.
+    Then:
+        It should return None.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _write_jsonl(projects / "escape.jsonl", [])
+    _write_jsonl(projects / "-folder" / "other.jsonl", [])
+
+    # Act
+    found = iterate.find_transcript(projects, session, tmp_path)
+
+    # Assert
+    assert found is None
+
+
+def test_find_transcript_should_not_match_a_glob(tmp_path):
+    """Test a glob id finds no other session's transcript.
+
+    Given:
+        A transcript of another session in another project folder.
+    When:
+        find_transcript is called with "*".
+    Then:
+        It should return None.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _write_jsonl(projects / "-elsewhere" / f"{_SESSION}.jsonl", [])
+
+    # Act & assert
+    assert iterate.find_transcript(projects, "*", tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "environ, expected",
+    [({"CLAUDE_CODE_SESSION_ID": _SESSION}, _SESSION), ({"CLAUDE_CODE_SESSION_ID": "*"}, None), ({}, None)],
+)
+def test_current_session_should_read_only_a_session_id_from_the_environment(environ, expected):
+    """Test the server's own session is read and validated in one place.
+
+    Given:
+        An environment naming a session id, a glob, or nothing.
+    When:
+        current_session is called with it.
+    Then:
+        It should return the session id, and None otherwise.
+    """
+    # Act & assert
+    assert iterate.current_session(environ) == expected
+
+
+@pytest.mark.parametrize(
+    ("session", "expected"), [(None, ["s1"]), ("", ["s1"]), ("s1", ["s1"]), ("s2", ["s1", "s2"])]
+)
+def test_sessions_with_should_append_a_new_session_once(session, expected):
+    """Test the sessions a run would record after a call from ``session``.
+
+    Given:
+        The session list [s1].
+    When:
+        sessions_with is called with None, an empty id, s1 again or s2.
+    Then:
+        It should append only s2, and leave its input unchanged.
+    """
+    # Arrange
+    sessions = ["s1"]
+
+    # Act
+    result = iterate.sessions_with(sessions, session)
+
+    # Assert
+    assert result == expected
+    assert sessions == ["s1"]
+
+
+@pytest.mark.parametrize("session", ["*", "../x"])
+def test_sessions_with_should_refuse_an_id_that_is_not_a_session_id(session):
+    """Test a non-id is refused before it can enter a run's sessions.
+
+    Given:
+        An id holding a glob metacharacter or a path.
+    When:
+        sessions_with is called with it.
+    Then:
+        It should raise ValueError.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="not a Claude Code session id"):
+        iterate.sessions_with([], session)
+
+
+_SESSION_IDS = st.from_regex(r"[A-Za-z0-9-]{1,12}", fullmatch=True)
+
+
+@settings(max_examples=200, deadline=None)
+@given(session=st.one_of(st.text(max_size=20), _SESSION_IDS))
+def test_sessions_with_should_refuse_exactly_the_ids_that_are_not_session_ids(session):
+    """Test the session-id rule over any string.
+
+    Given:
+        Any string, valid session ids included, and the session list [s1].
+    When:
+        sessions_with is called with it.
+    Then:
+        It should raise ValueError exactly when the string is non-empty and
+        not letters, digits and hyphens, and leave its input unchanged.
+    """
+    # Arrange
+    sessions = ["s1"]
+    invalid = bool(session) and re.fullmatch(r"[A-Za-z0-9-]+", session) is None
+
+    # Act
+    try:
+        iterate.sessions_with(sessions, session)
+        refused = False
+    except ValueError:
+        refused = True
+
+    # Assert
+    assert refused is invalid
+    assert sessions == ["s1"]
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    sessions=st.lists(_SESSION_IDS, unique=True, max_size=6),
+    session=st.one_of(st.none(), st.just(""), _SESSION_IDS),
+)
+def test_sessions_with_should_append_an_accepted_id_at_most_once(sessions, session):
+    """Test the list rules sessions_with keeps for any accepted id.
+
+    Given:
+        Any duplicate-free list of session ids, and None, an empty id or a
+        session id that may already be in the list.
+    When:
+        sessions_with is called, then called again on its result.
+    Then:
+        The result should keep the input as a prefix, add at most the id,
+        hold no duplicates, contain the id when one was given, leave the
+        input unchanged, and be returned unchanged by the second call.
+    """
+    # Arrange
+    before = list(sessions)
+
+    # Act
+    result = iterate.sessions_with(sessions, session)
+    again = iterate.sessions_with(result, session)
+
+    # Assert
+    assert result[: len(before)] == before
+    assert len(result) - len(before) in (0, 1)
+    assert len(set(result)) == len(result)
+    assert (session in result) is bool(session)
+    assert sessions == before
+    assert again == result
+
+
+@pytest.mark.parametrize("session", ["*", "s?", "[0-9]*", "../s1", "a b"])
+def test_add_session_should_refuse_an_id_that_is_not_a_session_id(session):
+    """Test an id that could name another session's transcript never enters the state.
+
+    Given:
+        A run gated in session s1.
+    When:
+        add_session is called with an id holding a glob metacharacter, a
+        path or a space.
+    Then:
+        It should raise ValueError and record nothing.
+    """
+    # Arrange
+    state = _session_state("s1")
+
+    # Act & assert
+    with pytest.raises(ValueError, match="is not a Claude Code session id"):
+        iterate.add_session(state, session)
+    assert state["sessions"] == ["s1"]
+
+
+def test_add_session_should_record_each_session_once():
+    """Test the run's sessions are a list with no repeats.
+
+    Given:
+        A run gated in session s1.
+    When:
+        add_session is called with s2, s1 again, None and an empty id.
+    Then:
+        It should add s2 only, returning True for it and False otherwise.
+    """
+    # Arrange
+    state = _session_state("s1")
+
+    # Act
+    added = [iterate.add_session(state, s) for s in ("s2", "s1", None, "")]
+
+    # Assert
+    assert added == [True, False, False, False]
+    assert state["sessions"] == ["s1", "s2"]
+
+
+def test_TokenSpend_should_be_immutable():
+    """Test a counted spend cannot be changed after the count.
+
+    Given:
+        A TokenSpend.
+    When:
+        Its weighted total is assigned.
+    Then:
+        It should raise FrozenInstanceError.
+    """
+    # Arrange
+    spend = iterate.TokenSpend(weighted=1, raw={}, turns=1, rebuilds=0, by_role={})
+
+    # Act & assert
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        spend.weighted = 2
+
+
+def test_unreadable_transcripts_should_be_empty_without_a_session(tmp_path):
+    """Test no recorded session leaves nothing to name as unreadable.
+
+    Given:
+        No session.
+    When:
+        unreadable_transcripts is called.
+    Then:
+        It should return an empty list.
+    """
+    # Act & assert
+    assert iterate.unreadable_transcripts([], tmp_path / "projects", tmp_path) == []
+
+
+def test_unreadable_transcripts_should_be_empty_when_every_session_has_a_transcript(tmp_path):
+    """Test every recorded session's transcript readable names none.
+
+    Given:
+        Two sessions, each with a main transcript.
+    When:
+        unreadable_transcripts is called with both.
+    Then:
+        It should return an empty list.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [], session="s1")
+    _main_transcript(projects, tmp_path, [], session="s2")
+
+    # Act & assert
+    assert iterate.unreadable_transcripts(["s1", "s2"], projects, tmp_path) == []
+
+
+def test_unreadable_transcripts_should_name_a_session_with_no_transcript(tmp_path):
+    """Test a session without a transcript is named.
+
+    Given:
+        Two sessions, only the first with a transcript.
+    When:
+        unreadable_transcripts is called with both.
+    Then:
+        It should return the second.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [], session="s1")
+
+    # Act & assert
+    assert iterate.unreadable_transcripts(["s1", "s2"], projects, tmp_path) == ["s2"]
+
+
+def test_unreadable_transcripts_should_name_a_transcript_that_cannot_be_read(tmp_path):
+    """Test a transcript that exists but cannot be read is named.
+
+    Given:
+        A session whose transcript has no read permission.
+    When:
+        unreadable_transcripts is called.
+    Then:
+        It should return that session.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _unreadable(_main_transcript(projects, tmp_path, []))
+
+    # Act & assert
+    assert iterate.unreadable_transcripts([_SESSION], projects, tmp_path) == [_SESSION]
+
+
+def test_active_intervals_should_skip_the_time_the_run_was_escalated():
+    """Test the run's windows are its running spans.
+
+    Given:
+        A run gated at T0, escalated at 60s, resumed at 1h and finished
+        30s later.
+    When:
+        active_intervals is read a day later.
+    Then:
+        It should return the two running spans and nothing after the finish.
+    """
+    # Arrange
+    state = iterate.escalate(_state(), reason="x", resume_step="y", now=T0 + timedelta(seconds=60))
+    state = iterate.resume(state, now=T0 + timedelta(hours=1))
+    state = iterate.finish(state, condition="clean", now=T0 + timedelta(hours=1, seconds=30))
+
+    # Act
+    windows = iterate.active_intervals(state, T0 + timedelta(days=1))
+
+    # Assert
+    assert windows == [
+        (T0, T0 + timedelta(seconds=60)),
+        (T0 + timedelta(hours=1), T0 + timedelta(hours=1, seconds=30)),
+    ]
+
+
+def test_active_intervals_should_close_an_interrupted_window_at_its_last_entry():
+    """Test a session that ended without an escalation is charged up to its last entry.
+
+    Given:
+        A run gated at T0 whose last entry is an amendment at 60s, resumed
+        five hours later.
+    When:
+        active_intervals is read 30s after the resume.
+    Then:
+        It should return [T0, 60s] and [resume, resume + 30s].
+    """
+    # Arrange
+    state = iterate.amend_gate(_state(), push="each-round", now=T0 + timedelta(seconds=60))
+    resumed = T0 + timedelta(hours=5)
+    state = iterate.resume(state, now=resumed)
+
+    # Act
+    windows = iterate.active_intervals(state, resumed + timedelta(seconds=30))
+
+    # Assert
+    assert windows == [(T0, T0 + timedelta(seconds=60)), (resumed, resumed + timedelta(seconds=30))]
+
+
+_WINDOW_EVENTS = st.lists(
+    st.tuples(st.sampled_from(["escalate", "resume", "amend", "finish"]), st.integers(1, 10_000)),
+    max_size=10,
+)
+
+
+@settings(max_examples=100, deadline=None)
+@given(events=_WINDOW_EVENTS)
+def test_active_intervals_should_total_what_elapsed_seconds_charges(events):
+    """Test the token count's windows are the wall clock's running time.
+
+    Given:
+        Any sequence of escalations, resumes (of an escalated or an
+        interrupted run) and gate amendments, each after some delay, ended
+        by a finish or not.
+    When:
+        They are applied in order and both clocks are read after a final delay.
+    Then:
+        The windows should be ordered, disjoint, and their total should
+        equal elapsed_seconds.
+    """
+    # Arrange
+    state, moment = _state(), T0
+    for event, delay in events:
+        moment += timedelta(seconds=delay)
+        if event == "escalate" and state["status"] == "running":
+            state = iterate.escalate(state, reason="x", resume_step="y", now=moment)
+        elif event == "resume":
+            state = iterate.resume(state, now=moment)
+        elif event == "amend":
+            state = iterate.amend_gate(state, push="never", now=moment)
+        elif event == "finish":
+            state = iterate.finish(state, condition="clean", now=moment)
+            break
+    final = moment + timedelta(seconds=7)
+
+    # Act
+    windows = iterate.active_intervals(state, final)
+
+    # Assert
+    assert all(start <= end for start, end in windows)
+    assert all(a[1] <= b[0] for a, b in zip(windows, windows[1:]))
+    total = sum((end - start).total_seconds() for start, end in windows)
+    assert total == iterate.elapsed_seconds(state, final)
+
+
+@pytest.mark.parametrize("name", ["sdlc_iterate", "mcp__sdlc__sdlc_iterate_gate", "sdlc_iterate_round"])
+def test_token_spend_should_count_from_the_first_call_to_one_of_the_runs_tools(tmp_path, name):
+    """Test a session's count starts at its first call to the run's tools.
+
+    Given:
+        A transcript that calls another tool, spends, calls a run tool for
+        another issue and spends, then calls `name` for issue 40 at 30s
+        and spends, and calls it again at 50s and spends.
+    When:
+        token_spend is called for the issue 40 run.
+    Then:
+        It should count only the usage after the 30s call, the bare or
+        MCP-prefixed name alike.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(
+        projects,
+        tmp_path,
+        [
+            _call(5, name="Bash"),
+            _usage(7, "before", input=1_000),
+            _call(10, name=name, issue=41),
+            _usage(20, "other-run", input=100),
+            _call(30, name=name),
+            _usage(40, "r1", input=7),
+            _call(50, name=name),
+            _usage(60, "r2", input=3),
+        ],
+    )
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert (spend.turns, spend.weighted) == (2, 10)
+
+
+def test_token_spend_should_not_start_the_count_at_a_tool_result_or_user_record_naming_the_run(tmp_path):
+    """Test only an assistant's tool call starts a session's count.
+
+    Given:
+        A transcript that spends at 2s, then holds a user record and a tool
+        result that both carry an sdlc_iterate call for issue 40, spends at
+        10s, makes no assistant call to the run's tools, and ends with an
+        unparseable line.
+    When:
+        token_spend is called.
+    Then:
+        It should count both usages over the windows alone.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    user = dict(_call(5), type="user")
+    result = {
+        "type": "user",
+        "timestamp": _at(6),
+        "message": {"content": [{"type": "tool_result", "content": "sdlc_iterate_gate issue_number 40"}]},
+    }
+    path = _main_transcript(
+        projects, tmp_path, [_usage(2, "r1", input=1_000), user, result, _usage(10, "r2", input=7)]
+    )
+    with path.open("a") as handle:
+        handle.write("{not json\n")
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert (spend.turns, spend.weighted) == (2, 1_007)
+
+
+def test_token_spend_should_raise_when_the_main_transcript_is_not_utf8(tmp_path):
+    """Test a transcript that cannot be decoded is unavailable, not a transcript with no mention.
+
+    Given:
+        A recorded session whose main transcript is not valid UTF-8.
+    When:
+        token_spend is called.
+    Then:
+        It should raise TranscriptsUnavailable.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, []).write_bytes(b"\xff\xfe\x00")
+
+    # Act & assert
+    with pytest.raises(iterate.TranscriptsUnavailable, match="cannot be read"):
+        _spend(_session_state(_SESSION), projects, tmp_path)
+
+
+def test_token_spend_should_count_only_the_last_usage_record_of_each_request(tmp_path):
+    """Test a streamed request's several usage records are counted once.
+
+    Given:
+        A session whose transcript writes request r1 three times with
+        growing output, then request r2.
+    When:
+        token_spend is called over a window covering them.
+    Then:
+        It should count two turns, r1 by its last record only.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(
+        projects,
+        tmp_path,
+        [
+            _call(0),
+            _usage(1, "r1", input=10, output=1),
+            _usage(2, "r1", input=10, output=5),
+            _usage(3, "r1", input=10, output=20),
+            _usage(4, "r2", input=4, read=200),
+        ],
+    )
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert spend.turns == 2
+    assert spend.raw == {
+        "input_tokens": 14,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 200,
+        "output_tokens": 20,
+    }
+    assert spend.weighted == round(14 + 200 * 0.05 + 20 * 5)
+
+
+def test_token_spend_should_count_a_rebuild_only_after_the_first_turn(tmp_path):
+    """Test a rebuild is a later turn whose cache write is over half its context.
+
+    Given:
+        A session whose first turn writes its whole context, a turn reading
+        the cache, a turn writing exactly half its context, and one writing
+        more than half.
+    When:
+        token_spend is called.
+    Then:
+        It should count one rebuild: the first turn and the half are not.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(
+        projects,
+        tmp_path,
+        [
+            _call(0),
+            _usage(1, "r1", write=1_000),
+            _usage(2, "r2", read=1_000, input=10),
+            _usage(3, "r3", read=500, write=500),
+            _usage(4, "r4", read=100, write=900),
+        ],
+    )
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert (spend.turns, spend.rebuilds) == (4, 1)
+
+
+def test_token_spend_should_exclude_usage_outside_the_windows_or_before_the_mention(tmp_path):
+    """Test only usage inside the run's windows and from the mention on counts.
+
+    Given:
+        A run escalated at 60s and resumed at 120s, whose session calls the
+        run's gate at 10s and spends at 5s, 20s, 70s and 130s.
+    When:
+        token_spend is called at 180s.
+    Then:
+        It should count the 20s and 130s requests only.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(
+        projects,
+        tmp_path,
+        [
+            _usage(5, "a", input=1),
+            _call(10),
+            _usage(20, "b", input=10),
+            _usage(70, "c", input=100),
+            _usage(130, "d", input=1_000),
+        ],
+    )
+    state = iterate.escalate(_session_state(_SESSION), reason="x", resume_step="y", now=T0 + timedelta(seconds=60))
+    state = iterate.resume(state, now=T0 + timedelta(seconds=120))
+
+    # Act
+    spend = iterate.token_spend(state, projects, cwd=tmp_path, now=T0 + timedelta(seconds=180))
+
+    # Assert
+    assert (spend.turns, spend.raw["input_tokens"]) == (2, 1_010)
+
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    events=st.lists(st.integers(1, 3_500), unique=True, max_size=6).map(sorted),
+    finished=st.booleans(),
+    mention=st.integers(0, 4_000),
+    records=st.lists(st.tuples(st.integers(0, 4_000), st.integers(0, 5_000)), max_size=12),
+)
+def test_token_spend_should_count_exactly_the_usage_inside_the_windows_from_the_mention(
+    events, finished, mention, records
+):
+    """Test the window and first-mention filter over any run history.
+
+    Given:
+        A run gated at 0s whose history alternates escalations and resumes
+        at any increasing times, possibly finished while running, a first
+        call to the run's tools at any time, and usage records of any
+        input count at any times, before, inside, between or after the
+        windows, the last open window ending at the one-hour count.
+    When:
+        token_spend is called.
+    Then:
+        turns and raw should total exactly the records at or after the
+        mention that fall inside a window, boundaries included.
+    """
+    # Arrange
+    state = _session_state(_SESSION)
+    starts, ends = [0], []
+    for index, second in enumerate(events):
+        at = T0 + timedelta(seconds=second)
+        if index % 2 == 0:
+            state = iterate.escalate(state, reason="x", resume_step="y", now=at)
+            ends.append(second)
+        else:
+            state = iterate.resume(state, now=at)
+            starts.append(second)
+    if len(starts) > len(ends) and finished:
+        end = (events[-1] if events else 0) + 1
+        state = iterate.finish(state, condition="clean", now=T0 + timedelta(seconds=end))
+        ends.append(end)
+    if len(starts) > len(ends):
+        ends.append(3_600)
+    windows = list(zip(starts, ends, strict=True))
+    kept = [n for t, n in records if t >= mention and any(start <= t <= end for start, end in windows)]
+    usage = [_usage(t, f"r{index}", input=n) for index, (t, n) in enumerate(records)]
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        projects = cwd / "projects"
+        _main_transcript(projects, cwd, [_call(mention), *usage])
+
+        # Act
+        spend = _spend(state, projects, cwd)
+
+    # Assert
+    assert spend.turns == len(kept)
+    assert spend.raw == {**dict.fromkeys(iterate.TOKEN_WEIGHTS, 0), "input_tokens": sum(kept)}
+
+def _role_transcripts(projects, cwd):
+    """Write a session with two main turns, two reviewers, a workflow subagent and an implementer."""
+    main = _main_transcript(
+        projects, cwd, [_call(1), _usage(2, "m1", input=100, output=10), _usage(3, "m2", write=1_000, read=100)]
+    )
+    _subagent(main, "agent-a", [_usage(4, "a1", input=200)], meta={"description": "Review round 2, phase 1"})
+    _subagent(main, "agent-b", [_usage(5, "b1", read=2_000)], meta={"name": "python-2", "description": "phase 1"})
+    _subagent(main, "agent-c", [_usage(6, "c1", output=3)], under="workflows/run-1")
+    _subagent(main, "agent-d", [_usage(7, "d1", input=40)], meta={"description": "Implement the fix"})
+
+
+def test_token_spend_should_split_the_session_and_its_subagents_by_role(tmp_path):
+    """Test each transcript's weighted spend is charged to its role.
+
+    Given:
+        A recorded session whose main transcript has two turns, a reviewer
+        subagent named by its description, one named `python-2` for a known
+        role, a workflow subagent one level deeper with no metadata, and an
+        implementer subagent.
+    When:
+        token_spend is called with the role `python`.
+    Then:
+        It should split the weighted usage into main, reviewers and other,
+        and total them.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _role_transcripts(projects, tmp_path)
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path, roles=["python", "general-purpose"])
+
+    # Assert
+    assert spend.by_role == {"main": 100 + 50 + 1_250 + 5, "reviewers": 200 + 100, "other": 15 + 40}
+    assert spend.weighted == 1_760
+
+
+def test_token_spend_should_total_the_session_and_its_subagents_raw_turns_and_rebuilds(tmp_path):
+    """Test the run's unweighted totals span every transcript.
+
+    Given:
+        A recorded session whose main transcript has two turns (the second
+        a rebuild) and four subagents, one a level deeper.
+    When:
+        token_spend is called.
+    Then:
+        It should sum the raw fields and the turns, and count the rebuild.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _role_transcripts(projects, tmp_path)
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path, roles=["python", "general-purpose"])
+
+    # Assert
+    assert spend.raw == {
+        "input_tokens": 340,
+        "cache_creation_input_tokens": 1_000,
+        "cache_read_input_tokens": 2_100,
+        "output_tokens": 13,
+    }
+    assert (spend.turns, spend.rebuilds) == (6, 1)
+
+
+def test_token_spend_should_count_a_subagent_that_only_mentions_review_as_other(tmp_path):
+    """Test a remediation subagent is not counted as a reviewer.
+
+    Given:
+        A session with a subagent described "Address review findings" and
+        one described "Review round 2".
+    When:
+        token_spend is called.
+    Then:
+        It should count the first as other and the second as a reviewer.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_call(1)])
+    _subagent(main, "agent-a", [_usage(2, "a1", input=100)], meta={"description": "Address review findings"})
+    _subagent(main, "agent-b", [_usage(3, "b1", input=10)], meta={"description": "Review round 2"})
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert spend.by_role == {"main": 0, "reviewers": 10, "other": 100}
+
+
+def test_token_spend_should_make_the_roles_add_up_to_the_weighted_total(tmp_path):
+    """Test each role is rounded once and the total is their sum.
+
+    Given:
+        A main transcript, a reviewer and another subagent, each spending
+        12 cache-read tokens (0.6 weighted), which round up per role but
+        to 2 over their exact sum of 1.8.
+    When:
+        token_spend is called.
+    Then:
+        Each role should be 1 and the weighted total their sum, 3.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_call(1), _usage(2, "m1", read=12)])
+    _subagent(main, "agent-a", [_usage(3, "a1", read=12)], meta={"name": "python-1"})
+    _subagent(main, "agent-b", [_usage(4, "b1", read=12)], meta={"description": "Implement"})
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path, roles=["python"])
+
+    # Assert
+    assert spend.by_role == {"main": 1, "reviewers": 1, "other": 1}
+    assert spend.weighted == sum(spend.by_role.values()) == 3
+
+
+def test_token_spend_should_count_duplicate_usage_records_of_a_request_once(tmp_path):
+    """Test a request streamed in several records costs its last record.
+
+    Given:
+        A session whose transcript writes request r1 twice, with 10 then
+        30 output tokens.
+    When:
+        token_spend is called.
+    Then:
+        It should count one turn of 30 output tokens.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_call(1), _usage(2, "r1", output=10), _usage(3, "r1", output=30)])
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert (spend.turns, spend.raw["output_tokens"], spend.weighted) == (1, 30, 150)
+
+
+def test_token_spend_should_count_only_from_a_late_sessions_first_mention_of_the_run(tmp_path):
+    """Test a session that started on other work is not charged for it.
+
+    Given:
+        A session that spends at 10s on other work, then calls the run's
+        gate at 100s and spends at 110s, and a subagent that spent at 50s
+        and at 120s.
+    When:
+        token_spend is called.
+    Then:
+        It should count only the 110s and 120s usage.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(
+        projects, tmp_path, [_usage(10, "early", input=1_000), _call(100), _usage(110, "late", input=7)]
+    )
+    _subagent(main, "agent-a", [_usage(50, "a1", input=500), _usage(120, "a2", input=3)], meta={})
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert spend.raw["input_tokens"] == 10
+    assert spend.by_role == {"main": 7, "reviewers": 0, "other": 3}
+
+
+def test_token_spend_should_count_a_session_that_never_names_the_run_over_the_windows(tmp_path):
+    """Test a recorded session with no call to the run's tools is not counted as zero.
+
+    Given:
+        A recorded session whose transcript spends but never calls one of
+        the run's tools.
+    When:
+        token_spend is called.
+    Then:
+        It should count its usage inside the run's windows.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_usage(10, "r1", input=25)])
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert spend.weighted == 25
+
+
+def test_token_spend_should_exclude_the_time_the_run_was_stopped(tmp_path):
+    """Test a paused interval is not charged.
+
+    Given:
+        A run escalated at 60s and resumed at 1h, whose session spends at
+        30s, at 30 minutes (while stopped) and at 1h + 10s.
+    When:
+        token_spend is called after the resume.
+    Then:
+        It should count the 30s and 1h + 10s usage only.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(
+        projects,
+        tmp_path,
+        [_call(1), _usage(30, "a", input=1), _usage(1_800, "b", input=100), _usage(3_610, "c", input=10)],
+    )
+    state = iterate.escalate(_session_state(_SESSION), reason="x", resume_step="y", now=T0 + timedelta(seconds=60))
+    state = iterate.resume(state, now=T0 + timedelta(hours=1))
+
+    # Act
+    spend = iterate.token_spend(state, projects, cwd=tmp_path, now=T0 + timedelta(hours=2))
+
+    # Assert
+    assert (spend.turns, spend.weighted) == (2, 11)
+
+
+def test_token_spend_should_sum_every_session_that_drove_the_run(tmp_path):
+    """Test a resumed run spanning two sessions counts both.
+
+    Given:
+        Two recorded sessions, the second started in another directory.
+    When:
+        token_spend is called.
+    Then:
+        It should total both sessions' main transcripts.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_call(1), _usage(2, "a", input=5)], session="s1")
+    _write_jsonl(projects / "-elsewhere" / "s2.jsonl", [_call(3), _usage(4, "b", input=7)])
+
+    # Act
+    spend = _spend(_session_state("s1", "s2"), projects, tmp_path)
+
+    # Assert
+    assert (spend.weighted, spend.by_role["main"], spend.turns) == (12, 12, 2)
+
+
+def test_token_spend_should_count_a_request_two_transcripts_hold_once(tmp_path):
+    """Test a request replayed in another session's transcript is not charged twice.
+
+    Given:
+        Two recorded sessions whose main transcripts both hold request a at
+        the same time, the second also holding b and holding c, which the
+        first session's subagent holds too.
+    When:
+        token_spend is called.
+    Then:
+        It should count a, b and c once each, c as the main thread's.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_call(1), _usage(2, "a", input=5)], session="s1")
+    _subagent(main, "agent-a", [_usage(3, "c", input=11)], meta={})
+    _main_transcript(
+        projects,
+        tmp_path,
+        [_call(1), _usage(2, "a", input=5), _usage(3, "c", input=11), _usage(4, "b", input=7)],
+        session="s2",
+    )
+
+    # Act
+    spend = _spend(_session_state("s1", "s2"), projects, tmp_path)
+
+    # Assert
+    assert (spend.turns, spend.weighted) == (3, 23)
+    assert spend.by_role == {"main": 23, "reviewers": 0, "other": 0}
+
+
+def test_token_spend_should_count_a_record_with_no_request_id_as_its_own_turn(tmp_path):
+    """Test usage records without a request id are not collapsed together.
+
+    Given:
+        A session whose transcript holds two usage records with no
+        requestId and no uuid, and one record of request r1.
+    When:
+        token_spend is called.
+    Then:
+        It should count three turns and every record's usage.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    bare = [_usage(2, None, input=10), _usage(3, None, input=20)]
+    for record in bare:
+        del record["requestId"]
+    _main_transcript(projects, tmp_path, [_call(1), *bare, _usage(4, "r1", input=5)])
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert (spend.turns, spend.raw["input_tokens"]) == (3, 35)
+
+
+def test_token_spend_should_ignore_a_usage_record_with_no_timestamp(tmp_path):
+    """Test a usage record that cannot be placed in a window is not counted.
+
+    Given:
+        A session whose transcript holds a usage record with no timestamp
+        and one with a timestamp inside the window.
+    When:
+        token_spend is called.
+    Then:
+        It should count only the timestamped record.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    undated = _usage(2, "r1", input=1_000)
+    del undated["timestamp"]
+    _main_transcript(projects, tmp_path, [_call(1), undated, _usage(3, "r2", input=7)])
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert (spend.turns, spend.raw["input_tokens"]) == (1, 7)
+
+
+@pytest.mark.parametrize("value", [None, "500", True, -500, 2.5])
+def test_token_spend_should_count_a_usage_field_that_is_not_a_positive_integer_as_zero(tmp_path, value):
+    """Test a malformed usage count adds nothing.
+
+    Given:
+        A session whose one usage record holds null, a string, true, a
+        negative or a float as its input tokens, and 4 output tokens.
+    When:
+        token_spend is called.
+    Then:
+        It should count the input as 0 and the output as 4.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    record = _usage(2, "r1", output=4)
+    record["message"]["usage"]["input_tokens"] = value
+    _main_transcript(projects, tmp_path, [_call(1), record])
+
+    # Act
+    spend = _spend(_session_state(_SESSION), projects, tmp_path)
+
+    # Assert
+    assert spend.raw["input_tokens"] == 0
+    assert (spend.turns, spend.weighted) == (1, 20)
+
+
+_COUNTS = st.tuples(*[st.integers(0, 5_000)] * 4)
+
+# One request: its final usage, the transcript that owns it, the earlier
+# (streamed) records written before its last, and whether the main transcript
+# also holds it, as a resumed session's replayed history does.
+_REQUESTS = st.lists(
+    st.tuples(
+        _COUNTS,
+        st.sampled_from(["main", "reviewers", "other"]),
+        st.lists(_COUNTS, max_size=2),
+        st.booleans(),
+    ),
+    max_size=12,
+)
+
+
+def _request_records(requests, owner, order):
+    """Return ``owner``'s usage records, interleaved by ``order``, each request's last record last."""
+    queues = {}
+    for index, (final, role, earlier, replayed) in enumerate(requests):
+        if role == owner or (owner == "main" and replayed):
+            queues[index] = [*earlier, final]
+    records = []
+    for second, index in enumerate((index for index in order if index in queues), start=2):
+        input_, write, read, output = queues[index].pop(0)
+        records.append(_usage(second, f"r{index}", input=input_, write=write, read=read, output=output))
+    return records
+
+
+@settings(max_examples=60, deadline=None)
+@given(requests=_REQUESTS, random=st.randoms(use_true_random=False))
+@example(
+    requests=[
+        ((0, 0, 0, 0), "main", [], False),
+        ((0, 0, 0, 0), "main", [], False),
+        ((0, 4, 182, 240), "main", [], False),
+        ((0, 2309, 3781, 0), "main", [], False),
+        ((0, 0, 182, 0), "main", [], False),
+    ],
+    random=Random(0),
+)
+def test_token_spend_should_count_each_request_once_by_its_last_record_and_sum_the_roles(requests, random):
+    """Test the count's invariants over any requests split between transcripts.
+
+    Given:
+        Any list of requests, each with non-negative counts over the four
+        usage fields, owned by the main transcript, a reviewer or another
+        subagent, written one to three times with its final usage last,
+        interleaved with the others, and possibly replayed in the main
+        transcript, all inside one window after the run's first call.
+    When:
+        token_spend is called.
+    Then:
+        The roles should sum to the weighted total; each role should be
+        within half a token of its exact weighted spend, a request held by
+        the main transcript counting as main; raw should be the per-field
+        sum of each request's last record; and turns the number of
+        requests.
+    """
+    # Arrange
+    order = [index for index, (_, _, earlier, _) in enumerate(requests) for _ in range(len(earlier) + 1)]
+    random.shuffle(order)
+    exact = dict.fromkeys(iterate.TOKEN_ROLES, Fraction(0))
+    raw = dict.fromkeys(iterate.TOKEN_WEIGHTS, 0)
+    for final, role, _, replayed in requests:
+        charged = "main" if replayed else role
+        for key, n in zip(iterate.TOKEN_WEIGHTS, final):
+            exact[charged] += n * Fraction(str(iterate.TOKEN_WEIGHTS[key]))
+            raw[key] += n
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        projects = cwd / "projects"
+        main = _main_transcript(projects, cwd, [_call(0), *_request_records(requests, "main", order)])
+        _subagent(main, "agent-a", _request_records(requests, "reviewers", order), meta={"name": "python-1"})
+        _subagent(main, "agent-b", _request_records(requests, "other", order), meta={"description": "Implement"})
+
+        # Act
+        spend = _spend(_session_state(_SESSION), projects, cwd, roles=["python"])
+
+    # Assert
+    assert sum(spend.by_role.values()) == spend.weighted
+    assert spend.by_role.keys() == exact.keys()
+    assert all(abs(spend.by_role[role] - exact[role]) <= Fraction(1, 2) for role in exact)
+    assert abs(spend.weighted - sum(exact.values())) <= Fraction(len(exact), 2)
+    assert spend.raw == raw
+    assert spend.turns == len(requests)
+
+
+def test_token_spend_should_raise_when_no_session_is_recorded(tmp_path):
+    """Test a run with no recorded session cannot be counted, rather than counting zero.
+
+    Given:
+        A run gated without a session.
+    When:
+        token_spend is called.
+    Then:
+        It should raise TranscriptsUnavailable.
+    """
+    # Act & assert
+    with pytest.raises(iterate.TranscriptsUnavailable, match="no Claude Code session"):
+        _spend(_session_state(), tmp_path / "projects", tmp_path)
+
+
+def test_token_spend_should_raise_when_a_sessions_transcript_is_missing(tmp_path):
+    """Test a recorded session with no transcript makes the count unavailable.
+
+    Given:
+        Two recorded sessions, only the first with a transcript.
+    When:
+        token_spend is called.
+    Then:
+        It should raise TranscriptsUnavailable naming the missing session,
+        not count the first alone.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_usage(2, "a", input=5)], session="s1")
+
+    # Act & assert
+    with pytest.raises(iterate.TranscriptsUnavailable, match="no transcript of session s2"):
+        _spend(_session_state("s1", "s2"), projects, tmp_path)
+
+
+def test_token_spend_should_raise_when_the_main_transcript_cannot_be_read(tmp_path):
+    """Test an unreadable main transcript makes the count unavailable.
+
+    Given:
+        A recorded session whose transcript has no read permission.
+    When:
+        token_spend is called.
+    Then:
+        It should raise TranscriptsUnavailable.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _unreadable(_main_transcript(projects, tmp_path, [_usage(2, "a", input=5)]))
+
+    # Act & assert
+    with pytest.raises(iterate.TranscriptsUnavailable, match="cannot be read"):
+        _spend(_session_state(_SESSION), projects, tmp_path)
+
+
+def test_token_spend_should_raise_when_a_subagent_transcript_cannot_be_read(tmp_path):
+    """Test an unreadable subagent transcript makes the whole count unavailable.
+
+    Given:
+        A readable main transcript and a subagent transcript that is not
+        valid UTF-8.
+    When:
+        token_spend is called.
+    Then:
+        It should raise TranscriptsUnavailable rather than count the main
+        transcript alone.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_call(1), _usage(2, "a", input=5)])
+    _subagent(main, "agent-a", []).write_bytes(b"\xff\xfe\x00")
+
+    # Act & assert
+    with pytest.raises(iterate.TranscriptsUnavailable, match="agent-a.jsonl cannot be read"):
+        _spend(_session_state(_SESSION), projects, tmp_path)
+
+
+def test_new_state_should_refuse_a_session_that_is_not_a_session_id():
+    """Test the gate refuses a glob as its session.
+
+    Given:
+        A session id of "*".
+    When:
+        new_state is called with it.
+    Then:
+        It should raise ValueError.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="is not a Claude Code session id"):
+        _session_state("*")
+
+
+def test_new_state_should_record_the_session_and_whether_its_transcript_is_readable():
+    """Test the gate records the session driving the run.
+
+    Given:
+        A gate in session s1 whose transcript is readable.
+    When:
+        new_state is called.
+    Then:
+        It should record s1 in sessions and transcripts in the budget.
+    """
+    # Act
+    state = iterate.new_state(
+        40,
+        caps=_caps(),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock="2h",
+        tokens=None,
+        unreadable=[],
+        session="s1",
+        now=T0,
+    )
+
+    # Assert
+    assert state["sessions"] == ["s1"]
+    assert state["budget"]["transcripts"] is True
+    assert state["tokens_source"] is None
+
+
+def test_new_state_should_accept_a_tokens_only_budget_when_transcripts_are_readable():
+    """Test a token cap is enforceable from readable transcripts.
+
+    Given:
+        A budget whose only cap is tokens, no token counts and no explicit
+        yes, and session s1's transcript readable.
+    When:
+        new_state is called.
+    Then:
+        It should record the run as capped.
+    """
+    # Act
+    state = iterate.new_state(
+        40,
+        caps=_caps(),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock=None,
+        tokens=1_000,
+        unreadable=[],
+        session="s1",
+        now=T0,
+    )
+
+    # Assert
+    assert state["budget"]["uncapped"] is False
+
+
+@pytest.mark.parametrize("unreadable", [["s1"], None])
+def test_new_state_should_refuse_a_tokens_only_budget_when_transcripts_are_unreadable_or_not_looked_for(unreadable):
+    """Test a token cap with no transcript to count from is refused.
+
+    Given:
+        A budget whose only cap is tokens, no token counts and no explicit
+        yes, and session s1's transcript unreadable or not looked for.
+    When:
+        new_state is called.
+    Then:
+        It should raise ValueError.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="no readable session transcript"):
+        iterate.new_state(
+            40,
+            caps=_caps(),
+            approved_files=["src/**"],
+            push="never",
+            wall_clock=None,
+            tokens=1_000,
+            unreadable=unreadable,
+            session="s1",
+            now=T0,
+        )
+
+
+def test_new_state_should_name_the_unreadable_sessions_when_it_refuses_a_tokens_only_budget():
+    """Test the refusal of an unenforceable token cap says whose transcript is the cause.
+
+    Given:
+        A tokens-only budget, no reported counts, and session s9 named
+        unreadable.
+    When:
+        new_state is called.
+    Then:
+        It should raise ValueError naming s9.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="missing or unreadable: session s9"):
+        iterate.new_state(
+            40,
+            caps=_caps(),
+            approved_files=["src/**"],
+            push="never",
+            wall_clock=None,
+            tokens=1_000,
+            unreadable=["s9"],
+            session="s9",
+            now=T0,
+        )
+
+
+def test_amend_gate_should_add_a_session_and_name_it_in_the_history():
+    """Test a gate call from a new session records it.
+
+    Given:
+        A run gated in session s1.
+    When:
+        amend_gate is called with session s2.
+    Then:
+        It should record both sessions and name s2 in the amend entry.
+    """
+    # Act
+    state = iterate.amend_gate(_session_state("s1"), session="s2", now=T0)
+
+    # Assert
+    assert state["sessions"] == ["s1", "s2"]
+    assert state["history"][-1]["changed"] == {"session": "s2"}
+
+
+@pytest.mark.parametrize(
+    ("session", "unreadable", "sessions", "transcripts"),
+    [
+        (None, [], None, False),
+        (None, None, None, True),
+        ("s2", [], ["s2"], True),
+    ],
+)
+def test_amend_gate_should_amend_a_state_written_before_sessions_were_recorded(
+    session, unreadable, sessions, transcripts
+):
+    """Test a run state with no sessions key can still be amended.
+
+    Given:
+        A run whose state has no sessions key, as one written before
+        sessions were recorded, and whose budget records readable
+        transcripts.
+    When:
+        amend_gate is called with no session and the transcripts looked for
+        (none unreadable), with no session and not looked for, or with
+        session s2.
+    Then:
+        It should record the amendment without raising: transcripts false
+        with no session to count from, the recorded answer kept when not
+        looked for, and s2 recorded as the run's session when given.
+    """
+    # Arrange
+    state = iterate.new_state(
+        40, caps=_caps(), approved_files=["src/**"], push="never", wall_clock="1h", tokens=None, now=T0
+    )
+    del state["sessions"]
+    state["budget"]["transcripts"] = True
+
+    # Act
+    amended = iterate.amend_gate(state, push="each-round", session=session, unreadable=unreadable, now=T0)
+
+    # Assert
+    assert amended["push"] == "each-round"
+    assert amended.get("sessions") == sessions
+    assert amended["budget"]["transcripts"] is transcripts
+
+
+def test_amend_gate_should_not_void_an_explicit_yes_when_transcripts_change():
+    """Test whether a transcript is readable is a fact, not a budget change.
+
+    Given:
+        A tokens-only run in session s1, gated uncapped on an explicit yes
+        without its transcript looked for.
+    When:
+        amend_gate is told s1's transcript is readable and then that it is
+        not, without uncapped.
+    Then:
+        It should keep the run uncapped and record each change in transcripts.
+    """
+    # Arrange
+    state = iterate.new_state(
+        40,
+        caps=_caps(),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock=None,
+        tokens=1_000,
+        uncapped=True,
+        session="s1",
+        now=T0,
+    )
+
+    # Act
+    readable = iterate.amend_gate(state, unreadable=[], now=T0)
+    unreadable = iterate.amend_gate(readable, unreadable=["s1"], now=T0)
+
+    # Assert
+    assert readable["budget"]["uncapped"] is True and readable["budget"]["transcripts"] is True
+    assert unreadable["budget"]["uncapped"] is True and unreadable["budget"]["transcripts"] is False
+
+
+def test_resume_should_add_the_resuming_session():
+    """Test a resumed run records the session that resumed it.
+
+    Given:
+        A run gated in session s1 and escalated.
+    When:
+        It is resumed in session s2, then again in s2.
+    Then:
+        It should record s1 and s2 once each, naming s2 in the first resume
+        entry only.
+    """
+    # Arrange
+    state = iterate.escalate(_session_state("s1"), reason="x", resume_step="y", now=T0)
+
+    # Act
+    first = iterate.resume(state, session="s2", now=T0)
+    second = iterate.resume(first, session="s2", now=T0)
+
+    # Assert
+    assert second["sessions"] == ["s1", "s2"]
+    assert first["history"][-1]["session"] == "s2"
+    assert "session" not in second["history"][-1]
+
+
+def _transcripts_only_state(**budget):
+    state = iterate.new_state(
+        40,
+        caps=_caps(),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock=None,
+        tokens=1_000,
+        unreadable=[],
+        session=_SESSION,
+        now=T0,
+    )
+    state["budget"].update(budget)
+    return state
+
+
+def test_record_round_should_stop_when_a_tokens_only_runs_count_is_unavailable():
+    """Test a run capped only by its transcripts escalates when they cannot be counted.
+
+    Given:
+        A tokens-only budget enforced from the transcripts, and a gating
+        finding.
+    When:
+        A round is recorded with no count and the reason it is unavailable.
+    Then:
+        It should stop on budget, naming the reason.
+    """
+    # Arrange
+    document = _document(_finding("B1"))
+
+    # Act
+    _, verdict = iterate.record_round(
+        _transcripts_only_state(), document, unavailable="no transcript of session x", now=T0
+    )
+
+    # Assert
+    assert (verdict.verdict, verdict.condition) == ("stop", "budget")
+    assert verdict.detail == "token count unavailable: no transcript of session x"
+
+
+@pytest.mark.parametrize("budget", [{"wall-clock": "2h"}, {"uncapped": True}, {"token_counts": True}])
+def test_record_round_should_note_an_unavailable_count_when_another_cap_holds(budget):
+    """Test an unavailable count only notes while the run has another enforceable cap.
+
+    Given:
+        A token cap beside a wall clock, an explicit uncapped yes, or
+        reported counts, and a gating finding.
+    When:
+        A round is recorded with no count and the reason it is unavailable.
+    Then:
+        It should continue, noting the cap is not enforced and why.
+    """
+    # Arrange
+    document = _document(_finding("B1"))
+
+    # Act
+    _, verdict = iterate.record_round(
+        _transcripts_only_state(**budget), document, unavailable="no transcript of session x", now=T0
+    )
+
+    # Assert
+    assert verdict.verdict == "continue"
+    assert any("not being enforced" in n and "(no transcript of session x)" in n for n in verdict.notes)
+
+
+def _counted(weighted=900, rebuilds=1):
+    return iterate.TokenSpend(
+        weighted=weighted,
+        raw={"input_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 160},
+        turns=3,
+        rebuilds=rebuilds,
+        by_role={"main": weighted - 200, "reviewers": 200, "other": 0},
+    )
+
+
+def test_record_round_should_record_a_transcript_count_and_its_breakdown():
+    """Test a round counted from the transcripts records the weighted total and its parts.
+
+    Given:
+        A run with a token cap and a transcript count.
+    When:
+        A round is recorded with spend and no tokens_used.
+    Then:
+        It should record the weighted total as the tokens used, the source
+        transcripts, the breakdown in the round summary, and note nothing.
+    """
+    # Arrange
+    spend = _counted()
+
+    # Act
+    state, verdict = iterate.record_round(_state(tokens=5_000), _document(_finding("B1")), spend=spend, now=T0)
+
+    # Assert
+    summary = state["rounds"][-1]
+    assert (state["tokens_used"], state["tokens_source"]) == (900, "transcripts")
+    assert summary["tokens_used"] == summary["tokens_weighted"] == 900
+    assert summary["tokens_source"] == "transcripts"
+    assert summary["tokens_raw"] == spend.raw
+    assert (summary["turns"], summary["rebuilds"]) == (3, 1)
+    assert summary["by_role"] == {"main": 700, "reviewers": 200, "other": 0}
+    assert verdict.notes == []
+
+
+def test_record_round_should_prefer_a_reported_count_to_the_transcripts():
+    """Test a supplied tokens_used still wins, for clients other than Claude Code.
+
+    Given:
+        A run with a token cap.
+    When:
+        A round is recorded with both tokens_used and a transcript count.
+    Then:
+        It should record the reported count and source, with no transcript
+        breakdown.
+    """
+    # Act
+    state, _ = iterate.record_round(
+        _state(tokens=5_000), _document(_finding("B1")), tokens_used=42, spend=_counted(), now=T0
+    )
+
+    # Assert
+    summary = state["rounds"][-1]
+    assert (summary["tokens_used"], summary["tokens_source"]) == (42, "reported")
+    assert "tokens_weighted" not in summary and "by_role" not in summary
+
+
+def test_record_round_should_record_no_count_for_a_round_whose_transcripts_were_unavailable():
+    """Test a round with no count of its own does not carry the last one into its record.
+
+    Given:
+        A run with a wall-clock and a token cap whose first round was
+        counted from the transcripts at 900.
+    When:
+        A second round is recorded with the transcripts unavailable.
+    Then:
+        Its summary should record tokens_used and tokens_source as None,
+        while the state keeps the count of 900 for the cap.
+    """
+    # Arrange
+    state, _ = iterate.record_round(
+        _state(wall_clock="2h", tokens=5_000), _document(_finding("B1")), spend=_counted(), now=T0
+    )
+
+    # Act
+    state, _ = iterate.record_round(
+        state, _document(_finding("B1"), round=2), unavailable="no transcript of session x", now=T0
+    )
+
+    # Assert
+    summary = state["rounds"][-1]
+    assert (summary["tokens_used"], summary["tokens_source"]) == (None, None)
+    assert (state["tokens_used"], state["tokens_source"]) == (900, "transcripts")
+
+
+def test_record_round_should_stop_on_a_transcript_count_at_the_token_cap():
+    """Test the budget stop trips on a count read from the transcripts.
+
+    Given:
+        A tokens-only budget of 1,000 enforced from the transcripts, and a
+        gating finding.
+    When:
+        A round is recorded with a transcript count of 1,000 weighted.
+    Then:
+        It should stop on budget, naming the weighted transcript count.
+    """
+    # Arrange
+    state = iterate.new_state(
+        40,
+        caps=_caps(),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock=None,
+        tokens=1_000,
+        unreadable=[],
+        session="s1",
+        now=T0,
+    )
+
+    # Act
+    _, verdict = iterate.record_round(state, _document(_finding("B1")), spend=_counted(weighted=1_000), now=T0)
+
+    # Assert
+    assert (verdict.verdict, verdict.condition) == ("stop", "budget")
+    assert verdict.detail == "tokens 1000 weighted (transcripts) reached the 1000 budget"
+
+
+@pytest.mark.parametrize(
+    ("source", "rendered"),
+    [("transcripts", "7 weighted (transcripts)"), ("reported", "7 (reported)"), (None, "7")],
+)
+def test_render_tokens_should_name_the_counts_source(source, rendered):
+    """Test a token count is rendered with where it came from.
+
+    Given:
+        A count of 7 from the transcripts, reported, or from a state written
+        before the source was recorded.
+    When:
+        render_tokens is called.
+    Then:
+        It should render `weighted (transcripts)`, `(reported)` or the bare count.
+    """
+    # Act & assert
+    assert iterate.render_tokens(7, source) == rendered

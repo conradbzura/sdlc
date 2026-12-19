@@ -233,7 +233,19 @@ RATIONALE_BUDGET = 43_700
 # remediate its `Gating:` line, the resume and escalation named the recovery
 # from `not-a-control-round`, step 8 labelled a control round's removals and
 # step 10 reported the recorded noise marks — iterate-only text, so unfenceable.
-ITERATE_SKILL_BUDGET = 24_250
+# Raised to 24,450 (measured 24,377) when the gate and the resume passed the
+# Claude Code session id and the budget, step 6 and step 7 said the server
+# counts tokens from the transcripts with its weights — iterate-only text,
+# so unfenceable.
+# Raised to 24,850 (measured 24,819) when the resume said when to record
+# the session and that it needs no approval, how to resolve a stop for an
+# unavailable token count, and step 6 tied a reported count to
+# `token_counts=True` and its weighting — iterate-only text, so unfenceable.
+# Raised to 25,100 (measured 25,066) when the resume's session recording
+# became unconditional, the unavailable-count remedy branched on whether a
+# session is recorded or its transcript is lost, the resume directives named
+# the `Session:` line, and the gate-refusal carve-out covered step 1.
+ITERATE_SKILL_BUDGET = 25_100
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for

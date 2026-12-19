@@ -1517,6 +1517,48 @@ def _issue_criteria(issue_number: int) -> str | None:
     return iterate_state.extract_criteria(body)
 
 
+def _session(session_id: str | None) -> str | None:
+    """Return the Claude Code session driving the run: the id passed, else the server's own.
+
+    The agent's id comes first: the server's environment is fixed when it
+    starts, and a session may change under a server that lives on.
+    """
+    return session_id or iterate_state.current_session()
+
+
+def _assumed_session(issue_number: int, session_id: str | None) -> str:
+    """Return the line naming a session taken from the server's environment, or ``""``.
+
+    It is ``""`` when ``session_id`` was passed or the environment names none;
+    the server's id may be stale after `/clear` or `--resume`.
+    """
+    if session_id or (session := iterate_state.current_session()) is None:
+        return ""
+    return (
+        f"Session: {session}, from the server's environment (no session_id passed). If "
+        '`echo "$CLAUDE_CODE_SESSION_ID"` prints another id, record it with '
+        f"`sdlc_iterate_gate({issue_number}, session_id=…)`.\n"
+    )
+
+
+def _token_spend(state: dict) -> tuple[iterate_state.TokenSpend | None, str | None]:
+    """Count the run's token spend from its transcripts; return ``(spend, unavailable)``.
+
+    ``unavailable`` is ``None``, or why the count could not be made: an
+    unreadable count is unavailable, never zero.
+    """
+    try:
+        spend = iterate_state.token_spend(
+            state,
+            iterate_state.projects_dir(),
+            roles=guides.list_roles(_state.discovered),
+            cwd=Path.cwd(),
+        )
+    except iterate_state.TranscriptsUnavailable as exc:
+        return None, str(exc)
+    return spend, None
+
+
 def _control_round_state(state: dict) -> str:
     """Render the run's control round: approved or not, and recorded, due or not due."""
     approved = "approved" if state["budget"].get("control-round") else "not approved"
@@ -1537,8 +1579,14 @@ def _render_state(state: dict) -> str:
     last = rounds[-1] if rounds else None
     budget = state["budget"]
     tokens = budget["tokens"] or "none"
-    if budget["tokens"] and not budget.get("token_counts"):
-        tokens = f"{tokens} (not enforced: no token counts)"
+    if budget["tokens"]:
+        if budget.get("transcripts"):
+            tokens = f"{tokens} (enforced from the session transcripts, weighted)"
+        elif budget.get("token_counts"):
+            tokens = f"{tokens} (enforced from the reported counts)"
+        else:
+            tokens = f"{tokens} (not enforced: no readable transcript and no token counts)"
+    sessions = state.get("sessions") or []
     lines = [
         f"Status: {state['status']}",
         f"Approved file set: {', '.join(state['approved_files'])}",
@@ -1546,6 +1594,7 @@ def _render_state(state: dict) -> str:
         f"Budget: wall-clock {budget['wall-clock'] or 'none'}, tokens {tokens}"
         f"{', uncapped by explicit yes' if budget.get('uncapped') else ''}; "
         f"elapsed {iterate_state.elapsed_seconds(state)}s",
+        f"Sessions: {', '.join(sessions) or 'none recorded'}",
         f"Caps: {json.dumps(state['caps'], sort_keys=True)}",
         f"Control round: {_control_round_state(state)}",
         f"Frozen: {'yes, at ' + state['frozen']['rev'] if state['frozen'] else 'not yet (round 1 freezes)'}",
@@ -1692,14 +1741,15 @@ def _record_commits(issue_number: int, state: dict, shas: list[str]) -> str:
 
 
 @_tool("Iterate an issue until clean", gh=True)
-async def sdlc_iterate(issue_number: int, resume: bool = False) -> str:
+async def sdlc_iterate(issue_number: int, resume: bool = False, session_id: str | None = None) -> str:
     """Drive an issue through the pipeline, then review rounds until clean or escalated.
 
     Call when the user asks to iterate on #N or loop it until clean. Returns
     the iterate workflow, run in the main thread: implement, test, commit and
     pr, then remediation and `sdlc_review --verify` rounds. State lives at
     `.sdlc/iterate/issue-#<N>/state.json`; `resume=True` continues an escalated
-    or interrupted run.
+    or interrupted run. With `resume=True`, pass `session_id`, what
+    `echo "$CLAUDE_CODE_SESSION_ID"` prints.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -1711,7 +1761,9 @@ async def sdlc_iterate(issue_number: int, resume: bool = False) -> str:
     parts = [_read_skill("iterate"), "\n---\n\n", f"Target issue: #{issue_number}\n"]
     if resume:
         try:
-            state = iterate_state.resume(iterate_state.load(path), caps=caps)
+            state = iterate_state.resume(
+                iterate_state.load(path), caps=caps, session=_session(session_id)
+            )
         except ValueError as exc:
             return f"Cannot resume the iterate run for #{issue_number}: {exc}"
         drift = iterate_state.frozen_drift(
@@ -1720,6 +1772,7 @@ async def sdlc_iterate(issue_number: int, resume: bool = False) -> str:
         if note := _save(path, state, issue_number):
             parts.append(note.lstrip("\n") + "\n")
         escalation = iterate_state.last_escalation(state) or {}
+        parts.append(_assumed_session(issue_number, session_id))
         parts.append(
             f"Resume: from {escalation.get('resume_step', 'the last recorded step')}\n"
             f"Escalation: {escalation.get('reason', 'none recorded')}"
@@ -1769,24 +1822,36 @@ async def sdlc_iterate_gate(
     uncapped: bool = False,
     token_counts: bool | None = None,
     control_round: bool | None = None,
+    session_id: str | None = None,
 ) -> str:
     """Record the iterate run's up-front gate: approved files, budget, push policy, control round.
 
     Only from the iterate skill's step 2, after the user approves; at a
-    resume, only to record a change the user approved.
+    resume, to record a change the user approved or the session.
+    `session_id`: what `echo "$CLAUDE_CODE_SESSION_ID"` prints.
     """
     path = iterate_state.state_path(issue_number)
+    session = _session(session_id)
+    projects = iterate_state.projects_dir()
+    assumed = ""
     try:
         caps = _config_section("iterate")
-        if path.is_file():
+        current = iterate_state.load(path) if path.is_file() else {}
+        # The sessions after this call; an id that is not a session id is refused.
+        sessions = iterate_state.sessions_with(current.get("sessions") or [], session)
+        unreadable = iterate_state.unreadable_transcripts(sessions, projects, Path.cwd())
+        if current:
+            assumed = _assumed_session(issue_number, session_id)
             state = iterate_state.amend_gate(
-                iterate_state.load(path),
+                current,
                 approved_files=approved_files,
                 push=push,
                 wall_clock=wall_clock,
                 tokens=tokens,
                 uncapped=uncapped,
                 token_counts=token_counts,
+                unreadable=unreadable,
+                session=session,
                 control_round=control_round,
                 root=Path.cwd(),
             )
@@ -1813,6 +1878,8 @@ async def sdlc_iterate_gate(
                 ),
                 uncapped=uncapped,
                 token_counts=bool(token_counts),
+                unreadable=unreadable,
+                session=session,
                 control_round=(
                     caps["control-round"] if control_round is None else control_round
                 ),
@@ -1823,7 +1890,7 @@ async def sdlc_iterate_gate(
     except ValueError as exc:
         return f"Gate not recorded: {exc}"
     note = _save(path, state, issue_number)
-    return f"Gate recorded at {path}.\n{_render_state(state)}{note}"
+    return f"Gate recorded at {path}.\n{assumed}{_render_state(state)}{note}"
 
 
 @_tool("Freeze the iterate judge", idempotent=True, gh=True)
@@ -1949,7 +2016,8 @@ async def sdlc_iterate_round(
     """Fold a written review round into the iterate run and return the verdict.
 
     Only from the iterate skill, after every review round, with its document
-    path; `tokens_used` when known; `control=True` for the control round.
+    path; `tokens_used` only if reported (else counted from transcripts);
+    `control=True` for the control round.
     The verdict names the next step. Refused as `not-a-round-document`,
     `not-frozen`, `unsealed-round` or `not-a-control-round`.
     """
@@ -2011,10 +2079,13 @@ async def sdlc_iterate_round(
             if sha is not None:
                 note = _save(path, _escalate_check(state, sha, violations), issue_number)
                 return _check_report(sha, violations) + note + commit_note
+        spend, unavailable = (None, None) if tokens_used is not None or repeat else _token_spend(state)
         state, verdict = iterate_state.record_round(
             state,
             document,
             tokens_used=tokens_used,
+            spend=spend,
+            unavailable=unavailable,
             head=attribution.round_head(review_document),
             control=control,
         )
@@ -2045,6 +2116,9 @@ async def sdlc_iterate_round(
             step = step.replace("step 7: ", "step 7: sdlc_iterate_revert for the Revert: lines, then ", 1)
         lines.append(f"{verdict.verdict} — next: {step}")
     note = "" if verdict.repeat else _save(path, state, issue_number)
+    recorded = state["rounds"][-1]
+    if recorded.get("tokens_source") is not None:
+        lines.append(f"tokens: {iterate_state.render_tokens(recorded['tokens_used'], recorded['tokens_source'])}")
     if verdict.gating:
         lines.append(f"Gating: {', '.join(verdict.gating)}")
     for plan in verdict.reverts:
