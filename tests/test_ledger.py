@@ -11,6 +11,7 @@ is exercised in `tests/integration/test_ledger.py`.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -373,7 +374,7 @@ def test_build_should_stamp_the_file_and_every_round(built):
 
     # Assert
     assert stamps == [(ledger.SCHEMA_VERSION, ledger.producer())] * 3
-    assert ledger.SCHEMA_VERSION == 6
+    assert ledger.SCHEMA_VERSION == 7
 
 
 def test_build_should_record_the_baseline_and_flag_an_under_powered_one(built):
@@ -711,6 +712,35 @@ def test_build_should_rebuild_everything_but_the_recorded_fields(tmp_path):
     assert restored == original
 
 
+def test_build_all_should_return_what_write_all_writes_and_write_nothing(tmp_path):
+    """Test build_all is write_all's derivation, without the write.
+
+    Given:
+        A run's rounds and a ledger holding a recorded section.
+    When:
+        build_all builds the ledgers, then write_all writes them.
+    Then:
+        build_all should write nothing, and return each ledger's path with
+        exactly the ledger write_all then writes there.
+    """
+    # Arrange
+    paths = _write_rounds(tmp_path)
+    state = _state(paths)
+    path = ledger.ledger_path(40, 1, tmp_path)
+    ledger.update_recorded(path, _recorded())
+    before = path.read_text()
+
+    # Act
+    built = ledger.build_all(state, issue_number=40, repo=tmp_path, root=tmp_path)
+    unchanged = path.read_text()
+    written = ledger.write_all(state, issue_number=40, repo=tmp_path, root=tmp_path)
+
+    # Assert
+    assert unchanged == before
+    assert [p for p, _ in built] == written == [path]
+    assert built[0][1] == json.loads(path.read_text())
+
+
 def test_parse_round_should_return_the_documents_findings(tmp_path):
     """Test a readable round document parses to its findings.
 
@@ -935,26 +965,25 @@ def test_update_recorded_should_create_a_stamped_ledger_or_replace_the_section(t
     replaced = json.loads(path.read_text())
 
     # Assert
-    assert created["schema"] == 6 and created["producer"] == ledger.producer()
+    assert created["schema"] == 7 and created["producer"] == ledger.producer()
     assert created["recorded"] == _recorded()
     assert replaced["rounds"] == ["kept"] and replaced["recorded"] == ledger.empty_recorded()
 
 
-def test_reviews_of_should_list_each_review_the_rounds_belong_to():
-    """Test the run's rounds name the ledgers to write, in order, once each.
+def test_current_review_should_name_the_last_rounds_review_or_none():
+    """Test the current review is the one the run's last round belongs to.
 
     Given:
-        Rounds of review 1, 1 and 2.
+        Rounds of review 1, 1 and 2, and a run with no rounds.
     When:
-        reviews_of and current_review are called.
+        current_review is called.
     Then:
-        It should return [1, 2], and the current review 2.
+        It should return 2, and None for the run with no rounds.
     """
     # Arrange
     state = {"rounds": [{"document": "d/review-1.md"}, {"document": "d/review-1.2.md"}, {"document": "d/review-2.md"}]}
 
     # Act & assert
-    assert ledger.reviews_of(state) == [1, 2]
     assert ledger.current_review(state) == 2
     assert ledger.current_review({"rounds": []}) is None
 
@@ -1921,3 +1950,490 @@ def test_compare_models_should_account_for_every_round_and_attempt(ledgers):
     for metrics in result.values():
         if metrics["attempts"]:
             assert sum(metrics[o] for o in ledger.OUTCOMES) == pytest.approx(1)
+
+
+# ---------------------------------------------------------------------------
+# The summary's counts
+# ---------------------------------------------------------------------------
+
+
+def _summary_state(paths: list[str], **changes) -> dict:
+    """A run's state over ``paths`` with two batched confirmations, its last round gating B1 and B2, and ``changes`` applied."""
+    state = _state(paths)
+    state["history"] = [
+        {"at": "2026-01-01T12:00:00Z", "event": "gate"},
+        {"at": "2026-01-01T13:00:00Z", "event": "confirm", "confirmed": ["B1", "A2"], "declined": ["I1"]},
+        {"at": "2026-01-01T14:00:00Z", "event": "confirm", "confirmed": ["B2"], "declined": []},
+    ]
+    state["rounds"][-1]["gating"] = ["B1", "B2"]
+    state.update(changes)
+    return state
+
+
+def _counts_ledger(*rounds: dict) -> dict:
+    """A ledger of hand-built rounds, each defaulting every field summary_counts reads to empty."""
+    empty = {"closed": [], "rejected": [], "regressions": [], "latent": [], "attempts": [], "findings": {}}
+    return {"rounds": [empty | r for r in rounds]}
+
+
+def test_build_should_record_each_rounds_rejected_ids(tmp_path):
+    """Test a ledger round records the ids of its Rejected in earlier passes ledger (schema 7).
+
+    Given:
+        Review 1's round 2 listing A1 under Rejected in earlier passes.
+    When:
+        The ledger is built.
+    Then:
+        Round 1 should record no rejected ids and round 2 should record A1.
+    """
+    # Arrange
+    paths = _write_rounds(tmp_path)
+    Path(paths[1]).write_text(
+        _ROUND_2.replace("## Dispositions this round", "## Rejected in earlier passes\n\n- `A1` — rejected\n\n## Dispositions this round")
+    )
+
+    # Act
+    built = ledger.build(_state(paths), issue_number=40, review=1, repo=tmp_path, recorded=_recorded())
+
+    # Assert
+    assert [r["rejected"] for r in built["rounds"]] == [[], ["A1"]]
+
+
+def test_summary_counts_should_derive_every_token_from_the_ledger_and_state(built):
+    """Test each figure the summary states comes from the ledger or the run's state.
+
+    Given:
+        The two-round ledger of review 1 (A1 closed, B2 a regression, A2
+        latent and advisory, I1 incidental, B1 execution-poor, A1
+        strategy-right, one revert) and a state whose last round gates B1
+        and B2 and whose two confirmations confirmed three and declined one.
+    When:
+        summary_counts is called.
+    Then:
+        It should return each token's figure, the condition being the
+        running run's status.
+    """
+    # Arrange
+    state = _summary_state([r["document"] for r in built["rounds"]])
+
+    # Act
+    counts = ledger.summary_counts(state, [built])
+
+    # Assert
+    assert counts == {
+        "rounds": 2,
+        "closed": 1,
+        "rejected": 0,
+        "confirmed": 3,
+        "declined": 1,
+        "gating": 2,
+        "advisory_debt": 1,
+        "incidental": 1,
+        "regressions": 1,
+        "reverts": 1,
+        "latent": 1,
+        "strategy_right": 1,
+        "strategy_wrong": 0,
+        "execution_poor": 1,
+        "condition": "running",
+        "detail": "none",
+        "per_round": (
+            "- round 1: 0 regression(s), 0 revert(s), 0 latent; remediations 0 strategy-right, 0 strategy-wrong, 0 execution-poor\n"
+            "- round 2: 1 regression(s), 1 revert(s), 1 latent; remediations 1 strategy-right, 0 strategy-wrong, 1 execution-poor"
+        ),
+    }
+    assert list(counts) == list(ledger.SUMMARY_TOKENS)
+
+
+def test_summary_counts_should_sum_over_reviews_and_count_only_rejections_still_closed():
+    """Test sums run over every ledger and rejected counts each review's last round's rejections not reopened.
+
+    Given:
+        Two ledgers: review 1's last round rejecting A1 and A2 with A2 open
+        again, and review 2's rejecting A3; a closure, a regression and a
+        latent in each, and a state with three rounds, one of them control.
+    When:
+        summary_counts is called.
+    Then:
+        rejected should be 2 (A1, A3), closed, regressions and latent 2
+        each, and rounds 2 (the control round excluded).
+    """
+    # Arrange
+    first = _counts_ledger(
+        {"closed": ["B1"], "regressions": [{"id": "B2"}], "latent": ["A9"], "rejected": ["A1"]},
+        {"rejected": ["A1", "A2"], "findings": {"A2": {"severity": "advisory"}}},
+    )
+    second = _counts_ledger({"closed": ["B7"], "regressions": [{"id": "B8"}], "latent": ["A8"], "rejected": ["A3"]})
+    state = {
+        "status": "running", "ended": None, "escalation": None, "history": [], "reverts": [],
+        "rounds": [{"document": "review-1.md"}, {"document": "review-1.2.md", "control": True}, {"document": "review-2.md", "gating": []}],
+    }
+
+    # Act
+    counts = ledger.summary_counts(state, [first, second])
+
+    # Assert
+    assert (counts["rejected"], counts["closed"], counts["regressions"], counts["latent"], counts["rounds"]) == (2, 2, 2, 2, 2)
+
+
+def test_summary_counts_should_not_count_a_gating_advisory_as_debt():
+    """Test an advisory finding that gates is counted as gating, not as advisory debt.
+
+    Given:
+        A last round with advisories A1 (gating, as an unconfirmed deferral)
+        and A2, and incidental I1.
+    When:
+        summary_counts is called.
+    Then:
+        gating should be 1, advisory_debt 1 and incidental 1.
+    """
+    # Arrange
+    findings = {"A1": {"severity": "advisory"}, "A2": {"severity": "advisory"}, "I1": {"severity": "incidental"}}
+    state = {"status": "running", "ended": None, "escalation": None, "history": [], "rounds": [{"document": "review-1.md", "gating": ["A1"]}]}
+
+    # Act
+    counts = ledger.summary_counts(state, [_counts_ledger({"findings": findings})])
+
+    # Assert
+    assert (counts["gating"], counts["advisory_debt"], counts["incidental"]) == (1, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        (
+            {"ended": {"condition": "clean"}, "escalation": {"reason": "scope", "detail": "x"}, "status": "finished"},
+            ("clean", "none"),
+        ),
+        (
+            {"ended": None, "escalation": {"reason": "stall-rounds", "detail": "no finding closed in the last 3 round(s)"}, "status": "escalated"},
+            ("stall-rounds", "no finding closed in the last 3 round(s)"),
+        ),
+        ({"ended": None, "escalation": {"reason": "regression-trip", "detail": ""}, "status": "escalated"}, ("regression-trip", "none")),
+        ({"ended": None, "escalation": None, "status": "running"}, ("running", "none")),
+    ],
+)
+def test_summary_counts_should_name_the_ending_else_the_escalation_else_the_status(changes, expected):
+    """Test the condition and detail tokens name how the run ended, falling back in order.
+
+    Given:
+        A run that ended, one escalated with or without a detail, or one
+        still running.
+    When:
+        summary_counts is called with no ledgers.
+    Then:
+        condition should be the ended condition, the escalation's reason, or
+        the status; detail the escalation's detail verbatim on an
+        escalation, else none; and per_round none.
+    """
+    # Arrange
+    state = {"history": [], "rounds": []} | changes
+
+    # Act
+    counts = ledger.summary_counts(state, [])
+
+    # Assert
+    assert (counts["condition"], counts["detail"]) == expected
+    assert counts["per_round"] == "none"
+    assert all(counts[t] == 0 for t in ledger.SUMMARY_TOKENS if t not in ("condition", "detail", "per_round"))
+
+
+def test_round_lines_should_give_each_counted_rounds_attribution_noise_and_models():
+    """Test each counted round renders one line with its figures, noise mark and models.
+
+    Given:
+        A ledger with a control round, a round with a regression, a revert,
+        a latent, a strategy-wrong attempt, an above-noise mark and recorded
+        models with a note, and a noise floor measured by the control round.
+    When:
+        round_lines is called.
+    Then:
+        It should skip the control round and return the counted round's line,
+        then the noise floor's line.
+    """
+    # Arrange
+    models = {"reviewers": {"qa": "sonnet", "docs": "opus"}, "consolidator": "opus", "remediator": None, "notes": ["qa ran on haiku"]}
+    entry = _counts_ledger(
+        {"loop_round": 1, "control": True},
+        {
+            "loop_round": 2,
+            "regressions": [{"id": "B2"}],
+            "reverts": [{"sha": "abc"}],
+            "latent": ["A3"],
+            "attempts": [{"outcome": ledger.STRATEGY_WRONG}],
+            "noise": "above noise",
+            "models": models,
+        },
+    ) | {"noise_floor": {"document": "d/review-1.2.md"}}
+
+    # Act
+    lines = ledger.round_lines([entry])
+
+    # Assert
+    assert lines == [
+        "- round 2: 1 regression(s), 1 revert(s), 1 latent; remediations 0 strategy-right, 1 strategy-wrong, "
+        "0 execution-poor; above noise; models docs opus, qa sonnet, consolidator opus (qa ran on haiku)",
+        "- noise floor: measured by the control round",
+    ]
+
+
+def test_render_summary_should_render_the_per_round_lines_and_the_detail_from_the_counts(built, tmp_path):
+    """Test {{per_round}} and {{detail}} render the ledger's per-round block and the escalation's detail verbatim.
+
+    Given:
+        The two-round ledger of review 1 and a state escalated with a detail.
+    When:
+        summary_counts feeds render_summary a prose using both tokens, twice.
+    Then:
+        Both renderings should be the same bytes, the detail verbatim and one
+        line per round.
+    """
+    # Arrange
+    detail = "no finding closed in the last 3 round(s)"
+    state = _summary_state(
+        [r["document"] for r in built["rounds"]],
+        status="escalated",
+        escalation={"reason": "stall-rounds", "detail": detail},
+    )
+    prose = "Ended: {{condition}} ({{detail}}).\n{{per_round}}"
+
+    # Act
+    first = ledger.render_summary(prose, ledger.summary_counts(state, [built]))
+    second = ledger.render_summary(prose, ledger.summary_counts(state, [built]))
+
+    # Assert
+    assert first.encode() == second.encode()
+    lines = first.splitlines()
+    assert lines[0] == f"Ended: stall-rounds ({detail})."
+    assert [line.split(":", 1)[0] for line in lines[1:]] == ["- round 1", "- round 2"]
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Closed 12 findings.",
+        "12 findings were closed.",
+        "3 advisory findings remain.",
+        "We ran four rounds.",
+        "Rounds: 4.",
+        "Rounds run: 4.",
+        "rejected=2",
+        "Round 3 was clean.",
+        "2 regressions and 1 revert.",
+        "Twenty attempts.",
+        "latent: 0",
+        "attempts 5",
+        "Findings (12) closed.",
+        "Rounds [3] ran.",
+        "rejected ( 2 )",
+    ],
+)
+def test_prose_problems_should_refuse_a_count_typed_next_to_a_count_word(prose):
+    """Test a number within one word of a count word, either side, is refused.
+
+    Given:
+        Prose typing a count in digits or words before or after a count
+        word, possibly with one word, a colon or an opening parenthesis or
+        bracket between.
+    When:
+        prose_problems is called.
+    Then:
+        It should name a typed count on line 1.
+    """
+    # Act
+    problems = ledger.prose_problems(prose)
+
+    # Assert
+    assert problems and all(p.startswith("line 1: typed count `") for p in problems)
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Closed {{closed}} findings over {{rounds}} rounds.",
+        "Rounds run: {{rounds}}; findings rejected: {{ rejected }}.",
+        "B4 closed; see #3 findings thread and commit abc1234 reverted.",
+        "The 2nd round was clean.",
+        "Python 3.13 runs it; 4 tests passed.",
+        "Ended: {{condition}} ({{detail}}). Per round:\n{{per_round}}",
+    ],
+)
+def test_prose_problems_should_accept_tokens_ids_and_numbers_away_from_count_words(prose):
+    """Test tokens, finding ids, issue numbers, ordinals and unrelated numbers pass.
+
+    Given:
+        Prose writing counts as tokens and naming other numbers that are not counts.
+    When:
+        prose_problems is called.
+    Then:
+        It should return nothing.
+    """
+    # Act & assert
+    assert ledger.prose_problems(prose) == []
+
+
+def test_prose_problems_should_list_every_problem_with_its_line():
+    """Test each unknown token and typed count is listed, in order, by line.
+
+    Given:
+        Two lines: the first with an unknown token and a typed count, the
+        second with an empty token.
+    When:
+        prose_problems is called.
+    Then:
+        It should list all three, the first two on line 1 and the last on line 2.
+    """
+    # Arrange
+    prose = "Ran {{passes}} and closed 12.\nLeft {{}}."
+
+    # Act
+    problems = ledger.prose_problems(prose)
+
+    # Assert
+    assert problems == [
+        "line 1: unknown token `{{passes}}`",
+        "line 1: typed count `closed 12` — write its {{token}}",
+        "line 2: unknown token `{{}}`",
+    ]
+
+
+def test_default_summary_prose_should_use_every_token_and_type_no_count():
+    """Test the prose rendered when the agent gives none states every figure and is valid.
+
+    Given:
+        DEFAULT_SUMMARY_PROSE.
+    When:
+        Its tokens and problems are read.
+    Then:
+        It should name every SUMMARY_TOKENS token and have no problems.
+    """
+    # Act
+    tokens = set(re.findall(r"\{\{(\w+)\}\}", ledger.DEFAULT_SUMMARY_PROSE))
+
+    # Assert
+    assert tokens == set(ledger.SUMMARY_TOKENS)
+    assert ledger.prose_problems(ledger.DEFAULT_SUMMARY_PROSE) == []
+
+
+def test_render_summary_should_put_each_figure_in_place_of_its_token():
+    """Test the renderer substitutes every token, spaced or not, and nothing else.
+
+    Given:
+        Prose with {{rounds}}, {{ closed }} and {{condition}}, and counts for them.
+    When:
+        render_summary is called.
+    Then:
+        It should return the prose with the figures in place.
+    """
+    # Arrange
+    counts = dict.fromkeys(ledger.SUMMARY_TOKENS, 0) | {"rounds": 3, "closed": 11, "condition": "clean"}
+
+    # Act
+    rendered = ledger.render_summary("Ended {{condition}} after {{rounds}} rounds; {{ closed }} closed.", counts)
+
+    # Assert
+    assert rendered == "Ended clean after 3 rounds; 11 closed."
+
+
+def test_render_summary_should_raise_listing_every_problem():
+    """Test the renderer refuses invalid prose with every problem, not the first.
+
+    Given:
+        Prose with a typed count and an unknown token.
+    When:
+        render_summary is called.
+    Then:
+        It should raise ValueError whose lines are prose_problems' lines.
+    """
+    # Arrange
+    prose = "12 findings closed; {{bogus}}."
+
+    # Act & assert
+    with pytest.raises(ValueError) as raised:
+        ledger.render_summary(prose, dict.fromkeys(ledger.SUMMARY_TOKENS, 0))
+    assert str(raised.value).splitlines() == ledger.prose_problems(prose)
+
+
+def test_render_summary_should_render_a_token_broken_across_lines_as_plain_text():
+    """Test a `{{…}}` split over two lines is neither a token nor an error.
+
+    Given:
+        Prose holding an unknown name in braces broken across a line, and
+        a known token broken the same way.
+    When:
+        prose_problems and render_summary are called.
+    Then:
+        prose_problems should report nothing, and render_summary should
+        return the prose unchanged rather than raise.
+    """
+    # Arrange
+    prose = "x {{foo\nbar}} y {{closed\n}}"
+
+    # Act
+    problems = ledger.prose_problems(prose)
+    rendered = ledger.render_summary(prose, dict.fromkeys(ledger.SUMMARY_TOKENS, 0))
+
+    # Assert
+    assert problems == []
+    assert rendered == prose
+
+
+_TEXT_TOKENS = {
+    "condition": st.sampled_from(["clean", "max-rounds", "running"]),
+    "detail": st.sampled_from(["none", "no finding closed in the last 3 round(s)"]),
+    "per_round": st.sampled_from(["none", "- round 1: 0 regression(s), 0 revert(s), 0 latent; remediations 0 strategy-right, 0 strategy-wrong, 0 execution-poor"]),
+}
+_COUNTS = st.fixed_dictionaries({t: _TEXT_TOKENS.get(t, st.integers(0, 999)) for t in ledger.SUMMARY_TOKENS})
+_PROSE = st.lists(
+    st.one_of(st.sampled_from([f"{{{{{t}}}}}" for t in ledger.SUMMARY_TOKENS]), st.sampled_from(["Ended:", "and", "the", ";", "remain", "\n"])),
+    max_size=30,
+).map(" ".join)
+
+
+@settings(max_examples=150, deadline=None)
+@given(prose=_PROSE, counts=_COUNTS)
+def test_render_summary_should_be_byte_identical_for_the_same_prose_and_counts(prose, counts):
+    """Test the rendering is a function of its inputs and leaves no token behind.
+
+    Given:
+        Any prose made of known tokens and plain words, and any counts.
+    When:
+        render_summary is called twice.
+    Then:
+        Both renderings should be the same bytes, carry no token, and carry
+        each token's figure.
+    """
+    # Act
+    first = ledger.render_summary(prose, counts)
+    second = ledger.render_summary(prose, dict(counts))
+
+    # Assert
+    assert first.encode() == second.encode()
+    assert "{{" not in first
+    for token in re.findall(r"\{\{(\w+)\}\}", prose):
+        assert str(counts[token]) in first
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    number=st.integers(0, 10_000),
+    word=st.sampled_from(ledger.COUNT_WORDS),
+    before=st.booleans(),
+    filler=st.sampled_from(["", "advisory ", "more "]),
+)
+def test_prose_problems_should_refuse_any_number_next_to_any_count_word(number, word, before, filler):
+    """Test the typed-count rule holds for every count word, every number and either order.
+
+    Given:
+        Any number, any form COUNT_WORDS lists, either order and at most one
+        word between.
+    When:
+        prose_problems is called on the sentence.
+    Then:
+        It should report a typed count.
+    """
+    # Arrange
+    prose = f"So {number} {filler}{word} today." if before else f"So {word} {filler}{number} today."
+
+    # Act & assert
+    assert any("typed count" in p for p in ledger.prose_problems(prose))

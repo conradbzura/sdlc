@@ -24,6 +24,7 @@ from sdlc.server import (
     sdlc_iterate_churn,
     sdlc_iterate_freeze,
     sdlc_iterate_gate,
+    sdlc_iterate_lint,
     sdlc_iterate_origin,
     sdlc_iterate_record,
     sdlc_iterate_revert,
@@ -33,6 +34,7 @@ from sdlc.server import (
     sdlc_review_register,
 )
 from server_helpers import (
+    STATE,
     current_repo,
     edit_state,
     load_state,
@@ -422,6 +424,7 @@ async def test_sdlc_iterate_record_should_leave_the_run_running_on_a_full_confir
     # Act
     confirmed = await sdlc_iterate_record(40, event="confirm", confirmed=["B1"])
     after_confirm = load_state()
+    await sdlc_iterate_record(40, event="finalize", base=_git(git_repo, "rev-parse", "HEAD"))
     finished = await sdlc_iterate_record(40, event="finish", condition="clean")
 
     # Assert
@@ -672,7 +675,7 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
 
     # Assert
     data = json.loads(LEDGER.read_text())
-    assert data["schema"] == 6 and data["producer"].startswith("sdlc ")
+    assert data["schema"] == 7 and data["producer"].startswith("sdlc ")
     assert data["baseline"]["findings"] == ["B1"]
     assert data["baseline"]["reviewers_per_role"] == 2
     assert data["baseline"]["under_powered"] is False
@@ -2319,3 +2322,355 @@ async def test_sdlc_iterate_round_should_say_nothing_about_noise_without_a_contr
     recall = next(line for line in result.splitlines() if line.startswith("Recall: "))
     assert "noise" not in recall
     assert "noise_floor" not in json.loads(LEDGER.read_text())
+
+
+# ---------------------------------------------------------------------------
+# The residue lint
+# ---------------------------------------------------------------------------
+
+
+async def _confirmed_and_finalized(git_repo):
+    """Run B1 through round 1, a clean round 2 and its confirmation, then finalize at HEAD; return the base."""
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(git_repo, round=1))
+    await sdlc_iterate_freeze(40)
+    await sdlc_iterate_round(40, write_round(git_repo, round=2, blocking=False))
+    await sdlc_iterate_record(40, event="confirm", confirmed=["B1"])
+    base = _git(git_repo, "rev-parse", "HEAD")
+    await sdlc_iterate_record(40, event="finalize", base=base)
+    return base
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_answer_could_not_run_for_an_option_shaped_base(git_repo, tmp_path):
+    """Test a base git would read as an option is refused by the read-only lint, writing nothing.
+
+    Given:
+        A finalized run, and a base of --output=<file>.
+    When:
+        sdlc_iterate_lint is called with that base.
+    Then:
+        It should answer "Lint could not run:", and no file should be written.
+    """
+    # Arrange
+    await _confirmed_and_finalized(git_repo)
+    out = tmp_path / "out.diff"
+
+    # Act
+    result = await sdlc_iterate_lint(40, base=f"--output={out}")
+
+    # Assert
+    assert result.startswith("Lint could not run:")
+    assert not out.exists()
+
+
+@pytest.fixture
+async def finalized(git_repo):
+    """A run whose chain issued B1, confirmed clean and finalized at the initial commit; the base."""
+    return await _confirmed_and_finalized(git_repo)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_store_the_finalize_base_for_the_lint(git_repo, finalized):
+    """Test the finalize event keeps its base in the state, where the lint reads it.
+
+    Given:
+        A run finalized at the initial commit.
+    When:
+        The state is read.
+    Then:
+        Its finalize_base should be that commit.
+    """
+    # Act
+    stored = load_state()["finalize_base"]
+
+    # Assert
+    assert stored == finalized
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_lint_from_the_finalize_base(git_repo, finalized):
+    """Test the lint reads from the recorded base: nothing before a commit, the hit after it.
+
+    Given:
+        A run whose chain issued B1, finalized at the initial commit.
+    When:
+        sdlc_iterate_lint is called, then again after a commit adding a
+        comment naming B1.
+    Then:
+        The first lint should answer "no hits" and the second list the hit
+        at src/app.py:3.
+    """
+    # Act
+    clean = await sdlc_iterate_lint(40)
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n# guard B1\n")
+    _git(git_repo, "commit", "-am", "fix: Guard the run")
+    dirty = await sdlc_iterate_lint(40)
+
+    # Assert
+    assert clean == "no hits"
+    assert dirty == "1 hit(s):\nsrc/app.py:3: id `B1` — # guard B1"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_record_nothing(git_repo, finalized):
+    """Test a lint that finds a hit leaves the run's state as it was.
+
+    Given:
+        A finalized run whose chain issued B1, and a commit naming B1.
+    When:
+        sdlc_iterate_lint is called.
+    Then:
+        The state file should be unchanged.
+    """
+    # Arrange
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n# guard B1\n")
+    _git(git_repo, "commit", "-am", "fix: Guard the run")
+    before = STATE.read_text()
+
+    # Act
+    await sdlc_iterate_lint(40)
+
+    # Assert
+    assert STATE.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_list_only_the_hits_after_the_base_given(git_repo, finalized):
+    """Test an explicit base replaces the resolved one.
+
+    Given:
+        A finalized run whose chain issued B1, then two commits each adding
+        a line naming B1.
+    When:
+        sdlc_iterate_lint is called with the first of them as its base.
+    Then:
+        It should list only the second commit's hit.
+    """
+    # Arrange
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n# guard B1\n")
+    _git(git_repo, "commit", "-am", "fix: Guard the run")
+    first = _git(git_repo, "rev-parse", "HEAD")
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n# guard B1\n# keep B1\n")
+    _git(git_repo, "commit", "-am", "fix: Keep the guard")
+
+    # Act
+    result = await sdlc_iterate_lint(40, base=first)
+
+    # Assert
+    assert result == "1 hit(s):\nsrc/app.py:4: id `B1` — # keep B1"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_lint_should_say_it_could_not_run_without_a_base(git_repo):
+    """Test a lint with no recorded base and no default branch says so rather than answering no hits.
+
+    Given:
+        A gated run in a repository with no remote and no finalize event.
+    When:
+        sdlc_iterate_lint is called.
+    Then:
+        It should answer "Lint could not run:".
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_lint(40)
+
+    # Assert
+    assert result.startswith("Lint could not run: ")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_finish_clean_over_a_branch_with_no_residue(git_repo):
+    """Test a clean finish is accepted once the last round was clean and the lint finds nothing.
+
+    Given:
+        A run whose only round had nothing gating, finalized at HEAD.
+    When:
+        A finish event is recorded with condition clean.
+    Then:
+        It should answer finished and end the run clean.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(git_repo, round=1, blocking=False))
+    await sdlc_iterate_record(40, event="finalize", base=_git(git_repo, "rev-parse", "HEAD"))
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result == "finished"
+    assert load_state()["ended"]["condition"] == "clean"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_clean_finish_when_the_lint_cannot_run(git_repo):
+    """Test the error runs toward a false escalation: an unlinted branch cannot finish clean.
+
+    Given:
+        A run whose only round had nothing gating, with no recorded base and
+        no default branch.
+    When:
+        A finish event is recorded with condition clean.
+    Then:
+        It should answer "Event not recorded:" saying the lint could not
+        run, and leave the run unended.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_round(40, write_round(git_repo, round=1, blocking=False))
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result.startswith("Event not recorded: the residue lint could not run, so the run cannot finish clean: ")
+    assert load_state()["ended"] is None
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_note_an_unlinted_ending(git_repo):
+    """Test an ending other than clean is recorded when the lint cannot run, saying so.
+
+    Given:
+        A gated run with no recorded base and no default branch.
+    When:
+        A finish event is recorded with condition max-rounds.
+    Then:
+        It should answer finished with a "Residue: not linted:" note and end
+        the run.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="max-rounds")
+
+    # Assert
+    lines = result.splitlines()
+    assert lines[0] == "finished" and lines[1].startswith("Residue: not linted: ")
+    assert load_state()["ended"]["condition"] == "max-rounds"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_tell_a_clean_finish_refused_for_residue_to_escalate(git_repo, finalized):
+    """Test the residue refusal sends the agent to escalate, not to rewrite history and finish again.
+
+    Given:
+        A finalized run whose chain issued B1, then a commit naming B1.
+    When:
+        A clean finish is recorded.
+    Then:
+        The refusal should name the reason residue and resume_step="finalize",
+        leave a legitimate hit to the user, not tell the agent to finish
+        again, and leave the state unchanged.
+    """
+    # Arrange
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n# guard B1\n")
+    _git(git_repo, "commit", "-am", "fix: Guard the run")
+    before = STATE.read_text()
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    first = result.splitlines()[0]
+    assert first.startswith("Event not recorded: the finalized branch carries loop residue (1 hit(s))")
+    assert 'reason `residue` and `resume_step="finalize"`' in first
+    assert "strips the residue among them; a legitimate hit is the user's to resolve" in first
+    assert "finish again" not in result
+    assert STATE.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_clean_finish_over_real_residue_but_not_a_user_ending(git_repo):
+    """Test the finish is refused clean over residue in the branch and recorded when the user ends it.
+
+    Given:
+        A finalized run whose chain issued B1, then a commit whose message
+        says it was fixed per review.
+    When:
+        A clean finish is recorded, then an ended-by-user finish.
+    Then:
+        The clean finish should be refused naming the commit's hit; the
+        user's ending should be recorded, listing the same hit.
+    """
+    # Arrange
+    await _confirmed_and_finalized(git_repo)
+    (git_repo / "src/app.py").write_text("def run():\n    return 2\n")
+    _git(git_repo, "commit", "-am", "fix: Return two as fixed per review")
+    sha = _git(git_repo, "rev-parse", "--short=7", "HEAD")
+
+    # Act
+    clean = await sdlc_iterate_record(40, event="finish", condition="clean")
+    ended = await sdlc_iterate_record(40, event="finish", condition="ended-by-user")
+
+    # Assert
+    hit = f"commit {sha}: phrase `fixed per` — fix: Return two as fixed per review"
+    assert clean.startswith("Event not recorded: the finalized branch carries loop residue")
+    assert hit in clean.splitlines()
+    assert ended.startswith("finished\nResidue: 1 hit(s), not refused for `ended-by-user`:")
+    assert hit in ended.splitlines()
+    assert load_state()["ended"]["condition"] == "ended-by-user"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_clean_finish_when_the_recorded_base_skips_a_hit(git_repo, tmp_path):
+    """Test a finalize base later than the merge-base cannot hide residue from the finish.
+
+    Given:
+        A run whose chain issued B1, origin's default branch at the initial
+        commit, a commit whose message says it was fixed per review, and
+        the finalize event recorded with base=HEAD after it.
+    When:
+        A clean finish is recorded.
+    Then:
+        It should be refused naming the commit's hit, and the run should
+        not be ended.
+    """
+    # Arrange
+    initial = _git(git_repo, "rev-parse", "HEAD")
+    _git(git_repo, "update-ref", "refs/remotes/origin/main", initial)
+    _git(git_repo, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    _git(git_repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    (git_repo / "src/app.py").write_text("def run():\n    return 2\n")
+    _git(git_repo, "commit", "-am", "fix: Return two as fixed per review")
+    sha = _git(git_repo, "rev-parse", "--short=7", "HEAD")
+    await _confirmed_and_finalized(git_repo)
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result.startswith("Event not recorded: the finalized branch carries loop residue")
+    assert f"commit {sha}: phrase `fixed per` — fix: Return two as fixed per review" in result.splitlines()
+    assert not load_state().get("ended")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_clean_finish_when_a_round_document_cannot_be_read(git_repo):
+    """Test a round document missing at the finish stops the lint rather than dropping its ids.
+
+    Given:
+        A finalized run whose round 1 document has been deleted.
+    When:
+        A clean finish is recorded.
+    Then:
+        It should be refused saying the lint could not run, naming the
+        document, and the run should not be ended.
+    """
+    # Arrange
+    await _confirmed_and_finalized(git_repo)
+    document = Path(load_state()["rounds"][0]["document"])
+    document.unlink()
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result.startswith("Event not recorded: the residue lint could not run")
+    assert document.name in result
+    assert not load_state().get("ended")

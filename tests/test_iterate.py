@@ -21,7 +21,7 @@ import pytest
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
-from sdlc import guides, iterate, pr_state
+from sdlc import guides, iterate, ledger, pr_state
 from sdlc.pr_state import ReviewFinding, ReviewFindings, parse_review_document
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -7998,3 +7998,579 @@ def test_record_round_should_record_no_models_for_a_round_given_none():
 
     # Assert
     assert later["rounds"][-1]["models"] is None
+
+
+# ---------------------------------------------------------------------------
+# The residue lint (pure half)
+# ---------------------------------------------------------------------------
+
+_RESIDUE_ROUND_1 = """# Review
+
+## Tier 1 — Blocking
+
+### B1 — Off by one **(BLOCKING)** — general-purpose
+**Reference:** `src/app.py:3`
+
+**Issue:** Off by one.
+
+**Remediation:**
+- [x] Fix it.
+
+## Tier 2 — Advisory
+
+### A1 — Missing docstring — general-purpose
+**Reference:** `src/app.py:1`
+
+No docstring.
+
+**Remediation:**
+- [x] Add one.
+
+## Cross-cutting decisions
+
+None.
+"""
+
+_RESIDUE_ROUND_2 = """# Review
+
+## Tier 1 — Blocking
+
+### B3 — Broken caller **(BLOCKING)** — general-purpose
+**Reference:** `src/caller.py:7`
+
+**Issue:** Broken.
+
+**Remediation:**
+- [x] Fix the caller.
+
+## Tier 2 — Advisory
+
+## Closed this round
+
+- `B1` — Off by one — closed
+
+## Rejected in earlier passes
+
+- `A1` — Missing docstring — rejected
+
+## Pending confirmation
+
+- `B2` — removal — evidence
+
+## Dispositions this round
+
+- `I4` — carry — majority — applied yes
+
+## Cross-cutting decisions
+
+None.
+"""
+
+
+def _residue_state(tmp_path: Path, *documents: tuple[str, str]) -> dict:
+    """A run state whose rounds are the given ``(file name, text)`` documents of issue #40."""
+    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory.mkdir(parents=True, exist_ok=True)
+    rounds = []
+    for name, text in documents:
+        (directory / name).write_text(text)
+        rounds.append({"document": str(directory / name)})
+    return {"issue": 40, "rounds": rounds}
+
+
+@pytest.fixture
+def residue_state(tmp_path):
+    """A two-round run of review 1 whose chain issued B1, A1, B3, B2 and I4."""
+    return _residue_state(tmp_path, ("review-1.md", _RESIDUE_ROUND_1), ("review-1.2.md", _RESIDUE_ROUND_2))
+
+
+def test_reviews_of_should_list_each_review_the_rounds_belong_to():
+    """Test the run's rounds name the reviews, in order of first appearance, once each.
+
+    Given:
+        Rounds of review 1, 1 and 2.
+    When:
+        reviews_of is called.
+    Then:
+        It should return [1, 2].
+    """
+    # Arrange
+    state = {"rounds": [{"document": "d/review-1.md"}, {"document": "d/review-1.2.md"}, {"document": "d/review-2.md"}]}
+
+    # Act
+    reviews = iterate.reviews_of(state)
+
+    # Assert
+    assert reviews == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("subject", "expected"),
+    [
+        ("fixup! add f", "add f"),
+        ("amend! add f", "add f"),
+        ("squash! add f", "add f"),
+        ("fixup! amend! squash! add f", "add f"),
+        ("add f", "add f"),
+    ],
+    ids=["fixup", "amend", "squash", "stacked", "unprefixed"],
+)
+def test_strip_squash_prefixes_should_drop_every_leading_prefix(subject, expected):
+    """Test the subject git's autosquash matches on is the one under every leading prefix.
+
+    Given:
+        A subject with one prefix, a stacked run of them, or none.
+    When:
+        strip_squash_prefixes is called.
+    Then:
+        It should return the subject with every leading prefix removed.
+    """
+    # Act
+    stripped = iterate.strip_squash_prefixes(subject)
+
+    # Assert
+    assert stripped == expected
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    prefixes=st.lists(st.sampled_from(iterate.SQUASH_PREFIXES), max_size=4),
+    rest=st.text(alphabet="abc !fixupamendsq", max_size=20),
+)
+def test_strip_squash_prefixes_should_leave_a_suffix_that_starts_with_no_prefix(prefixes, rest):
+    """Test the result is always a suffix of the subject and never starts with a prefix.
+
+    Given:
+        Any run of SQUASH_PREFIXES before any text over a prefix-like alphabet.
+    When:
+        strip_squash_prefixes is called.
+    Then:
+        The result should be a suffix of the subject and start with no
+        entry of SQUASH_PREFIXES.
+    """
+    # Arrange
+    subject = "".join(prefixes) + rest
+
+    # Act
+    stripped = iterate.strip_squash_prefixes(subject)
+
+    # Assert
+    assert subject.endswith(stripped)
+    assert not stripped.startswith(iterate.SQUASH_PREFIXES)
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        (".sdlc/reviews/issue-#40/review-1.md", True),
+        (".sdlc/iterate/issue-#40/state.json", True),
+        ("iterate-1.json", True),
+        ("review-1.md", True),
+        ("review-1.2.md", True),
+        (".sdlc/reviews/issue-#<N>/", False),
+        ("review-<iteration>.md", False),
+        (".sdlc/reviews/issue-#41/", False),
+        (".sdlc/iterate/issue-#400/", False),
+        ("iterate-2.json", False),
+    ],
+)
+def test_artifact_patterns_should_match_this_runs_literal_paths_only(residue_state, text, hit):
+    """Test the patterns match the run's issue directories, ledger and round names, and no template or other run.
+
+    Given:
+        A two-round run of review 1 for issue #40.
+    When:
+        artifact_patterns is called and each pattern searched in a path.
+    Then:
+        A pattern should match this run's literal paths, and none a template
+        form, another issue's directory or another review's ledger.
+    """
+    # Act
+    patterns = iterate.artifact_patterns(residue_state)
+
+    # Assert
+    assert any(re.search(p, text) for p in patterns) is hit
+
+
+def test_residue_in_text_should_report_every_phrase_the_issue_names():
+    """Test the issue's phrases and step 9.1's narration opener are each listed and reported.
+
+    Given:
+        The issue's six phrases and step 9.1's `now we`.
+    When:
+        Each is scanned on its own by residue_in_text.
+    Then:
+        Each should be in RESIDUE_PHRASES and reported as one phrase hit.
+    """
+    # Arrange
+    phrases = ["per review", "per the review", "review round", "review finding", "fixed per", "as the reviewer", "now we"]
+
+    # Act
+    hits = {p: iterate.residue_in_text(p, {"rounds": [], "issue": 40}, ids=[]) for p in phrases}
+
+    # Assert
+    assert set(phrases) <= set(iterate.RESIDUE_PHRASES)
+    assert {p: [h.kind for h in found] for p, found in hits.items()} == {p: ["phrase"] for p in phrases}
+
+
+@pytest.mark.parametrize("phrase", iterate.RESIDUE_PHRASES)
+def test_residue_in_text_should_report_each_phrase_whatever_its_case_and_spacing(phrase):
+    """Test every listed phrase is a hit, case-insensitively and across runs of whitespace.
+
+    Given:
+        A run that issued no ids, and a text whose second line holds the
+        phrase upper-cased with its spaces doubled.
+    When:
+        residue_in_text scans it.
+    Then:
+        It should report one phrase hit located body:2.
+    """
+    # Arrange
+    text = "Nothing here.\n# " + phrase.upper().replace(" ", "  ") + " the bound\n"
+
+    # Act
+    hits = iterate.residue_in_text(text, {"rounds": [], "issue": 40}, ids=[])
+
+    # Assert
+    assert [(h.kind, h.where) for h in hits] == [("phrase", "body:2")]
+    assert " ".join(hits[0].match.lower().split()) == phrase
+
+
+@pytest.mark.parametrize("text", ["per reviewer", "superview round", "renow went", "unfixed per-se", "preview roundup"])
+def test_residue_in_text_should_not_report_a_phrase_inside_a_longer_word(text):
+    """Test a phrase is matched at word boundaries only.
+
+    Given:
+        A text in which a phrase's letters run into a longer word.
+    When:
+        residue_in_text scans it.
+    Then:
+        It should report nothing.
+    """
+    # Act & assert
+    assert iterate.residue_in_text(text, {"rounds": [], "issue": 40}, ids=[]) == []
+
+
+def test_chain_ids_should_collect_every_id_the_rounds_issued(residue_state):
+    """Test the chain's ids come from every section a round document records ids in.
+
+    Given:
+        Round 1 with B1 and A1 open; round 2 with B3 open, B1 closed, A1
+        rejected, B2 pending confirmation and I4 dispositioned.
+    When:
+        chain_ids is called.
+    Then:
+        It should return each id once, in order of first appearance.
+    """
+    # Act
+    ids = iterate.chain_ids(residue_state)
+
+    # Assert
+    assert ids == ["B1", "A1", "B3", "B2", "I4"]
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "malformed"])
+def test_chain_ids_should_raise_for_a_round_that_cannot_be_read(tmp_path, missing):
+    """Test an unreadable round stops the lint rather than dropping its ids.
+
+    Given:
+        A run whose round document is missing, or has a duplicate finding id
+        (malformed).
+    When:
+        chain_ids is called.
+    Then:
+        It should raise ValueError naming the round document.
+    """
+    # Arrange
+    if missing:
+        state = {"issue": 40, "rounds": [{"document": str(tmp_path / "review-1.md")}]}
+    else:
+        state = _residue_state(tmp_path, ("review-1.md", _RESIDUE_ROUND_1.replace("### A1", "### B1")))
+
+    # Act & assert
+    with pytest.raises(ValueError, match="review-1.md cannot be read"):
+        iterate.chain_ids(state)
+
+
+def test_residue_in_text_should_report_only_this_chains_ids_at_word_boundaries(residue_state):
+    """Test an id is a hit only when this run's chain issued it, and only as a whole word.
+
+    Given:
+        A chain that issued B1, A1, B3, B2 and I4, and lines naming B1,
+        B9 (another chain's), B10, xB1 and I4.
+    When:
+        residue_in_text scans them.
+    Then:
+        It should report B1 and I4 only.
+    """
+    # Arrange
+    text = "Fix B1.\nSee B9.\nAnd B10 and xB1.\n(I4)\n"
+
+    # Act
+    hits = iterate.residue_in_text(text, residue_state, kinds=("id",))
+
+    # Assert
+    assert [(h.match, h.where) for h in hits] == [("B1", "body:1"), ("I4", "body:4")]
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    other=st.from_regex(r"[A-Z][0-9]{1,3}", fullmatch=True).filter(lambda i: i not in ("B1", "A1", "B3", "B2", "I4")),
+    before=st.text(st.sampled_from("x_1 .-("), max_size=20),
+    after=st.text(st.sampled_from("x_1 .-("), max_size=20),
+)
+def test_residue_in_text_should_never_report_an_id_the_chain_did_not_issue(other, before, after):
+    """Test the id rule is confined to the chain's own ids, whatever surrounds another.
+
+    Given:
+        A chain that issued B1, A1, B3, B2 and I4, and any text around any
+        other letter-and-digits id.
+    When:
+        residue_in_text scans it for ids.
+    Then:
+        It should report no hit, since no chain id stands at a word boundary
+        in the text.
+    """
+    # Arrange
+    ids = ["B1", "A1", "B3", "B2", "I4"]
+
+    # Act
+    hits = iterate.residue_in_text(before + other + after, {"rounds": [], "issue": 40}, kinds=("id",), ids=ids)
+
+    # Assert
+    assert hits == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See .sdlc/reviews/issue-#40/ for the rounds.",
+        "State lives in .sdlc/iterate/issue-#40/state.json.",
+        "The ledger iterate-1.json says so.",
+        "Per review-1.md.",
+        "Per review-1.2.md.",
+    ],
+)
+def test_residue_in_text_should_report_a_path_to_this_runs_artifacts(residue_state, text):
+    """Test a path to this run's review, state, ledger or round documents is a hit.
+
+    Given:
+        A run of issue #40 that recorded rounds review-1.md and review-1.2.md.
+    When:
+        residue_in_text scans a line naming one of its artifacts.
+    Then:
+        It should report a path hit.
+    """
+    # Act
+    hits = iterate.residue_in_text(text, residue_state, kinds=("path",))
+
+    # Assert
+    assert [h.kind for h in hits] == ["path"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Rounds are written to .sdlc/reviews/issue-#<N>/review-<iteration>.md.",
+        "Then review-<#>.<k>.md and iterate-<#>.json.",
+        "Another issue: .sdlc/reviews/issue-#41/ and .sdlc/iterate/issue-#400/.",
+        "Another review's ledger, iterate-2.json, and round review-2.md.",
+        "A longer name: myreview-1.md, xiterate-1.json, review-1.20.md",
+    ],
+)
+def test_residue_in_text_should_not_report_a_template_or_another_runs_path(residue_state, text):
+    """Test template forms and other runs' artifacts are not hits.
+
+    Given:
+        A run of issue #40 that recorded review 1's rounds 1 and 2.
+    When:
+        residue_in_text scans the convention's template forms, another
+        issue's directories, another review's files and longer names.
+    Then:
+        It should report no path hit.
+    """
+    # Act
+    hits = iterate.residue_in_text(text, residue_state, kinds=("path",))
+
+    # Assert
+    assert hits == []
+
+
+def test_residue_in_text_should_apply_only_the_selected_rules(residue_state):
+    """Test the PR body check applies the id and path rules and not the phrases.
+
+    Given:
+        A body naming a chain id, a run path and a listed phrase on its own lines.
+    When:
+        residue_in_text scans it with kinds ("id", "path").
+    Then:
+        It should report the id and the path, not the phrase, located by line.
+    """
+    # Arrange
+    body = "Closes B1.\nSee .sdlc/reviews/issue-#40/.\nFixed per review.\n"
+
+    # Act
+    hits = iterate.residue_in_text(body, residue_state, kinds=("id", "path"))
+
+    # Assert
+    assert [(h.kind, h.where) for h in hits] == [("id", "body:1"), ("path", "body:2")]
+
+
+def test_residue_in_text_should_find_nothing_in_a_rendered_per_round_block(residue_state):
+    """Test the summary's rendered per-round block passes the PR-body check.
+
+    Given:
+        A run of issue #40 whose ledger counted a round after a control
+        round and carries a noise floor measured by review-1.2.md.
+    When:
+        render_summary renders {{per_round}} and residue_in_text scans the
+        result for ids and paths.
+    Then:
+        It should report no hit.
+    """
+    # Arrange
+    entry = {
+        "rounds": [{"loop_round": 1, "control": True}, {"loop_round": 2}],
+        "noise_floor": {"document": ".sdlc/reviews/issue-#40/review-1.2.md"},
+    }
+    counts = dict.fromkeys(ledger.SUMMARY_TOKENS, 0) | {"per_round": "\n".join(ledger.round_lines([entry]))}
+
+    # Act
+    hits = iterate.residue_in_text(
+        ledger.render_summary("{{per_round}}", counts), residue_state, kinds=("id", "path")
+    )
+
+    # Assert
+    assert hits == []
+
+
+class TestResidueHit:
+    def test_render_should_truncate_a_long_line(self):
+        """Test a hit renders its location, kind, match and at most 120 characters of the line.
+
+        Given:
+            A hit on a short line and one on a 200-character line.
+        When:
+            Each is rendered.
+        Then:
+            The short line should be whole and the long one cut to 119
+            characters and an ellipsis.
+        """
+        # Arrange
+        short = iterate.ResidueHit("id", "B1", "src/app.py:3", "# fix B1")
+        long = iterate.ResidueHit("phrase", "now we", "commit abc1234", "now we " + "x" * 193)
+
+        # Act & assert
+        assert short.render() == "src/app.py:3: id `B1` — # fix B1"
+        assert long.render() == "commit abc1234: phrase `now we` — " + long.text[:119] + "…"
+
+
+def test_render_residue_should_cap_the_list_and_count_the_rest():
+    """Test the rendered report lists the first hits and counts the others.
+
+    Given:
+        Five hits.
+    When:
+        render_residue is called with a limit of 3, and with the default.
+    Then:
+        The first should list three and "… and 2 more"; the second all five.
+    """
+    # Arrange
+    hits = [iterate.ResidueHit("id", "B1", f"a.py:{n}", "B1") for n in range(1, 6)]
+
+    # Act
+    capped = iterate.render_residue(hits, limit=3).splitlines()
+    whole = iterate.render_residue(hits).splitlines()
+
+    # Assert
+    assert capped == [h.render() for h in hits[:3]] + ["… and 2 more"]
+    assert whole == [h.render() for h in hits]
+
+
+@settings(max_examples=150, deadline=None)
+@given(count=st.integers(0, 60), limit=st.integers(1, 50))
+def test_render_residue_should_list_at_most_the_limit_and_count_the_rest_for_any_hits(count, limit):
+    """Test the report has one line per shown hit and one counting the rest, for any list and limit.
+
+    Given:
+        Any number of hits and any positive limit.
+    When:
+        render_residue is called.
+    Then:
+        It should list min(count, limit) hits in order, then, only when hits
+        were left out, a line counting them.
+    """
+    # Arrange
+    hits = [iterate.ResidueHit("id", "B1", f"a.py:{n}", "B1") for n in range(1, count + 1)]
+
+    # Act
+    lines = iterate.render_residue(hits, limit=limit).splitlines()
+
+    # Assert
+    shown = min(count, limit)
+    assert lines[:shown] == [h.render() for h in hits[:shown]]
+    assert lines[shown:] == ([f"… and {count - limit} more"] if count > limit else [])
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    phrase=st.sampled_from(iterate.RESIDUE_PHRASES),
+    upper=st.lists(st.booleans(), min_size=20, max_size=20),
+    space=st.text(st.sampled_from(" \t"), min_size=1, max_size=3),
+    before=st.text(st.sampled_from(" .,;:(-\n"), max_size=3),
+    after=st.text(st.sampled_from(" .,;:)-\n"), max_size=3),
+)
+def test_residue_in_text_should_report_a_phrase_in_any_case_spacing_and_surroundings(phrase, upper, space, before, after):
+    """Test a listed phrase is a hit whatever its casing, its whitespace runs and the non-word characters around it.
+
+    Given:
+        Any listed phrase, cased letter by letter at random, its spaces
+        replaced by any run of spaces and tabs, between any non-word characters.
+    When:
+        residue_in_text scans it.
+    Then:
+        It should report exactly one phrase hit.
+    """
+    # Arrange
+    cased = "".join(c.upper() if u else c for c, u in zip(phrase, upper + [False] * len(phrase)))
+    text = before + cased.replace(" ", space) + after
+
+    # Act
+    hits = iterate.residue_in_text(text, {"rounds": [], "issue": 40}, ids=[])
+
+    # Assert
+    assert [h.kind for h in hits] == ["phrase"]
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    chain_id=st.sampled_from(["B1", "A1", "B3", "B2", "I4"]),
+    before=st.sampled_from(["", " ", "(", ".", "-", "`"]),
+    after=st.sampled_from(["", " ", ")", ".", ",", "`"]),
+    glue=st.sampled_from(["x", "_", "1", "é"]),
+    glued_before=st.booleans(),
+)
+def test_residue_in_text_should_report_a_chain_id_only_when_no_word_character_touches_it(
+    chain_id, before, after, glue, glued_before
+):
+    """Test a chain id between non-word characters is always a hit, and one glued to a word character never is.
+
+    Given:
+        A chain that issued B1, A1, B3, B2 and I4, any of its ids, and any
+        non-word characters, or a word character glued to one side.
+    When:
+        residue_in_text scans the id alone in its surroundings, and glued.
+    Then:
+        The free id should be one id hit and the glued id no hit.
+    """
+    # Arrange
+    ids = ["B1", "A1", "B3", "B2", "I4"]
+    glued = glue + chain_id + after if glued_before else before + chain_id + glue
+
+    # Act
+    free = iterate.residue_in_text(before + chain_id + after, {"rounds": [], "issue": 40}, kinds=("id",), ids=ids)
+    stuck = iterate.residue_in_text(glued, {"rounds": [], "issue": 40}, kinds=("id",), ids=ids)
+
+    # Assert
+    assert [h.match for h in free] == [chain_id]
+    assert stuck == []

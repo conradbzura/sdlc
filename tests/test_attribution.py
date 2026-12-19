@@ -310,6 +310,41 @@ def test_diff_lines_should_split_each_files_added_and_removed_lines():
     assert files == {"a.py": (["new"], ["-- not a header"]), "b.py": (["b"], [])}
 
 
+def test_diff_hunks_should_number_each_line_on_the_new_side_across_hunks():
+    """Test the walker yields every changed line with its new-side line number.
+
+    Given:
+        A -U0 diff of a file whose name has a space (its header path ending
+        in a tab), with two hunks, and a second file with one.
+    When:
+        diff_hunks is called.
+    Then:
+        It should yield each line's path, sign, new-side line number and
+        text in order, numbering added lines from each hunk's start and a
+        removed line at the position it was removed from.
+    """
+    # Arrange
+    diff = (
+        "diff --git a/my file.py b/my file.py\n--- a/my file.py\t\n+++ b/my file.py\t\n"
+        "@@ -2 +2,2 @@\n-old\n+new\n+more\n"
+        "@@ -9,0 +11 @@ def f():\n+tail\n"
+        "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -4,2 +3,0 @@\n-x\n-y\n"
+    )
+
+    # Act
+    lines = list(attribution.diff_hunks(diff))
+
+    # Assert
+    assert lines == [
+        ("my file.py", "-", 2, "old"),
+        ("my file.py", "+", 2, "new"),
+        ("my file.py", "+", 3, "more"),
+        ("my file.py", "+", 11, "tail"),
+        ("b.py", "-", 3, "x"),
+        ("b.py", "-", 3, "y"),
+    ]
+
+
 _DIFF_LINE = st.one_of(
     st.text(st.characters(min_codepoint=32, max_codepoint=126), max_size=12),
     st.sampled_from(["+++ x", "--- y", "++ b/z.py", "-- a/z.py", "@@ -1 +1 @@", "diff --git a/q b/q"]),
@@ -351,6 +386,54 @@ def test_diff_lines_should_recover_every_added_and_removed_line_of_any_diff(chan
 
     # Assert
     assert files == changes
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    st.dictionaries(
+        st.from_regex(r"[a-z]{1,6}(/[a-z]{1,6})?\.py", fullmatch=True),
+        st.tuples(
+            st.integers(1, 500),
+            st.lists(_DIFF_LINE, max_size=5),
+            st.lists(_DIFF_LINE, max_size=5),
+        ).filter(lambda hunk: hunk[1] or hunk[2]),
+        max_size=4,
+    )
+)
+def test_diff_hunks_should_agree_with_diff_lines_and_number_added_lines_consecutively_for_any_diff(changes):
+    """Test the walker's lines group into diff_lines' result and its added lines count up from the hunk's start.
+
+    Given:
+        Any set of files, each with one hunk starting at any new-side line
+        and holding added and removed lines, some of which look like diff
+        headers, rendered as a git -U0 unified diff.
+    When:
+        diff_hunks is called.
+    Then:
+        Grouping its lines by path and sign should reproduce diff_lines of
+        the same diff, and each file's added lines should be numbered
+        consecutively from its hunk's start.
+    """
+    # Arrange
+    diff = "".join(
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -1,{len(removed)} +{start},{len(added)} @@\n"
+        + "".join(f"-{line}\n" for line in removed)
+        + "".join(f"+{line}\n" for line in added)
+        for path, (start, added, removed) in changes.items()
+    )
+
+    # Act
+    lines = list(attribution.diff_hunks(diff))
+
+    # Assert
+    grouped: dict[str, tuple[list[str], list[str]]] = {}
+    for path, sign, _, text in lines:
+        grouped.setdefault(path, ([], []))[0 if sign == "+" else 1].append(text)
+    assert grouped == attribution.diff_lines(diff)
+    for path, (start, added, _) in changes.items():
+        numbers = [number for p, sign, number, _ in lines if p == path and sign == "+"]
+        assert numbers == list(range(start, start + len(added)))
 
 
 # ---------------------------------------------------------------------------
