@@ -15,7 +15,7 @@ unlocks the release, and anything holding the token and a reviewer id can
 submit.
 
 Everything is kept on disk beside the round document, under
-``<review dir>/dispatch/<token>/``, so the record survives context compaction,
+``review-<#>/dispatch/<token>/``, so the record survives context compaction,
 a dead orchestrator and a server restart, and a consolidator can read the
 dispatch record instead of being handed it. Each record is written once and
 atomically: it is complete or absent, never truncated.
@@ -47,12 +47,26 @@ _REVIEWER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _DISPOSITION_LINE = re.compile(r"^\W*([A-Z]\d+)\W*\|\s*([^|\s]*)")
 
 
+def is_round_document(path: str | Path) -> bool:
+    """Return whether ``path`` names a round document of the working directory's reviews.
+
+    A round document is ``.sdlc/reviews/<target>/review-<#>/round-<k>.md``,
+    read with `sdlc.pr_state.iteration_of`; the file need not exist yet.
+    """
+    resolved = Path(path).resolve()
+    return (
+        pr_state.iteration_of(resolved) is not None
+        and len(resolved.parents) > 2
+        and resolved.parents[2] == Path(".sdlc/reviews").resolve()
+    )
+
+
 class Refused(Exception):
     """A release call made out of order or with arguments the record contradicts."""
 
 
 class Registry:
-    """The dispatch record of review rounds, rooted at a review directory."""
+    """The dispatch record of review rounds, rooted at a review's ``review-<#>/`` directory."""
 
     def __init__(self, review_dir: Path):
         self.review_dir = Path(review_dir)
@@ -70,9 +84,9 @@ class Registry:
         ``seeded_ids`` absent or a list of distinct strings (a repeated id
         would count twice in a disposition's ``(n/n)``). A reviewer id becomes a
         file name, so it must match ``[A-Za-z0-9][A-Za-z0-9._-]*``. The seeded
-        document must exist directly in a review directory of the working
-        directory's ``.sdlc/reviews``, the only place the release can serve it
-        from, and every seeded id must exist in it; a fresh round (no seeded
+        document must exist as a round document (`is_round_document`) of the
+        working directory's ``.sdlc/reviews``, the only place the release can
+        serve it from, and every seeded id must exist in it; a fresh round (no seeded
         document) routes none. Everything is validated before anything is
         written, so a refused registration leaves nothing on disk.
         """
@@ -114,10 +128,10 @@ class Registry:
                 raise Refused("Refused (seeded_ids): a fresh round routes no seeded ids")
         else:
             seeded = Path(seeded_document)
-            if not seeded.is_file() or seeded.resolve().parent.parent != Path(".sdlc/reviews").resolve():
+            if not seeded.is_file() or not is_round_document(seeded):
                 raise Refused(
-                    f"Refused (seeded_document): {seeded_document} is not a document under .sdlc/reviews/<review>/ "
-                    "of the working directory"
+                    f"Refused (seeded_document): {seeded_document} is not a round document "
+                    ".sdlc/reviews/<target>/review-<#>/round-<k>.md of the working directory"
                 )
             parsed = pr_state.parse_review_document(seeded_document, 0, 0)
             known = {finding.id for finding in parsed.findings}

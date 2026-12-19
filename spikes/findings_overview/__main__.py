@@ -18,6 +18,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from sdlc import ledger as ledger_module
 from sdlc import pr_state
 
 from . import chains, graph, natures, overlay, overview
@@ -156,10 +157,12 @@ def build(found: list[chains.Chain], out: Path, repo: Path, natures_run: Path | 
                 "exact": overlay.evaluate(ledger, exact),
             }
             rounds = [overlay.build(ledger, raw[i], i, anchor, one_hop) for i in range(len(heads))]
-            directory = out / f"issue-#{chain.issue}"
-            directory.mkdir(parents=True, exist_ok=True)
-            (directory / f"iterate-{chain.review}.json").write_text(json.dumps(ledger, indent=1))
-            (directory / f"findings-overlay-{chain.review}.json").write_text(json.dumps(rounds[-1], indent=1))
+            # Mirror the review's own layout: `review-<#>/iterate.json` and
+            # `review-<#>/findings-overlay.json` under `issue-#<N>/`.
+            target = out / f"issue-#{chain.issue}"
+            pr_state.review_dir(target, chain.review).mkdir(parents=True, exist_ok=True)
+            ledger_module.ledger_file(target, chain.review).write_text(json.dumps(ledger, indent=1))
+            (pr_state.review_dir(target, chain.review) / "findings-overlay.json").write_text(json.dumps(rounds[-1], indent=1))
             ledgers.append(ledger)
             overlays[chain.key] = rounds
             hints[chain.key] = exact

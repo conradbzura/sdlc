@@ -174,7 +174,7 @@ def build(
         "kind": "findings-overlay",
         "generatedAt": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "graphCommit": raw_graph["project"]["gitCommitHash"],
-        "ledger": f".sdlc/reviews/issue-#{ledger['issue']}/iterate-{ledger['review']}.json",
+        "ledger": f".sdlc/reviews/issue-#{ledger['issue']}/review-{ledger['review']}/iterate.json",
         "round": record["round"],
         "document": record["document"],
         "nodes": nodes,

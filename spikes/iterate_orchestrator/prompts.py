@@ -81,7 +81,7 @@ def orchestrator(state_path: Path, pr: str, root: Path | None = None, skill: Pat
     roles = list(pr_state.parse_composition_models(document)) or ["general-purpose"]
     review = pr_state.iteration_of(document)
     if review is None:
-        raise ValueError(f"cannot read the review number from {last['document']}: not a `review-<#>[.<k>].md` name")
+        raise ValueError(f"cannot read the review number from {last['document']}: not a `review-<#>/round-<k>.md` path")
     values = {
         "ISSUE": issue.group(1),
         "PR": pr,
