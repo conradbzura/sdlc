@@ -53,7 +53,7 @@ cd sdlc
 pip install -e .
 ```
 
-You now have twenty-seven tools available: the pipeline stages `sdlc_issue`, `sdlc_implement`, `sdlc_test`, `sdlc_commit`, `sdlc_pr`, and `sdlc_review`, with the review's later phases `sdlc_review_register`, `sdlc_review_consolidate` and `sdlc_review_finalize`; the loop `sdlc_iterate`, with its state tools `sdlc_iterate_gate`, `sdlc_iterate_freeze`, `sdlc_iterate_check`, `sdlc_iterate_round`, `sdlc_iterate_record`, `sdlc_iterate_origin`, `sdlc_iterate_churn`, `sdlc_iterate_revert`, `sdlc_iterate_lint`, and `sdlc_iterate_summary`; plus the supporting tools `sdlc_review_findings`, `sdlc_review_facets`, `sdlc_understand_chat`, `sdlc_guides_for`, `sdlc_roles`, `sdlc_role_scope`, and `sdlc_role`.
+You now have twenty-eight tools available: the pipeline stages `sdlc_issue`, `sdlc_implement`, `sdlc_test`, `sdlc_commit`, `sdlc_pr`, and `sdlc_review`, with the review's later phases `sdlc_review_register`, `sdlc_review_consolidate` and `sdlc_review_finalize`; the loop `sdlc_iterate`, with its state tools `sdlc_iterate_gate`, `sdlc_iterate_freeze`, `sdlc_iterate_check`, `sdlc_iterate_round`, `sdlc_iterate_record`, `sdlc_iterate_origin`, `sdlc_iterate_churn`, `sdlc_iterate_revert`, `sdlc_iterate_lint`, and `sdlc_iterate_summary`; plus the supporting tools `sdlc_review_findings`, `sdlc_review_facets`, `sdlc_review_overview`, `sdlc_understand_chat`, `sdlc_guides_for`, `sdlc_roles`, `sdlc_role_scope`, and `sdlc_role`.
 
 ### End-to-End Example
 
@@ -111,6 +111,8 @@ Once you trust the gates, `sdlc_iterate 42` runs steps 2 to 7 for you. It asks o
 
 Each finding the loop raises after round 1 is attributed to its cause: did it already hold before the last round of fixes (`latent` — the earlier review missed it), or did a fix introduce it (`regression of <id>@<k>`, found by bisecting that round's remediation commits)? A fix that caused a regression while its own finding stayed open is reverted, two rounds of too many regressions stop the run, and a fix that undoes an earlier one escalates as churn. Everything lands in a per-review ledger, `.sdlc/reviews/issue-#42/iterate-<#>.json`: open counts by tier and origin, each remediation's hypothesis and whether it was strategy right, strategy wrong or execution poor, reverts, and the resume state.
 
+To see a chain of rounds at a glance, `sdlc_review_overview(pr_number=<PR>)` writes `overview-<#>.html` beside the rounds: how findings flowed from round to round, where new ones came from, which subsystems and kinds of problem they cluster in, which fixes caused which regressions, and a timeline, with every mark clicking through to the finding and the diff that fixed it. It is one file with no network, safe to share, and works on a manual `--verify` chain as well as on a running or finished loop, whose summary links it.
+
 How much of `latent` is just a fresh reviewer seeing differently? Set `"control-round": true` in the `iterate` section (or say yes at the gate) and the loop spends one extra review round re-reviewing round 1's code, unchanged, before the first fix. Whatever that round adds or flips is noise, recorded in the ledger as a `noise_floor`; later rounds' new latents are reported `within noise` or `above noise`, a round counts toward `stall-rounds` only when it closes more than the noise would (a defect closed by its pin always counts), and the release of new low-evidence latents (`latent-release-from-round`, default 3) starts right after the control when it measured some.
 
 Which model should review? Set `"models": {"reviewer": "sonnet"}` in the `iterate` section (or answer at the gate; `opus`, `sonnet`, `haiku`, `fable` or `inherit`, the session's model) and every reviewer is spawned on it; the round's Composition line names it per role. A `remediator` model is recorded but not enforced: remediation runs inline, on the session's model, and the gate says so. Each ledger round records the models behind it, checked against the transcripts where they are readable, and `ledger.compare_models` groups rounds across ledgers by reviewer and remediator model: new latents per round per reviewer, the share of attempts that were strategy right, strategy wrong or execution poor, rounds to a clean ending, and tokens per round.
@@ -132,6 +134,8 @@ sdlc/
         ├── attribution.py          # counterfactual origin, churn, revert planning
         ├── ledger.py               # the per-review iterate ledger
         ├── facets.py               # finding subsystems and knowledge-graph anchors
+        ├── overview.py             # the findings overview page, overview-<#>.html
+        ├── overlay.py              # the knowledge-graph findings overlay
         ├── dispatch_record.py      # review round tokens, dispatch records, the sealed-round check
         ├── nature-taxonomy.md      # the closed nature taxonomy, included byte for byte where it is used
         ├── AGENTS.md               # Technical reference for agent implementations
@@ -185,6 +189,7 @@ sdlc/
 | `sdlc_iterate_summary` | Render the iterate summary's counts from the ledger, so the agent types none of them |
 | `sdlc_review_findings` | Fetch named findings' full bodies from a review document (`sdlc_implement --review` injects it as an outline; a re-review gets its enumeration from `sdlc_review_register`) |
 | `sdlc_review_facets` | Resolve each finding's subsystem, from the `subsystems` glob map in `.sdlc/config.json` or else its top-level directory, and its anchor in an Understand-Anything knowledge graph when the graph is at the round's HEAD |
+| `sdlc_review_overview` | Render a review's findings across its rounds as one self-contained HTML page — flows, origins, subsystem × nature, regressions and a timeline, each mark clicking through to the finding and its fix — plus a knowledge-graph overlay when the graph is current |
 | `sdlc_understand_chat` | Query the codebase knowledge graph |
 | `sdlc_roles` | List the available review roles |
 | `sdlc_role_scope` | Reverse-lookup the changed files that SEED a role's review scope (over the merged `guide-map.role`) |
