@@ -20,7 +20,11 @@ less reliable. A run with a same-code control round records it in
 or ``above noise`` (``noise``) against a floor of the same composition.
 Each round's ``budget`` records the token count's source and, for a count
 read from the session transcripts, its weighted and raw totals, rebuilds
-and per-role totals.
+and per-role totals. Each round's ``models`` records the model its
+reviewers ran on, by role, and the main thread's, which consolidated it
+and made the remediation before it (`iterate.round_models`), and the
+ledger records the models the gate approved; `compare_models` groups
+rounds across ledgers by those models.
 
 Everything in it is derived except two fields recorded at the moment they
 are made (`RECORDED_FIELDS`): the remediator's hypotheses, which exist
@@ -57,7 +61,23 @@ from sdlc import attribution, guides, iterate, pr_state
 # weighted total, the raw total per usage field, the rebuilds and the
 # weighted total per role (`tokens_weighted`, `tokens_raw`, `rebuilds`,
 # `by_role`).
-SCHEMA_VERSION = 5
+# 6: each round records the models behind it (`models`: the reviewers' by
+# role, the consolidator's and the remediator's, with their source and the
+# notes of a reviewer whose transcript disagrees); the ledger records the
+# models the gate approved (`model_settings`).
+SCHEMA_VERSION = 6
+
+# The group a round with no recorded model falls in (`compare_models`): a
+# ledger written before schema 6, or a round whose model nothing recorded.
+UNRECORDED_MODEL = "unrecorded"
+# The outcomes of a remediation attempt (`outcome`), the ones `compare_models`
+# reports a share of. ``pending``, a malformed ``applied`` answer, is not
+# among them: it settles nothing about the remediation.
+STRATEGY_RIGHT, STRATEGY_WRONG, EXECUTION_POOR = OUTCOMES = (
+    "strategy-right",
+    "strategy-wrong",
+    "execution-poor",
+)
 
 # The fields recorded at the moment they are made and carried over by every
 # rebuild, since neither the documents, git nor the run's state hold them.
@@ -257,6 +277,7 @@ def build(
                 "reverts": [] if is_control else [r for r in reverts if r.get("round") == loop_round],
                 "frozen": frozen,
                 "budget": _budget(summary),
+                "models": _models(summary.get("models")),
                 "verdict": verdict.get("verdict"),
                 "stop": (
                     {"condition": verdict.get("condition"), "detail": verdict.get("detail", "")}
@@ -305,6 +326,7 @@ def build(
         **({"noise_floor": noise_floor} if noise_floor is not None else {}),
         "rounds": rounds,
         "churn": [c for c in state.get("churn", [])],
+        "model_settings": dict(state["models"]) if state.get("models") else None,
         "graph": _graph_record(state.get("graph")),
         "recorded": recorded,
         "resume": {
@@ -366,11 +388,11 @@ def outcome(applied: str | None, closed: bool, regressions: list[str]) -> str:
     an attempt with none was not applied (``no``).
     """
     if applied == "no" or regressions:
-        return "execution-poor"
+        return EXECUTION_POOR
     if closed:
-        return "strategy-right"
+        return STRATEGY_RIGHT
     if applied == "yes":
-        return "strategy-wrong"
+        return STRATEGY_WRONG
     return "pending"
 
 
@@ -387,6 +409,91 @@ def parse_round(document: str, issue_number: int, review: int) -> pr_state.Revie
         return None
 
 
+def compare_models(ledgers: list[dict]) -> dict:
+    """Return the loop's quality metrics grouped by reviewer model and by remediator model.
+
+    ``ledgers`` are iterate ledgers as read from disk, of any schema. The
+    result has a ``reviewer`` and a ``remediator`` grouping, each mapping a
+    model to that model's metrics:
+
+    * ``latents_per_reviewer`` — new ``latent`` findings per round per
+      reviewer: the latents of every round after a review's first (the
+      control round included), divided by the reviewers those rounds ran,
+      ``reviewers_per_role`` (from the baseline, 1 when unreadable) × the
+      round's roles; ``None`` with no such round. A round with no recorded
+      models names no roles and counts as one, so the `UNRECORDED_MODEL`
+      group's rate is an upper bound.
+    * ``strategy-right``, ``strategy-wrong``, ``execution-poor`` — each
+      outcome's share of the remediation attempts, ``None`` with none.
+    * ``rounds_to_clean`` — the loop rounds of each ledger that ended clean
+      and whose rounds all fall in the group. A ledger ended clean when its
+      recorded ending (``resume.ended``) is ``clean`` — a run whose last
+      round's verdict is ``confirm`` ends so after the batched confirmation
+      — and, for a ledger with no recorded ending, when its last round's
+      verdict is ``clean``.
+    * ``tokens_per_round`` — the mean of each round's weighted transcript
+      count less the previous round's, over the rounds where both are
+      recorded; ``None`` with none. The counts are the run's running total,
+      so a review's first round, whose count includes the stages before it,
+      is not a round's spend and is left out.
+
+    with the counts they rest on (``ledgers``, ``rounds``, ``latent_rounds``,
+    ``latents``, ``reviewer_rounds``, ``attempts``, ``token_rounds``). A
+    round's reviewer model is its roles' model when they agree, their models
+    joined with ``+`` when they do not; a round with no ``models`` — a
+    ledger before schema 6 — or no value is `UNRECORDED_MODEL`. Loop round
+    1 and the control round, which no remediation precedes, are left out of
+    the remediator grouping; any other round whose remediator is unknown
+    falls in `UNRECORDED_MODEL` there.
+    """
+    groups: dict[str, dict] = {"reviewer": {}, "remediator": {}}
+    for ledger in ledgers:
+        per_role = (ledger.get("baseline") or {}).get("reviewers_per_role") or 1
+        rounds = ledger.get("rounds") or []
+        keys: dict[str, set[str]] = {"reviewer": set(), "remediator": set()}
+        previous_tokens: int | None = None
+        for index, entry in enumerate(rounds):
+            models = entry.get("models") or {}
+            reviewers = models.get("reviewers") or {}
+            by = {"reviewer": _group_key(list(reviewers.values()))}
+            # Loop round 1 and the control round had no remediation before
+            # them (the rule `iterate.round_models` writes ``None`` by): they
+            # say nothing about a remediator. Any other round without one is
+            # unrecorded, not left out.
+            if not entry.get("control") and entry.get("loop_round") != 1:
+                by["remediator"] = _group_key([models.get("remediator")])
+            tokens = (entry.get("budget") or {}).get("tokens_weighted")
+            spent = tokens - previous_tokens if tokens is not None and previous_tokens is not None else None
+            previous_tokens = tokens
+            for grouping, key in by.items():
+                keys[grouping].add(key)
+                metrics = groups[grouping].setdefault(key, _empty_metrics())
+                metrics["rounds"] += 1
+                if index:
+                    metrics["latent_rounds"] += 1
+                    metrics["latents"] += len(entry.get("latent") or [])
+                    metrics["reviewer_rounds"] += per_role * max(len(reviewers), 1)
+                for attempt in entry.get("attempts") or []:
+                    metrics["attempts"] += 1
+                    if attempt.get("outcome") in OUTCOMES:
+                        metrics["_outcomes"][attempt["outcome"]] += 1
+                if spent is not None:
+                    metrics["token_rounds"] += 1
+                    metrics["_tokens"] += spent
+        ended = (ledger.get("resume") or {}).get("ended")
+        if ended:
+            clean = ended.get("condition") == "clean"
+        else:
+            clean = bool(rounds) and rounds[-1].get("verdict") == "clean"
+        loop_rounds = max((r.get("loop_round") or 0 for r in rounds), default=0)
+        for grouping, seen in keys.items():
+            for key in seen:
+                groups[grouping][key]["ledgers"] += 1
+            if clean and len(seen) == 1:
+                groups[grouping][next(iter(seen))]["rounds_to_clean"].append(loop_rounds)
+    return {grouping: {key: _finish_metrics(m) for key, m in sorted(found.items())} for grouping, found in groups.items()}
+
+
 def _budget(summary: dict) -> dict:
     """Return a round's budget spent: wall clock, token count and its source.
 
@@ -401,6 +508,60 @@ def _budget(summary: dict) -> dict:
         "tokens_raw": summary.get("tokens_raw"),
         "rebuilds": summary.get("rebuilds"),
         "by_role": summary.get("by_role"),
+    }
+
+
+def _models(models: dict | None) -> dict | None:
+    """Return a round's models as the ledger records them; ``None`` when none were recorded."""
+    if not isinstance(models, dict):
+        return None
+    return {
+        "reviewers": dict(models.get("reviewers") or {}),
+        "consolidator": models.get("consolidator"),
+        "remediator": models.get("remediator"),
+        "source": models.get("source"),
+        "notes": list(models.get("notes") or []),
+    }
+
+
+def _group_key(models: list[str | None]) -> str:
+    """Return the group a round's models put it in: one model, ``a+b``, or `UNRECORDED_MODEL`.
+
+    A value that is already ``+``-joined — a role whose reviewers ran on
+    more than one model (`iterate.round_models`) — contributes each of its
+    models.
+    """
+    named = sorted({iterate.model_alias(part) for m in models if m for part in m.split("+")})
+    return "+".join(named) if named else UNRECORDED_MODEL
+
+
+def _empty_metrics() -> dict:
+    return {
+        "ledgers": 0,
+        "rounds": 0,
+        "latent_rounds": 0,
+        "latents": 0,
+        "reviewer_rounds": 0,
+        "attempts": 0,
+        "_outcomes": dict.fromkeys(OUTCOMES, 0),
+        "rounds_to_clean": [],
+        "token_rounds": 0,
+        "_tokens": 0,
+    }
+
+
+def _finish_metrics(metrics: dict) -> dict:
+    """Return a group's counts with its rates computed and its working totals dropped."""
+    outcomes = metrics.pop("_outcomes")
+    tokens = metrics.pop("_tokens")
+    attempts = metrics["attempts"]
+    return {
+        **metrics,
+        "latents_per_reviewer": (
+            metrics["latents"] / metrics["reviewer_rounds"] if metrics["reviewer_rounds"] else None
+        ),
+        **{outcome: (n / attempts if attempts else None) for outcome, n in outcomes.items()},
+        "tokens_per_round": tokens / metrics["token_rounds"] if metrics["token_rounds"] else None,
     }
 
 

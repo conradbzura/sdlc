@@ -672,9 +672,8 @@ def _implement_reverted_directive(issue_number: int) -> str:
     remediation the loop reverted, which a retry must not repeat. An
     unreadable state, or a run with no revert, renders nothing.
     """
-    try:
-        state = iterate_state.load(iterate_state.state_path(issue_number))
-    except ValueError:
+    state = _iterate_state(issue_number)
+    if state is None:
         return ""
     reverts = iterate_state.reverted_remediations(state)
     if not reverts:
@@ -821,7 +820,7 @@ def _render_rereview(
     # would carry EVERY finding of a round run under another role, forever,
     # while still reporting progress. The document is already parsed here, so
     # the list is free.
-    seeded_roles = pr_state.parse_composition_roles(findings.path)
+    seeded_roles = list(pr_state.parse_composition_models(findings.path))
     coverage_note = None
     # An explicit empty list is an omission, not a request for no roles: it
     # would otherwise render a bare `Roles:` line AND suppress inheritance
@@ -1047,12 +1046,7 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
     ledger, and the remediations reverted since the last round, so a finding
     closed by a reverted remediation is restored to its tier.
     """
-    state = None
-    if issue_number is not None:
-        try:
-            state = iterate_state.load(iterate_state.state_path(issue_number))
-        except ValueError:
-            pass
+    state = _iterate_state(issue_number)
     push = state.get("push") if state is not None else None
     if push is None:
         push = _config_section("iterate")["push"]
@@ -1078,6 +1072,16 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
             )
         )
     return "\n".join(lines)
+
+
+def _iterate_state(issue_number: int | None) -> dict | None:
+    """Return the iterate run's state for an issue, `None` when there is no issue, no state file, or the state is malformed."""
+    if issue_number is None:
+        return None
+    try:
+        return iterate_state.load(iterate_state.state_path(issue_number))
+    except ValueError:
+        return None
 
 
 def _deferral_answers_clause(state: dict, answers: dict) -> str:
@@ -1198,7 +1202,8 @@ async def sdlc_review_register(token: str, reviewers: list[dict]) -> str:
     returned. Each reviewer is `{"role": "<stem>", "reviewer": "<name>"}`;
     on a re-review the server routes the seeded ids to them and returns the
     re-review dispatch protocol with the routing. Re-registering a name
-    replaces it. Refused after consolidation.
+    replaces it. In iterate mode it also returns one `Reviewer model: <m>`
+    line, the model for every reviewer spawn. Refused after consolidation.
     """
     path, record = _round_record(token)
     if record.get("consolidated_at"):
@@ -1220,17 +1225,27 @@ async def sdlc_review_register(token: str, reviewers: list[dict]) -> str:
             "on a re-review the server routes the seeded ids itself.",
             f"sdlc_review_register({token}, reviewers=[…]) with the entry corrected",
         ) from exc
+    if record.get("iterate"):
+        # Fixed at the first registration, the call that precedes every
+        # spawn, so finalize records the model the reviewers ran on even if
+        # the gate or the config changes mid-round.
+        record.setdefault("reviewer_model", _reviewer_model(record.get("issue")))
     dispatch_record.save(path, record)
     names = ", ".join(f"{r['reviewer']} ({r['role']})" for r in record["reviewers"])
     registered = f"Registered {len(record['reviewers'])} reviewer(s) for round {token}: {names}."
+    # The reviewer model arrives here, with the call that precedes every
+    # spawn, rather than with phase 1, whose iterate re-review return is at
+    # the return limit.
+    model = f"Reviewer model: {record['reviewer_model']}\n" if record.get("iterate") else ""
     if not record.get("seeded_document"):
+        head = f"{_record_phase(record, 'register')}\n---\n\n" if model else ""
         return (
-            f"{registered}\n"
+            f"{head}{registered}\n{model}"
             f"Next: spawn them (step 7); when every one has returned, sdlc_review_consolidate({token})."
         )
     skill = _record_phase(record, "register")
     return (
-        f"{skill}\n---\n\n{registered}\n"
+        f"{skill}\n---\n\n{registered}\n{model}"
         f"{_round_token_directive(token, next_calls=False)}\n"
         f"Seeded document: {record['seeded_document']}\n\n"
         f"{dispatch_record.render_routing(record)}\n\n"
@@ -1286,8 +1301,8 @@ async def sdlc_review_finalize(token: str) -> str:
     Call only after `sdlc_review_consolidate` for the same `Round token:`,
     once step 8 is done. The document's header carries the token; a round
     whose token was never finalized is refused by `sdlc_implement --review`,
-    `sdlc_review --verify` and `sdlc_iterate_round`. Refused before
-    consolidation.
+    `sdlc_review --verify` and `sdlc_iterate_round`. In iterate mode it
+    returns `Reviewer model: <m>`. Refused before consolidation.
     """
     path, record = _round_record(token)
     if not record.get("consolidated_at"):
@@ -1314,6 +1329,11 @@ async def sdlc_review_finalize(token: str) -> str:
     ]
     if record.get("seeded_document"):
         directives.append(f"Seeded document: {record['seeded_document']}")
+    if record.get("iterate"):
+        # The model registration fixed; a record written before the field
+        # reads it now.
+        model = record.get("reviewer_model") or _reviewer_model(record.get("issue"))
+        directives.append(f"Reviewer model: {model}")
     return (
         f"{skill}\n---\n\n" + "\n".join(directives)
         + f"\n\nReview document template:\n\n{_review_template(bool(record.get('iterate')))}"
@@ -1559,6 +1579,36 @@ def _token_spend(state: dict) -> tuple[iterate_state.TokenSpend | None, str | No
     return spend, None
 
 
+def _render_models(state: dict) -> str:
+    """Render the models a run's gate approved, and the session's model it was told."""
+    models = iterate_state.recorded_models(state)
+    told = state.get("session_model")
+    reviewer = models["reviewer"]
+    how = (
+        "no model passed; reviewers run on the session's"
+        if reviewer == "inherit"
+        else "passed to each reviewer spawn, checked against transcripts"
+    )
+    return (
+        f"reviewer {reviewer} ({how}), "
+        f"remediator {models['remediator']} (recorded, not enforced)"
+        f"{f'; session model {told}' if told else ''}"
+    )
+
+
+def _reviewer_model(issue_number: int | None) -> str:
+    """Return the model an iterate round's reviewers run on: the run's gate answer, else the config's.
+
+    Read from the run's state when one exists (`_iterate_state`,
+    `iterate.recorded_models`), otherwise from the config as it reads on
+    disk now.
+    """
+    state = _iterate_state(issue_number)
+    if state is not None:
+        return iterate_state.recorded_models(state)["reviewer"]
+    return iterate_state.approved_models(_config_section("iterate"), None)["reviewer"]
+
+
 def _control_round_state(state: dict) -> str:
     """Render the run's control round: approved or not, and recorded, due or not due."""
     approved = "approved" if state["budget"].get("control-round") else "not approved"
@@ -1597,6 +1647,7 @@ def _render_state(state: dict) -> str:
         f"Sessions: {', '.join(sessions) or 'none recorded'}",
         f"Caps: {json.dumps(state['caps'], sort_keys=True)}",
         f"Control round: {_control_round_state(state)}",
+        f"Models: {_render_models(state)}",
         f"Frozen: {'yes, at ' + state['frozen']['rev'] if state['frozen'] else 'not yet (round 1 freezes)'}",
         f"Rounds: {iterate_state.loop_round(state)}"
         f"{' (and the control round)' if iterate_state.find_control_round(state) else ''}",
@@ -1823,12 +1874,19 @@ async def sdlc_iterate_gate(
     token_counts: bool | None = None,
     control_round: bool | None = None,
     session_id: str | None = None,
+    models: dict[str, str] | None = None,
+    model: str | None = None,
 ) -> str:
-    """Record the iterate run's up-front gate: approved files, budget, push policy, control round.
+    """Record the iterate run's up-front gate: approved files, budget, push policy, control round, models.
 
     Only from the iterate skill's step 2, after the user approves; at a
     resume, to record a change the user approved or the session.
-    `session_id`: what `echo "$CLAUDE_CODE_SESSION_ID"` prints.
+    `session_id`: what `echo "$CLAUDE_CODE_SESSION_ID"` prints; `model`: yours,
+    an alias or a transcript model id (`opus`, `claude-opus-5-5`); `models`:
+    `{"reviewer", "remediator"}` → opus, sonnet, haiku, fable or inherit, a key
+    left out keeping the config's on the first call and the run's recorded value
+    at a resume; `remediator` is recorded, not enforced. An
+    unknown key or name is refused as `Gate not recorded`.
     """
     path = iterate_state.state_path(issue_number)
     session = _session(session_id)
@@ -1853,6 +1911,8 @@ async def sdlc_iterate_gate(
                 unreadable=unreadable,
                 session=session,
                 control_round=control_round,
+                models=models,
+                model=model,
                 root=Path.cwd(),
             )
         elif approved_files is None:
@@ -1883,6 +1943,8 @@ async def sdlc_iterate_gate(
                 control_round=(
                     caps["control-round"] if control_round is None else control_round
                 ),
+                models=models,
+                model=model,
                 root=Path.cwd(),
             )
     except Refusal:
@@ -1890,7 +1952,47 @@ async def sdlc_iterate_gate(
     except ValueError as exc:
         return f"Gate not recorded: {exc}"
     note = _save(path, state, issue_number)
-    return f"Gate recorded at {path}.\n{assumed}{_render_state(state)}{note}"
+    return (
+        f"Gate recorded at {path}.\n{assumed}{_render_state(state)}\n"
+        f"{_remediator_note(state, projects)}{note}"
+    )
+
+
+def _remediator_note(state: dict, projects: Path) -> str:
+    """Render the gate's statement of the session's model and the remediator setting.
+
+    Remediation runs inline, in the main thread, so the loop cannot change
+    its model: `remediator` is recorded, not enforced, and a value naming
+    another model than the session's does not take effect.
+    """
+    try:
+        records = iterate_state.transcript_models(state, projects, cwd=Path.cwd())
+    except iterate_state.TranscriptsUnavailable:
+        records = None
+    session, found = iterate_state.resolve_session_model(state, records)
+    source = {
+        "transcripts": "from the session transcript",
+        "gate": "as you named it",
+    }.get(found, "no readable transcript and no `model` passed")
+    remediator = iterate_state.recorded_models(state)["remediator"]
+    line = (
+        f"Session model: {session or 'unknown'} ({source}). The remediator model "
+        f"({remediator}) is recorded, not enforced: remediation runs inline, in the main "
+        "thread, on the session's model."
+    )
+    if remediator == "inherit":
+        return line
+    if session is None:
+        line += (
+            f" Note: the session's model is unknown, so whether remediator {remediator} takes "
+            "effect cannot be checked; pass `model=` (your own model) to the gate."
+        )
+    elif iterate_state.model_alias(session) != remediator:
+        line += (
+            f" Note: remediator {remediator} will not take effect; remediation runs on {session}. "
+            "If that is not the model the approved plan stated, tell the user and ask whether to proceed."
+        )
+    return line
 
 
 @_tool("Freeze the iterate judge", idempotent=True, gh=True)
@@ -2018,7 +2120,9 @@ async def sdlc_iterate_round(
     Only from the iterate skill, after every review round, with its document
     path; `tokens_used` only if reported (else counted from transcripts);
     `control=True` for the control round.
-    The verdict names the next step. Refused as `not-a-round-document`,
+    The verdict names the next step. Each of the round's models notes (a
+    reviewer on another model than its Composition line names, a role with no
+    model there, transcripts unavailable) is a `Note:`. Refused as `not-a-round-document`,
     `not-frozen`, `unsealed-round` or `not-a-control-round`.
     """
     path = iterate_state.state_path(issue_number)
@@ -2080,6 +2184,14 @@ async def sdlc_iterate_round(
                 note = _save(path, _escalate_check(state, sha, violations), issue_number)
                 return _check_report(sha, violations) + note + commit_note
         spend, unavailable = (None, None) if tokens_used is not None or repeat else _token_spend(state)
+        models = None if repeat else iterate_state.round_models(
+            state,
+            review_document,
+            iterate_state.projects_dir(),
+            control=control,
+            cwd=Path.cwd(),
+            records=spend.models if spend is not None else None,
+        )
         state, verdict = iterate_state.record_round(
             state,
             document,
@@ -2088,6 +2200,7 @@ async def sdlc_iterate_round(
             unavailable=unavailable,
             head=attribution.round_head(review_document),
             control=control,
+            models=models,
         )
     except dispatch_record.UnsealedRound as exc:
         raise Refusal.unsealed(
@@ -2155,6 +2268,8 @@ async def sdlc_iterate_round(
             f"round; a review-quality metric no stop condition reads{noise}"
         )
     lines.extend(f"Note: {item}" for item in verdict.notes)
+    if not verdict.repeat:
+        lines.extend(f"Note: {item}" for item in (recorded.get("models") or {}).get("notes", []))
     return "\n".join(lines) + note + commit_note
 
 

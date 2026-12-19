@@ -18,6 +18,12 @@ from sdlc import dispatch_record, guides
 # in `server`, because `render_findings` bounds its own return by it.
 RETURN_LIMIT = 50_000
 
+# A model name as a Composition line records it and the iterate gate takes it:
+# an Agent-tool alias (`opus`) or a transcript's `message.model`
+# (`claude-opus-5-5`). One definition, so the writer's check and the reader's
+# parse cannot drift.
+MODEL_NAME = r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,99}"
+
 
 class GhUnavailable(Exception):
     """Raised when ``gh`` is missing, unauthenticated, or returns an unexpected error.
@@ -648,7 +654,7 @@ _LEDGER_ENTRY = re.compile(r"^\s*[-*]\s+`(?P<id>[^`\s]+)`(?:\s*—\s*(?P<rest>.*
 #   1. EVERY scanner over review-document text matches structure only on lines
 #      where `in_fence` is False. There are four — `_extract_field`,
 #      `_extract_issue`, `_extract_remediation` and `parse_review_document` —
-#      plus `_composition_line` over the header, which `parse_composition_roles`
+#      plus `_composition_line` over the header, which `parse_composition_models`
 #      and `parse_reviewers_per_role` share. A scanner added without the mask
 #      reads a quoted sample as document structure.
 #   2. EVERY generator that embeds text this package did not write — a GitHub
@@ -1107,44 +1113,49 @@ def _extract_remediation(body: str) -> str:
 # parsed as no roles at all and the re-review fell back to general-purpose
 # without saying so.
 _COMPOSITION_ROLES = re.compile(r"role\(s\)\s+(?P<roles>[^(\n]*)")
+# A backticked role stem, followed in an iterate round by the model its
+# reviewers ran on, unbackticked so the stems read the same either way:
+# ``role(s) `general-purpose` on sonnet, `python` on sonnet (…)``.
+_COMPOSITION_STEM = re.compile(rf"`(?P<role>[^`]+)`(?:\s+on\s+(?P<model>{MODEL_NAME}))?")
 
 
-def parse_composition_roles(path: str | Path) -> list[str]:
-    """Return the role stems named on a review document's Composition line.
+def parse_composition_models(path: str | Path) -> dict[str, str | None]:
+    """Return each role on a review document's Composition line, in order, with its reviewers' model.
 
     The header records the composition a round ran under, e.g. ``Composition: 5
     reviewer(s) per role across role(s) `aie` (5 × 1 = 5 …)``. A re-review that
-    does not inherit these dispatches the wrong lens entirely: every seeded
-    finding whose originating role is absent carries unexamined, forever, while
-    each pass still reports progress.
+    does not inherit these roles dispatches the wrong lens entirely: every
+    seeded finding whose originating role is absent carries unexamined,
+    forever, while each pass still reports progress. The keys, in order, are
+    the roles to inherit.
 
     The line is identified by carrying both the literal ``Composition`` and the
     literal ``role(s)``, outside any code fence, and the FIRST such line
-    decides — see rule 1 above.
+    decides — see rule 1 above. Every backticked role stem on it is a key:
+    mapped to the model written after it as ``on <model>`` (``inherit``
+    included), ``None`` when none is — a document written outside iterate
+    mode, or before models were recorded. An unfilled template's ``<role>``
+    placeholders are not roles.
 
-    Returns ``[]`` when no such line is present or when it names no backticked
-    stem, which the caller treats as "nothing to inherit" rather than as an
-    error — an older document may predate the line. That empty result is what
-    raises the endpoint's coverage warning, so it is the reportable outcome for
-    a malformed header, not a reason to keep scanning.
+    Returns ``{}`` when no such line is present or when it names no
+    backticked stem, which a caller treats as "nothing to inherit" rather
+    than as an error — an older document may predate the line. That empty
+    result is what raises the endpoint's coverage warning, so it is the
+    reportable outcome for a malformed header, not a reason to keep scanning.
     """
     line = _composition_line(Path(path).read_text().splitlines())
-    if line is None:
-        return []
-    match = _COMPOSITION_ROLES.search(line)
+    match = _COMPOSITION_ROLES.search(line) if line is not None else None
     if match is None:
-        return []
-    stems = [
-        stem.strip() for stem in re.findall(r"`([^`]+)`", match.group("roles"))
-    ]
-    # An unfilled template still has its `<role-a>` placeholders. Treat those
-    # as nothing to inherit rather than dispatching a role by that name, which
-    # no `guide-map.role` entry could ever match.
-    return [
-        stem
-        for stem in stems
-        if stem and not (stem.startswith("<") and stem.endswith(">"))
-    ]
+        return {}
+    models: dict[str, str | None] = {}
+    for m in _COMPOSITION_STEM.finditer(match.group("roles")):
+        stem = m.group("role").strip()
+        # An unfilled template still has its `<role-a>` placeholders. Treat
+        # those as nothing to inherit rather than dispatching a role by that
+        # name, which no `guide-map.role` entry could ever match.
+        if stem and not (stem.startswith("<") and stem.endswith(">")):
+            models.setdefault(stem, m.group("model"))
+    return models
 
 
 def parse_review_document(
@@ -1363,7 +1374,7 @@ _REVIEWERS_PER_ROLE = re.compile(r"Composition:\s*`?(?P<n>\d+)`?\s*reviewer")
 def parse_reviewers_per_role(path: str | Path) -> int | None:
     """Return the reviewers per role a document's Composition line records.
 
-    The line is selected as ``parse_composition_roles`` selects it — the first
+    The line is selected as ``parse_composition_models`` selects it — the first
     line outside a fence carrying both ``Composition`` and ``role(s)`` — so a
     finding body that quotes a Composition line cannot stand in for a header.
     ``None`` when there is no such line or it does not state a number.

@@ -43,10 +43,12 @@ The second of the review's three phases, returned by `sdlc_review_consolidate(<R
 Run step 8, then call `sdlc_review_finalize(<Round token>)`: it returns steps 9–11 and the review-document template. Do not write the document before that call.
 <!-- phase:end -->
 <!-- phase: register -->
+<!-- rereview:begin -->
 # Review Skill — re-review dispatch
 
 Returned by `sdlc_review_register(<Round token>, …)` on a re-review, before any reviewer is spawned. It completes the dispatch return's step 7 for a seeded round: the two-turn dispatch, the phase-2 message, and — below the rule — the seeded findings' enumeration and the server's routing of them to the reviewers you registered. **It is not self-contained:** the reviewer brief, the arguments and steps 1–6 are the dispatch return's, earlier in this conversation. Read it before spawning anyone.
 
+<!-- rereview:end -->
 <!-- phase:end -->
 <!-- phase: finalize -->
 # Review Skill — phase 3: finalize
@@ -210,6 +212,9 @@ The MCP endpoint appends the following below this skill prompt. **Exactly one** 
 <!-- phase: register -->
 ### What this return appends
 
+<!-- iterate:begin -->
+- `Reviewer model: <m>` — *(iterate only)* the model this run's reviewers run on: pass `<m>` as the Agent call's `model` on every reviewer spawn, a fresh round's and a re-review's phase 1 alike, or no `model` for `inherit`, which runs them on this session's model. Phase 3 repeats it for the Composition line.
+<!-- iterate:end -->
 <!-- rereview:begin -->
 - `Seeded findings (<N>) —` followed by one `id | severity | recorded roles` line per seeded finding, then `Routing —` with, per role, its registered reviewers and the seeded ids each is dispatched — *(re-review only)* appended by `sdlc_review_register` below this text, from the seeded document as the server parsed it when it minted the round. It is the authoritative enumeration: a finding absent from it is absent from this pass, so do NOT re-derive the set from the file. An `Unrouted` line names any id whose recorded roles have no registered reviewer; those carry unexamined. **Step 7(0) states what the enumeration does and does not carry.**
 - `Seeded-role coverage warning: …` — *(re-review only)* arrives with the dispatch return's directives (see its Arguments); count its roles' findings in `<u>` at step 8.
@@ -504,7 +509,7 @@ For each role, spawn **N independent reviewer subagents** (N = reviewers per rol
 
 *Why: `sdlc://review-rationale` §R14.4 — read it before deriving how much scope to hand a reviewer, or before withholding an extension you are unsure of.*
 
-**Register the dispatch before spawning any reviewer.** Call `sdlc_review_register(<Round token>, reviewers=[{"role": "<stem>", "reviewer": "<stem>-<n>"}, …])` naming every reviewer you are about to spawn. **(re-review)** The server routes the seeded ids to them itself, and its return carries the re-review dispatch protocol, the seeded enumeration and the routing: read it before spawning anyone. The server writes them into the round's dispatch record, which survives context compaction and a server restart, so step 8's count of the reviewers dispatched a finding rests on that record rather than on recall; `sdlc_review_consolidate` refuses a round with no registered reviewer. Registering again before step 8 adds reviewers, or replaces the one with the same `reviewer` name.
+**Register the dispatch, and read its return, before spawning any reviewer.** Call `sdlc_review_register(<Round token>, reviewers=[{"role": "<stem>", "reviewer": "<stem>-<n>"}, …])` naming every reviewer you are about to spawn. **(re-review)** The server routes the seeded ids to them itself, and its return carries the re-review dispatch protocol, the seeded enumeration and the routing. The server writes them into the round's dispatch record, which survives context compaction and a server restart, so step 8's count of the reviewers dispatched a finding rests on that record rather than on recall; `sdlc_review_consolidate` refuses a round with no registered reviewer. Registering again before step 8 adds reviewers, or replaces the one with the same `reviewer` name.
 
 **Claude Code:** Spawn each reviewer with the Agent tool, named and described by its registered `<stem>-<n>`, concurrently where the tool allows. A reviewer is spawned into a fresh, isolated context: it inherits none of your reads, so every input it needs MUST be interpolated into its brief (fill every `<…>` placeholder before spawning). Each reviewer's brief MUST include:
 
@@ -534,9 +539,9 @@ For each role, spawn **N independent reviewer subagents** (N = reviewers per rol
 
 <!-- phase:end -->
 <!-- phase: register -->
+<!-- rereview:begin -->
 ### 7. Dispatch reviewer subagents — the re-review protocol
 
-<!-- rereview:begin -->
 **(re-review) 0. Know what the seeded enumeration carries, and what it does not.** It carries each seeded finding's id, severity and recorded roles, and the server's routing of those ids to the reviewers you registered. Nothing else of the seeded document is in this conversation: titles, references, `Tests to add` lines, the seeded round's own `## Pass <k> — cross-cutting decisions` section and the **Rejected in earlier passes**, **Retired ids** and **Closed this round** ledgers are read from the `Seeded document:` file itself.
 
 *Why: `sdlc://review-rationale` §R15.1 — read it before treating the enumeration as the document.*
@@ -577,6 +582,9 @@ That ordering is **structural, not an instruction**. A brief is read as a single
    *Why: `sdlc://review-rationale` §R7.4 — read it if a reviewer returns fewer dispositions than you dispatched.*
 
 **Claude Code:** spawn a **`general-purpose`** subagent with the Agent tool, named and described by its registered `<stem>-<n>`, for phase 1 — **never a fork**, which inherits this context including the seeded enumeration and voids the blindness this dispatch exists to create — then continue that same agent with `SendMessage` for phase 2. Here the guarantee is **structural**, and it is worth stating precisely rather than overstating: **the phase-1 prompt contains no seeded-finding text, and the phase-1 brief forbids reading `.sdlc/reviews/`**. Both halves rest on the reviewer starting from a fresh context, so the type is named here rather than left to the harness default.
+<!-- iterate:begin -->
+**(iterate)** Spawn each with `model` set from `Reviewer model:` (none for `inherit`).
+<!-- iterate:end -->
 
 **Other LLM assistants:** where agent messaging is unavailable, run the two phases as two separate inline passes per role, and do not read the seeded set until the phase-1 findings are written down. **The guarantee is NOT the same on this path, and this skill will not claim it is.** The ordering here is instructional, and instructional ordering is better than none, but it is not blindness. Two consequences follow and both are mandatory: step 8's rediscovery-outranks-close weighting does NOT apply to a role run inline — treat such a rediscovery as ordinary agreement — and the pass header MUST record that phase-1 blindness was unavailable for those roles, so a later pass reading the document knows which weighting was in force.
 
@@ -716,7 +724,10 @@ The main session agent (NOT a reviewer) merges every reviewer's findings into on
 
 - Populate the document header and fill the **cross-cutting decisions** section, headed `## Pass <k> — cross-cutting decisions` with `<k>` the `Review round:` directive — the same number the pass line carries. It holds this round's decisions only. *Why: `sdlc://review-rationale` §R15.4 — read it if you expected an earlier round's cross-cutting section in this document.* Fill it following the bundled template appended below this prompt exactly. **The template is the one enumeration of the header's shape** — fill every field it carries and do not work from a list restated here. A local enumeration outcompetes a general "follow the template" directive, and the two that used to be here were each shorter than the template by several load-bearing fields. **(PR mode)** also fill the **fixup mapping** section, and take the branch commit map from step 2. **(paths mode)** identify the reviewed paths in place of the PR / HEAD-sha / Closes line; **omit the branch-commit-map line, every finding's `Touched commit`, and the entire fixup-mapping section** — none of them have meaning without a PR. Keep the severity tiers, stable IDs, references, evidence, and remediation checklists exactly as in PR mode.
 
-  **The Composition line is machine-read, so its shape is a contract.** `sdlc_review --verify` parses it to inherit the roles this round ran under, so the next pass dispatches them without the user restating `--roles`. Render the role stems **backticked and comma-separated, immediately after the literal `role(s)`**, and put nothing but stems between that literal and the opening parenthesis. A line it cannot read yields no roles, and the pass falls back to `general-purpose`: every seeded finding raised by another role then carries unexamined while the pass still reports progress. The endpoint says so when it happens (`Seeded-role coverage warning`), but the cheap fix is upstream: write the line in this shape every round.
+  **The Composition line is machine-read, so its shape is a contract.** `sdlc_review --verify` parses it to inherit the roles this round ran under, so the next pass dispatches them without the user restating `--roles`. Render the role stems **backticked and comma-separated, immediately after the literal `role(s)`**, and put nothing between that literal and the opening parenthesis but the stems and, in iterate mode, each stem's ` on <m>`. A line it cannot read yields no roles, and the pass falls back to `general-purpose`: every seeded finding raised by another role then carries unexamined while the pass still reports progress. The endpoint says so when it happens (`Seeded-role coverage warning`), but the cheap fix is upstream: write the line in this shape every round.
+  <!-- iterate:begin -->
+  **(iterate)** Follow each role stem with ` on <m>`, `<m>` the `Reviewer model:` directive below, unbackticked so the stems parse as before: ``role(s) `general-purpose` on sonnet, `python` on sonnet (…)``. The ledger reads each role's model from it.
+  <!-- iterate:end -->
 
 <!-- phase:end -->
 <!-- phase: consolidate -->

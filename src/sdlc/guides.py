@@ -57,9 +57,16 @@ ITERATE_KEYS = set(ITERATE_INT_KEYS) | {
     "budget",
     "push",
     "control-round",
+    "models",
 }
 ITERATE_BUDGET_KEYS = {"wall-clock", "tokens"}
 PUSH_POLICIES = ("never", "each-round")
+# `iterate.models`: who each model setting applies to, and the values the
+# Agent tool's `model` takes, plus `inherit` — no `model`, so the agent runs
+# on the session's.
+ITERATE_MODEL_KEYS = ("reviewer", "remediator")
+MODEL_ALIASES = ("opus", "sonnet", "haiku", "fable")
+MODEL_CHOICES = (*MODEL_ALIASES, "inherit")
 
 
 @dataclass(frozen=True)
@@ -124,8 +131,9 @@ def merge_configs(default: dict, user: dict | None) -> dict:
     default's. Inside a namespace, pattern keys are merged shallowly so a user
     pattern key replaces the default's same-pattern entry while disjoint keys
     coexist. ``iterate``: key by key — a user key replaces the default's, and
-    ``iterate.budget`` merges the same way one level down, so a user who sets
-    only ``tokens`` keeps the default ``wall-clock``. ``subsystems``: pattern
+    ``iterate.budget`` and ``iterate.models`` merge the same way one level
+    down, so a user who sets only ``tokens`` keeps the default
+    ``wall-clock``. ``subsystems``: pattern
     keys merged shallowly, as inside a ``guide-map`` namespace.
     """
     merged = copy.deepcopy(default)
@@ -142,8 +150,8 @@ def merge_configs(default: dict, user: dict | None) -> dict:
     if "iterate" in user:
         merged_iterate = merged.setdefault("iterate", {})
         for key, value in user["iterate"].items():
-            if key == "budget":
-                merged_iterate.setdefault("budget", {}).update(value)
+            if key in ("budget", "models"):
+                merged_iterate.setdefault(key, {}).update(value)
             else:
                 merged_iterate[key] = value
     return merged
@@ -332,6 +340,24 @@ def parse_duration(value: str) -> int:
     return seconds
 
 
+def models_problem(models: object, field: str = "iterate.models") -> str | None:
+    """Return what is wrong with a models setting, ``None`` when nothing is.
+
+    The setting must be an object of `ITERATE_MODEL_KEYS` keys only, each
+    value a `MODEL_CHOICES` name. ``field`` names the setting in the
+    message: ``iterate.models`` in the config, ``models`` at the gate.
+    """
+    if not isinstance(models, dict):
+        return f"'{field}' must be an object"
+    unknown = set(models) - set(ITERATE_MODEL_KEYS)
+    if unknown:
+        return f"'{field}' has unknown keys: {sorted(unknown)} (allowed: {sorted(ITERATE_MODEL_KEYS)})"
+    for key, value in models.items():
+        if value not in MODEL_CHOICES:
+            return f"'{field}.{key}' must be one of {list(MODEL_CHOICES)}, not {value!r}"
+    return None
+
+
 def _resolve_user_guides_dir(
     config: dict,
     cwd: Path,
@@ -460,6 +486,8 @@ def _validate_iterate(section: object, path: Path) -> None:
         raise ValueError(
             f"{path}: 'iterate.push' must be one of {list(PUSH_POLICIES)}"
         )
+    if "models" in section and (problem := models_problem(section["models"])) is not None:
+        raise ValueError(f"{path}: {problem}")
     if "budget" in section:
         budget = section["budget"]
         if not isinstance(budget, dict):

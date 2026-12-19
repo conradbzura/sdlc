@@ -22,6 +22,7 @@
     "max-stage-attempts": 3,
     "latent-release-from-round": 3,
     "control-round": false,
+    "models": { "reviewer": "inherit", "remediator": "inherit" },
     "budget": { "wall-clock": "2h", "tokens": null },
     "push": "never"
   }

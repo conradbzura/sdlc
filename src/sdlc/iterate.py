@@ -122,10 +122,19 @@ SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
 
 # The caps the run's state snapshots at the gate and refreshes at a resume.
-# `budget` and `push` are excluded from the refresh report: the run enforces
-# what the user approved at the gate, recorded under `budget` and `push`, and
-# only `sdlc_iterate_gate` changes those.
-_GATE_KEYS = ("budget", "push")
+# `budget`, `push` and `models` are excluded from the refresh report: the run
+# enforces what the user approved at the gate, recorded under `budget`,
+# `push` and `models`, and only `sdlc_iterate_gate` changes those.
+_GATE_KEYS = ("budget", "push", "models")
+
+# A model the agent names for its own session: a transcript's `message.model`
+# (`claude-opus-5-5`) or an alias (`opus`). Any id of `pr_state.MODEL_NAME`'s
+# shape otherwise, since the server cannot know every model id.
+_MODEL_NAME = re.compile(pr_state.MODEL_NAME)
+
+# Claude Code writes `<synthetic>` as `message.model` on records no model
+# produced; they name no model.
+_SYNTHETIC_MODEL = "<synthetic>"
 
 # The history events that do not move the loop forward. A resume reports the
 # escalation recorded by the last `resume` entry when only these follow it.
@@ -195,6 +204,20 @@ class TranscriptsUnavailable(ValueError):
 
 
 @dataclass(frozen=True)
+class TranscriptModels:
+    """The models a run's transcripts record, read once (`transcript_models`).
+
+    ``main`` is ``(at, model)`` for each assistant record of every recorded
+    session's main transcript; ``subagents`` is, for each subagent
+    transcript, its name and description (`_agent_labels`) with its own
+    ``(at, model)`` records. Unwindowed: each reader applies its own window.
+    """
+
+    main: list[tuple[datetime, str]]
+    subagents: list[tuple[list[str], list[tuple[datetime, str]]]]
+
+
+@dataclass(frozen=True)
 class TokenSpend:
     """What a run's sessions and their subagents spent, from the transcripts.
 
@@ -202,7 +225,8 @@ class TokenSpend:
     weight, rounded; ``raw`` the unweighted total per field. ``turns``
     counts requests, ``rebuilds`` the turns after a transcript's first
     whose cache write is over half its context. ``by_role`` is the weighted
-    total per `TOKEN_ROLES` role.
+    total per `TOKEN_ROLES` role. ``models`` is what the same pass read of
+    the transcripts' models, for `round_models`; ``None`` when not read.
     """
 
     weighted: int
@@ -210,6 +234,7 @@ class TokenSpend:
     turns: int
     rebuilds: int
     by_role: dict[str, int]
+    models: TranscriptModels | None = None
 
 
 @dataclass(frozen=True)
@@ -317,6 +342,8 @@ def new_state(
     unreadable: Iterable[str] | None = None,
     session: str | None = None,
     control_round: bool = False,
+    models: Mapping[str, str] | None = None,
+    model: str | None = None,
     root: Path | None = None,
     now: datetime | None = None,
 ) -> dict:
@@ -334,7 +361,11 @@ def new_state(
     Code session that drives the run, the first of ``sessions``; one that is
     not a session id raises ``ValueError``.
     ``control_round`` is whether the user approved the same-code control
-    round, which costs one review round (`check_control`).
+    round, which costs one review round (`check_control`). ``models`` is
+    what the user approved for ``reviewer`` and ``remediator``, each key
+    missing from it taken from ``caps["models"]`` (else ``inherit``); and
+    ``model`` the session's model as the agent names it, which the rounds
+    record when no transcript says (`round_models`).
     Raises ``ValueError`` on a budget with no enforceable cap unless
     ``uncapped`` is set — the loop never runs uncapped without an explicit
     yes — and on an empty approved file set, which would make every
@@ -354,6 +385,8 @@ def new_state(
         token_counts=token_counts,
         transcripts=bool(transcripts),
         unreadable=unreadable or (),
+        models=models,
+        model=model,
     )
     moment = _now(now)
     return {
@@ -371,6 +404,8 @@ def new_state(
             "control-round": control_round,
         },
         "caps": copy.deepcopy(caps),
+        "models": approved_models(caps, models),
+        "session_model": model,
         "clock": {"elapsed": 0, "since": timestamp(moment)},
         "tokens_used": None,
         "tokens_source": None,
@@ -406,6 +441,8 @@ def amend_gate(
     unreadable: Iterable[str] | None = None,
     session: str | None = None,
     control_round: bool | None = None,
+    models: Mapping[str, str] | None = None,
+    model: str | None = None,
     root: Path | None = None,
     now: datetime | None = None,
 ) -> dict:
@@ -421,7 +458,8 @@ def amend_gate(
     ``unreadable`` names the sessions, this one included, whose transcript
     is missing or unreadable (`unreadable_transcripts`): the transcripts are
     readable when it names none and a session is recorded, and ``None``
-    keeps the recorded answer.
+    keeps the recorded answer. ``models`` changes the ``reviewer`` or
+    ``remediator`` it names, and ``model`` the session's model.
     """
     unreadable = None if unreadable is None else list(unreadable)
     state = copy.deepcopy(state)
@@ -451,6 +489,8 @@ def amend_gate(
         token_counts=new_counts,
         transcripts=new_transcripts,
         unreadable=unreadable or (),
+        models=models,
+        model=model,
     )
     changed: dict = {}
     if approved_files is not None:
@@ -459,6 +499,15 @@ def amend_gate(
     if push is not None:
         state["push"] = push
         changed["push"] = push
+    run_models = recorded_models(state)
+    for key, value in (models or {}).items():
+        if run_models.get(key) != value:
+            run_models[key] = value
+            changed[f"{key}_model"] = value
+    state["models"] = run_models
+    if model is not None and state.get("session_model") != model:
+        state["session_model"] = model
+        changed["model"] = model
     if control_round is not None and budget.get("control-round", False) != control_round:
         budget["control-round"] = control_round
         changed["control-round"] = control_round
@@ -492,6 +541,39 @@ def resolve_budget_value(
     if value == clear:
         return None
     return value
+
+
+def approved_models(caps: Mapping, models: Mapping[str, str] | None) -> dict[str, str]:
+    """Return the ``reviewer`` and ``remediator`` models a run records at its gate.
+
+    Each is what the user approved in ``models``, else the config's
+    ``iterate.models`` value in ``caps``, else ``inherit``.
+    """
+    configured = caps.get("models") or {}
+    models = models or {}
+    return {
+        key: models.get(key) or configured.get(key) or "inherit"
+        for key in guides.ITERATE_MODEL_KEYS
+    }
+
+
+def recorded_models(state: dict) -> dict[str, str]:
+    """Return a copy of the models a run's gate recorded, else the defaults its caps give (`approved_models`)."""
+    return dict(state.get("models") or approved_models(state["caps"], None))
+
+
+def model_alias(model: str | None) -> str | None:
+    """Return the Agent-tool alias a model id belongs to, else the id itself.
+
+    ``claude-sonnet-5-5`` is ``sonnet``; ``inherit``, an unknown id and
+    ``None`` are returned unchanged. Rounds are compared by alias, so a
+    reviewer set to ``opus`` and a session whose transcript says
+    ``claude-opus-5-5`` fall in one group.
+    """
+    if not model:
+        return None
+    lowered = model.lower()
+    return next((alias for alias in guides.MODEL_ALIASES if alias in lowered), model)
 
 
 def refresh_caps(state: dict, caps: dict) -> tuple[dict, dict]:
@@ -655,35 +737,27 @@ def token_spend(
     every session's main transcript before any subagent's. Each subagent
     is charged to the role `_agent_role` gives it; every other transcript
     is ``main``. Each role's weighted total is rounded once and
-    ``weighted`` is their sum, so the roles add up to it.
+    ``weighted`` is their sum, so the roles add up to it. The same pass
+    collects the transcripts' models (``models``, `TranscriptModels`).
 
     Raises `TranscriptsUnavailable` — never a zero count — when no session
     is recorded, a session's main transcript cannot be found, or any
     transcript cannot be read.
     """
-    sessions = list(state.get("sessions") or [])
-    if not sessions:
-        raise TranscriptsUnavailable("no Claude Code session is recorded for the run")
+    sessions = _read_sessions(state, projects, cwd)
     windows = active_intervals(state, now)
-    reviewer_names = [re.compile(rf"\b{re.escape(r)}-\d+\b") for r in roles]
+    reviewer_names = [_reviewer_pattern(r) for r in roles]
     raw = dict.fromkeys(TOKEN_WEIGHTS, 0)
     by_role = dict.fromkeys(TOKEN_ROLES, 0.0)
     turns = rebuilds = 0
     counted: set[str] = set()
-    mains = []
-    for session in sessions:
-        main = find_transcript(projects, session, cwd)
-        if main is None:
-            raise TranscriptsUnavailable(f"no transcript of session {session} under {projects}")
-        # One pass over the main transcript yields its mention and its usage.
-        since, usage = _read_transcript(main, state["issue"])
-        mains.append((main, since, usage))
-    costs = [(_cost(usage, windows, since, counted), "main") for _, since, usage in mains]
-    for main, since, _ in mains:
-        folder = main.with_suffix("") / "subagents"
-        for path in sorted(folder.rglob("*.jsonl")) if folder.is_dir() else ():
-            _, usage = _read_transcript(path)
-            costs.append((_cost(usage, windows, since, counted), _agent_role(path, reviewer_names)))
+    costs = [
+        (_cost(usage, windows, since, counted), "main")
+        for (since, usage, _), _ in sessions
+    ]
+    for (since, _, _), subagents in sessions:
+        for _, labels, (_, usage, _) in subagents:
+            costs.append((_cost(usage, windows, since, counted), _agent_role(labels, reviewer_names)))
     for cost, role in costs:
         turns += cost.turns
         rebuilds += cost.rebuilds
@@ -697,7 +771,133 @@ def token_spend(
         turns=turns,
         rebuilds=rebuilds,
         by_role=rounded,
+        models=_models_of(sessions),
     )
+
+
+def transcript_models(state: dict, projects: Path, *, cwd: Path | None = None) -> TranscriptModels:
+    """Return the models the run's transcripts record (`TranscriptModels`).
+
+    Raises `TranscriptsUnavailable` like `token_spend` (`_session_transcripts`).
+    """
+    return _models_of(_read_sessions(state, projects, cwd))
+
+
+def resolve_session_model(
+    state: dict,
+    records: TranscriptModels | None,
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> tuple[str | None, str | None]:
+    """Return the main thread's model and where it came from: ``(model, source)``.
+
+    The latest model ``records`` (the transcripts, `transcript_models`)
+    hold inside ``since``–``until``, with source ``transcripts``; else the
+    ``model`` the gate recorded (``session_model``), with source ``gate``;
+    else ``(None, None)``. ``records`` is ``None`` when the transcripts
+    could not be read: the caller reads them, since what an unreadable
+    transcript means is its own to say.
+    """
+    found = _latest_model(records.main, since, until) if records is not None else None
+    if found:
+        return found, "transcripts"
+    if state.get("session_model"):
+        return state["session_model"], "gate"
+    return None, None
+
+
+def round_models(
+    state: dict,
+    document_path: str,
+    projects: Path,
+    *,
+    control: bool = False,
+    cwd: Path | None = None,
+    now: datetime | None = None,
+    records: TranscriptModels | None = None,
+) -> dict:
+    """Return the models behind the round about to be recorded from ``document_path``.
+
+    ``reviewers`` maps each role on the round's Composition line to the
+    model written after it (`pr_state.parse_composition_models`); a role it
+    names without one takes the run's reviewer model (`recorded_models`),
+    with a ``notes`` entry saying so, so the transcript check below still
+    runs and the record names what ran. ``inherit`` resolves to the main
+    thread's model, which the reviewers then ran on, and stays ``inherit``
+    when that is unknown. ``consolidator`` is the main thread's model since
+    the previous round (`resolve_session_model`). ``remediator`` is the
+    same model — remediation runs in the main thread — and ``None`` on loop
+    round 1 and on the control round, which no remediation precedes. Every
+    value is a `model_alias`.
+
+    ``records`` are the transcripts' models when the caller has read them
+    already (`TokenSpend.models`); otherwise they are read here. Where the
+    transcripts are readable, each reviewer subagent of a role that ran in
+    the round's window — the round's reviewers are named and described
+    ``<role>-<n>`` — is checked against the role's model: a
+    ``message.model`` of another alias is a ``notes`` entry, since an Agent
+    call can fall back to the session's model without saying so, and the
+    role is recorded under what ran — the observed alias, or the aliases
+    joined with ``+`` when its reviewers ran on more than one — so a
+    comparison groups the round by the model that reviewed it. A round that
+    names a model other than ``inherit`` but whose transcripts cannot be
+    read notes that too. ``source`` is ``transcripts`` when the main
+    thread's model came from them, ``gate`` when from the gate, ``None``
+    when neither said.
+    """
+    try:
+        written = pr_state.parse_composition_models(document_path)
+    except OSError:
+        written = {}
+    roles = list(written)
+    since = _last_round_at(state)
+    until = _now(now)
+    notes: list[str] = []
+    run_reviewer = recorded_models(state)["reviewer"]
+    for role in roles:
+        if written[role] is None:
+            written[role] = run_reviewer
+            notes.append(
+                f"the Composition line names no model for {role}; recorded the run's "
+                f"reviewer model ({run_reviewer})"
+            )
+    observed: dict[str, list[str]] = {}
+    try:
+        if records is None:
+            records = transcript_models(state, projects, cwd=cwd)
+        observed = _reviewer_models(records, roles, since=since, until=until)
+    except TranscriptsUnavailable as exc:
+        records = None
+        if any(value not in (None, "inherit") for value in written.values()):
+            notes.append(f"reviewer models not checked against the transcripts: {exc}")
+    main, source = resolve_session_model(state, records, since=since, until=until)
+    main = model_alias(main)
+    reviewers: dict[str, str | None] = {}
+    for role in roles:
+        value = written.get(role)
+        expected = (main or value) if value == "inherit" else model_alias(value)
+        reviewers[role] = expected
+        if expected in (None, "inherit"):
+            continue
+        ran = observed.get(role, [])
+        for model in ran:
+            if model_alias(model) != expected:
+                notes.append(
+                    f"a {role} reviewer ran on {model}, not {expected}: the Agent call's "
+                    "model did not take effect"
+                )
+        aliases = sorted({model_alias(model) for model in ran})
+        if aliases and aliases != [expected]:
+            reviewers[role] = "+".join(aliases)
+    first = not control and loop_round(state) == 0
+    return {
+        "reviewers": reviewers,
+        "consolidator": main,
+        "remediator": None if control or first else main,
+        "source": source,
+        "notes": notes,
+    }
 
 
 def sessions_with(sessions: Iterable[str], session: str | None) -> list[str]:
@@ -1294,7 +1494,7 @@ def tier_basis_counts(entries: list[dict]) -> dict:
 def composition(path: str) -> tuple[int | None, list[str]]:
     """Return a round document's reviewers per role and roles; ``(None, [])`` when unreadable."""
     try:
-        return pr_state.parse_reviewers_per_role(path), pr_state.parse_composition_roles(path)
+        return pr_state.parse_reviewers_per_role(path), list(pr_state.parse_composition_models(path))
     except OSError:
         return None, []
 
@@ -1390,6 +1590,7 @@ def record_round(
     unavailable: str | None = None,
     head: str | None = None,
     control: bool = False,
+    models: dict | None = None,
     now: datetime | None = None,
 ) -> tuple[dict, RoundVerdict]:
     """Fold a review round into ``state`` and decide what the loop does next.
@@ -1459,7 +1660,9 @@ def record_round(
     the transcripts could not be counted (`_count_lost` says when that is a
     ``budget`` stop instead).
 
-    ``head`` is the commit the round reviewed, from its metadata.
+    ``head`` is the commit the round reviewed, from its metadata, and
+    ``models`` the models behind it (`round_models`), recorded in its
+    summary as given.
     Recording is idempotent: when ``document`` is the round recorded last,
     the state is returned unchanged with that round's stored verdict, marked
     ``repeat``, so a retried call cannot count a round twice.
@@ -1474,6 +1677,7 @@ def record_round(
     summary["loop_round"] = number
     summary["control"] = control
     summary["head"] = head
+    summary["models"] = models
     summary["checked"] = len(state.get("checked", []))
     previous = state["rounds"][-1] if state["rounds"] else None
     pending_ids = {p["id"] for p in summary["pending"]}
@@ -2030,6 +2234,8 @@ def _validate_gate(
     token_counts: bool,
     transcripts: bool = False,
     unreadable: Iterable[str] = (),
+    models: Mapping[str, str] | None = None,
+    model: str | None = None,
 ) -> None:
     """Raise ``ValueError`` when what the gate would record breaks its rules.
 
@@ -2059,6 +2265,11 @@ def _validate_gate(
         )
     if not approved_files:
         raise ValueError("The approved file set is empty: every remediation would escalate.")
+    problem = guides.models_problem(models or {}, "models")
+    if problem is not None:
+        raise ValueError(problem)
+    if model is not None and not _MODEL_NAME.fullmatch(model):
+        raise ValueError(f"model must name the session's model, such as `opus` or `claude-opus-5-5`, not {model!r}")
 
 
 def _normalise_approved(entries: list[str], root: Path | None) -> list[str]:
@@ -2101,19 +2312,24 @@ def _transcript_records(path: Path) -> Iterable[dict]:
 
 def _read_transcript(
     path: Path, issue_number: int | None = None
-) -> tuple[datetime | None, list[tuple[datetime, str | None, dict]]]:
-    """Return a transcript's mention of the issue's run and its usage records, in one pass.
+) -> tuple[
+    datetime | None, list[tuple[datetime, str | None, dict]], list[tuple[datetime, str]]
+]:
+    """Return a transcript's mention of the issue's run, its usage records and its models, in one pass.
 
     The mention is the time of the first assistant tool call to one of the
     run's tools for ``issue_number`` — never a tool's output or a user
     record, which can name any run; ``None`` when there is none or no issue
     is given. It is when a session's count starts (`token_spend`). Each
     usage record is ``(at, request, usage)`` for an assistant message that
-    carries a timestamp and a usage block.
+    carries a timestamp and a usage block. Each model record is ``(at,
+    model)`` for an assistant message that carries a timestamp and a model;
+    a missing model or Claude Code's ``<synthetic>`` placeholder is skipped.
     """
     mention: datetime | None = None
     mentioned = issue_number is None
     usage: list[tuple[datetime, str | None, dict]] = []
+    models: list[tuple[datetime, str]] = []
     for record in _transcript_records(path):
         message = record.get("message")
         if record.get("type") != "assistant" or not isinstance(message, dict):
@@ -2121,9 +2337,14 @@ def _read_transcript(
         at = _record_time(record)
         if not mentioned and _calls_run(message, issue_number):
             mention, mentioned = at, True
-        if at is not None and isinstance(message.get("usage"), dict):
+        if at is None:
+            continue
+        if isinstance(message.get("usage"), dict):
             usage.append((at, record.get("requestId") or record.get("uuid"), message["usage"]))
-    return mention, usage
+        model = message.get("model")
+        if isinstance(model, str) and model and model != _SYNTHETIC_MODEL:
+            models.append((at, model))
+    return mention, usage, models
 
 
 # A transcript record that calls one of the run's tools: the mention a
@@ -2187,6 +2408,133 @@ def _cost(
     return _TranscriptCost(turns=len(usage), weighted=weighted, raw=raw, rebuilds=rebuilds)
 
 
+def _session_transcripts(
+    state: dict, projects: Path, cwd: Path | None
+) -> list[tuple[Path, list[Path]]]:
+    """Return each recorded session's main transcript with its subagent transcripts.
+
+    The subagents are every ``*.jsonl`` under ``<session>/subagents/``, at
+    any depth, sorted. Every session's main transcript is found before any
+    is returned. Raises `TranscriptsUnavailable` when no session is
+    recorded or a session's main transcript cannot be found.
+    """
+    sessions = list(state.get("sessions") or [])
+    if not sessions:
+        raise TranscriptsUnavailable("no Claude Code session is recorded for the run")
+    found = []
+    for session in sessions:
+        main = find_transcript(projects, session, cwd)
+        if main is None:
+            raise TranscriptsUnavailable(f"no transcript of session {session} under {projects}")
+        folder = main.with_suffix("") / "subagents"
+        found.append((main, sorted(folder.rglob("*.jsonl")) if folder.is_dir() else []))
+    return found
+
+
+# One read transcript, as `_read_transcript` returns it.
+_Read = tuple[
+    datetime | None, list[tuple[datetime, str | None, dict]], list[tuple[datetime, str]]
+]
+
+
+def _read_sessions(
+    state: dict, projects: Path, cwd: Path | None
+) -> list[tuple[_Read, list[tuple[Path, list[str], _Read]]]]:
+    """Read every recorded session's transcripts once: the walk `token_spend` and `transcript_models` share.
+
+    Per session, its main transcript read with the run's issue (so the read
+    carries the session's mention), and each subagent transcript's path,
+    labels (`_agent_labels`) and read, in `_session_transcripts`' order.
+    Raises `TranscriptsUnavailable` like `_session_transcripts`.
+    """
+    return [
+        (
+            _read_transcript(main, state["issue"]),
+            [(path, _agent_labels(path), _read_transcript(path)) for path in subagents],
+        )
+        for main, subagents in _session_transcripts(state, projects, cwd)
+    ]
+
+
+def _models_of(
+    sessions: list[tuple[_Read, list[tuple[Path, list[str], _Read]]]],
+) -> TranscriptModels:
+    """Return the models `_read_sessions`' reads record (`TranscriptModels`)."""
+    return TranscriptModels(
+        main=[record for (_, _, models), _ in sessions for record in models],
+        subagents=[
+            (labels, models) for _, subagents in sessions for _, labels, (_, _, models) in subagents
+        ],
+    )
+
+
+def _reviewer_pattern(role: str) -> re.Pattern:
+    """Return the pattern of a role's reviewer name, ``<role>-<n>``."""
+    return re.compile(rf"\b{re.escape(role)}-\d+\b")
+
+
+def _in_window(
+    records: list[tuple[datetime, str]], since: datetime | None, until: datetime | None
+) -> list[tuple[datetime, str]]:
+    """Return the ``(at, model)`` records inside the window.
+
+    The window is open at ``since`` and closed at ``until``; a bound that is
+    ``None`` is no bound.
+    """
+    return [
+        (at, model)
+        for at, model in records
+        if (since is None or at > since) and (until is None or at <= until)
+    ]
+
+
+def _latest_model(
+    records: list[tuple[datetime, str]], since: datetime | None, until: datetime | None
+) -> str | None:
+    """Return the model of the latest record inside the window, ``None`` when there is none."""
+    latest: tuple[datetime, str] | None = None
+    for at, model in _in_window(records, since, until):
+        if latest is None or at >= latest[0]:
+            latest = (at, model)
+    return latest[1] if latest is not None else None
+
+
+def _reviewer_models(
+    records: TranscriptModels,
+    roles: list[str],
+    *,
+    since: datetime | None,
+    until: datetime | None,
+) -> dict[str, list[str]]:
+    """Return the models each role's reviewer subagents ran on inside the window.
+
+    A subagent belongs to a role when its metadata's name or description
+    names ``<role>-<n>``, as `_agent_role` reads it; each model is listed
+    once per role.
+    """
+    patterns = {role: _reviewer_pattern(role) for role in roles}
+    found: dict[str, list[str]] = {}
+    for labels, models in records.subagents:
+        role = next(
+            (r for r, p in patterns.items() if any(p.search(label) for label in labels)), None
+        )
+        if role is None:
+            continue
+        for _, model in _in_window(models, since, until):
+            if model not in found.setdefault(role, []):
+                found[role].append(model)
+    return found
+
+
+def _last_round_at(state: dict) -> datetime | None:
+    """Return when the run last recorded a round, else when it started; ``None`` for neither."""
+    for entry in reversed(state.get("history") or []):
+        if entry.get("event") == "round":
+            return _parse_iso(entry["at"])
+    started = state.get("started_at")
+    return _parse_iso(started) if started else None
+
+
 def _record_time(record: dict) -> datetime | None:
     """Return a transcript record's timestamp, or ``None`` when it has none."""
     value = record.get("timestamp")
@@ -2209,24 +2557,28 @@ def _count(value: object) -> int:
 _REVIEWER_WORD = re.compile(r"^\s*review(?:er)?s?\b", re.IGNORECASE)
 
 
-def _agent_role(path: Path, reviewer_names: list[re.Pattern]) -> str:
-    """Return a subagent transcript's `TOKEN_ROLES` role from the metadata beside it.
+def _agent_role(labels: list[str], reviewer_names: list[re.Pattern]) -> str:
+    """Return a subagent's `TOKEN_ROLES` role from its metadata's labels (`_agent_labels`).
 
     A ``<role>-<n>`` name or description is a reviewer; failing that, so is
     a name or description that starts with the word "review". Every other
     subagent is ``other``.
     """
-    try:
-        meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = {}
-    meta = meta if isinstance(meta, dict) else {}
-    labels = [str(meta.get(key) or "") for key in ("name", "description")]
     if any(p.search(label) for label in labels for p in reviewer_names):
         return "reviewers"
     if any(_REVIEWER_WORD.search(label) for label in labels):
         return "reviewers"
     return "other"
+
+
+def _agent_labels(path: Path) -> list[str]:
+    """Return a subagent transcript's name and description, from the metadata beside it."""
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    meta = meta if isinstance(meta, dict) else {}
+    return [str(meta.get(key) or "") for key in ("name", "description")]
 
 
 def _check_session(session: str | None) -> str | None:
