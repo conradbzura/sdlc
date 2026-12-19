@@ -2,18 +2,18 @@
 
 This spike asks whether the iterate ledger and the finding facets can show, at a glance, what a chain of review rounds is about and how its findings moved: which subsystems generate churn, what kinds of problem recur, and which remediations caused regressions. It builds the candidates the issue names from real archived rounds, measures the one facet that rests on judgement, and recommends where the overview should live.
 
-Everything here is prototype code. It is not packaged (`pyproject.toml` builds `src/sdlc` only) and no tool calls it. The spike changes the shipped package in four places. The main one is the nature taxonomy (see **Facet reliability**), which reaches the legend's copies in the review template, AGENTS.md and the root README, and the `review.md` and `iterate.py` wording about a retired value. The other three are `pr_state` accessors the spike would otherwise reach into or copy, and that the follow-up's tool will need too: `pr_state.iterations`, formerly the private `_iterations`, lists the reviews in a directory; `pr_state.rounds`, formerly the private `_rounds`, lists the rounds of a review on disk; and `pr_state.nature_values` parses the values any taxonomy file defines, so the spike can grade a candidate taxonomy with the parser `NATURES` is built from.
+The overview and the overlay have since been promoted into the package: `src/sdlc/overview.py` and `src/sdlc/overlay.py`, behind the `sdlc_review_overview` tool, with the ledger additions below recorded at schema 8 and the residue relation recorded as a `**Residue of:**` line. What follows is the spike's record as it ran. Everything here is prototype code. It is not packaged (`pyproject.toml` builds `src/sdlc` only) and no tool calls it. The spike changes the shipped package in four places. The main one is the nature taxonomy (see **Facet reliability**), which reaches the legend's copies in the review template, AGENTS.md and the root README, and the `review.md` and `iterate.py` wording about a retired value. The other three are `pr_state` accessors the spike would otherwise reach into or copy, and that the overview tool now uses: `pr_state.iterations`, formerly the private `_iterations`, lists the reviews in a directory; `pr_state.rounds`, formerly the private `_rounds`, lists the rounds of a review on disk; and `pr_state.nature_values` parses the values any taxonomy file defines, so the spike can grade a candidate taxonomy with the parser `NATURES` is built from.
 
 ## What was built
 
 | Module | What it does |
 |--------|--------------|
 | `chains.py` | Finds every review chain under `.sdlc/reviews/` and feeds each one to the real `sdlc.ledger.build` through a minimal finished run state, so the ledger rendered is the one an iterate run writes. Then it adds what the overview needs and the ledger lacks (see **What the ledger is missing**). |
-| `natures.py` | The double-blind agreement check on `nature`: grading prompts, answer parsing, per-category agreement, Cohen's kappa, and the categories to drop. |
+| `natures.py` | The double-blind agreement check on `nature`: grading prompts, answer parsing, per-category agreement, Cohen's kappa, and the categories to drop; and for the cross-model re-measure, the consolidator-assigned natures, the isolated grader and the displaced-problem match count. |
 | `graph.py` | A deterministic stand-in knowledge graph in Understand-Anything's format, built at any commit: `file:`, `class:`, `function:` and Markdown `section:` nodes with `lineRange`, `contains` / `imports` / `calls` edges, and one layer per subsystem. Also the nodes a diff changed, and one-hop neighbourhoods. |
 | `overlay.py` | The `findings-overlay.json` prototype and the suspected-regression hint, with an evaluation against the residues consolidators stated. |
 | `overview.py` | The self-contained HTML overview: inline SVG, no external script, opens from disk. |
-| `__main__.py` | `grade` runs the agreement check; `build` writes the ledgers, overlays, hint evaluation and overview. |
+| `__main__.py` | `grade` runs the agreement check; `build` writes the ledgers, overlays, hint evaluation and overview; `remeasure` runs the cross-model `nature` re-measure. |
 
 Run it from the repository root. Every output goes under `--out`; nothing is written to the repository.
 
@@ -21,6 +21,8 @@ Run it from the repository root. Every output goes under `--out`; nothing is wri
 uv run python -m spikes.findings_overview grade --reviews .sdlc/reviews --out <dir>/natures
 uv run python -m spikes.findings_overview build --reviews .sdlc/reviews --repo . --natures <dir>/natures/run.json --out <dir>/out
 ```
+
+`remeasure` is the cross-model re-measure **Remaining work** asks for: the consolidator-assigned natures of the chains that carry them are one grader, and one grader of another model (`--model`, default `sonnet`) runs with `--bare` and `--strict-mcp-config`, so it needs `ANTHROPIC_API_KEY` or an `apiKeyHelper`. It writes `remeasure.json` with the agreement per category, the categories to drop, the `correctness` ↔ `docs-drift` disagreements and the displaced-problem nature test's match rate (`uv run python -m spikes.findings_overview remeasure --reviews .sdlc/reviews --out <dir>`).
 
 `grade` runs two headless `claude -p --model opus --tools ""` consolidators per issue from a scratch directory. That isolates what the graders can reach, not everything they receive: with no built-in tools they cannot read the repository or the rounds, and running from a scratch directory keeps project instructions out, but user-level instructions, auto-memory, hooks and user-scope MCP servers still load, the same for both graders.
 
@@ -170,7 +172,9 @@ To draw these views from the ledger alone, the spike had to add four things the 
 
 ### Remaining work
 
-The remaining work, to be filed as one follow-up issue to #44, covers:
+Filed as #50: the tool, the ledger additions, the residue line and the overlay shipped there; the re-measure is supported by `remeasure` but has not been run.
+
+The work the spike handed on, as listed for the follow-up (all but the re-measure shipped in #50):
 
 - **The `sdlc_review_overview` tool and its views.** A deterministic tool that writes `overview-<#>.html` beside the ledger, with the alluvial chart, open findings by origin, the subsystem × nature heatmap, the causal graph, the findings timeline and the optional layer view, deriving a ledger from the round documents when no iterate run wrote one.
 - **The ledger additions.** Per finding `title` and `reference`; per round `rejected` and `outcomes`; and a schema bump.
