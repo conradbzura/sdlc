@@ -17,7 +17,7 @@ Addresses are the `R<n>` ids, not the headings. `review.md` cites `§R4.3`; the 
 
 ## R1. Modes, markers and the re-review layer
 
-Reviewing before reconciling is what keeps the prior round from setting the agenda for this one, and withholding the seeded set is what makes that ordering real rather than merely instructed. This skill is the **sixth** stage, invoked after the PR has been created and is ready for review. Nothing is posted to GitHub, but the document IS consumed by the `implement` skill: in PR mode a later `sdlc_implement <N>` reads the latest `review-<iteration>.md` for the closing issue straight off disk and routes to `implement-feedback`, walking each finding's pre-selected remediation through a per-finding approval gate (`--review <int>` selects an earlier iteration). Paths-mode documents are not keyed to an issue and so are not picked up automatically; read and apply those directly.
+Reviewing before reconciling is what keeps the prior round from setting the agenda for this one, and withholding the seeded set is what makes that ordering real rather than merely instructed. This skill is the **sixth** stage, invoked after the PR has been created and is ready for review. Nothing is posted to GitHub, but the document IS consumed by the `implement` skill: in PR mode a later `sdlc_implement <N>` reads the latest round of the latest review for the closing issue straight off disk and routes to `implement-feedback`, walking each finding's pre-selected remediation through a per-finding approval gate (`--review <int>` selects an earlier review). Paths-mode documents are not keyed to an issue and so are not picked up automatically; read and apply those directly.
 
 ## R3. Arguments — the directive dictionary's fine print
 
@@ -185,7 +185,7 @@ Relatedness cannot be computed, and the party best placed to judge it is the one
 
 ## R15. Incremental disclosure — why the document is outlined rather than dumped
 
-The review document became the largest artifact in the pipeline without anyone measuring it. At 55 findings this chain's own `review-1.md` rendered to 108,405 bytes — more than the whole fresh review prompt, which #37 had just spent thirteen commits cutting to 102,452. Every budget in the suite watched a file the project writes; none watched the file the pipeline writes, and that is the one that grows with every pass of every chain.
+The review document became the largest artifact in the pipeline without anyone measuring it. At 55 findings this chain's own round-1 document rendered to 108,405 bytes — more than the whole fresh review prompt, which #37 had just spent thirteen commits cutting to 102,452. Every budget in the suite watched a file the project writes; none watched the file the pipeline writes, and that is the one that grows with every pass of every chain.
 
 No consumer ever needed it whole. A re-review routes seeded findings by originating role and composes one phase-2 message at a time; each reviewer sees only its own role's subset; the implement walk takes findings one at a time behind an approval gate it already had. Every consumer was already incremental. Only the injection was not.
 
