@@ -127,6 +127,37 @@ class OriginRequest:
     held: dict[str, bool] = field(default_factory=dict)
 
 
+@dataclass
+class Hunk:
+    """One hunk of a ``-U0`` diff (`diff_files`).
+
+    ``old_start`` / ``old_count`` and ``new_start`` / ``new_count`` are its
+    header's ranges (an omitted count is 1); ``lines`` are its body lines,
+    each with its ``+`` or ``-`` sign.
+    """
+
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DiffFile:
+    """One file of a ``-U0`` diff (`diff_files`).
+
+    ``old`` and ``new`` are its paths before and after, ``None`` for
+    ``/dev/null`` (a new or a deleted file); a rename is read from its
+    ``rename from`` / ``rename to`` lines, so a pure rename, which has no
+    hunks, still names both.
+    """
+
+    old: str | None
+    new: str | None
+    hunks: tuple[Hunk, ...]
+
+
 def parse_origin(text: str | None) -> Origin:
     """Read an ``**Origin:**`` value; ``None`` or an unknown word is ``unrecorded``."""
     if not text:
@@ -285,8 +316,54 @@ def diff_lines(diff: str) -> dict[str, tuple[list[str], list[str]]]:
     return files
 
 
-# A unified diff's hunk header: where the hunk's new side starts (`diff_hunks`).
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,\d+)? @@")
+# A unified diff's hunk header: its old and new ranges, a count omitted when it is 1 (`diff_files`).
+_HUNK = re.compile(r"^@@ -(?P<old>\d+)(?:,(?P<old_count>\d+))? \+(?P<new>\d+)(?:,(?P<new_count>\d+))? @@")
+
+
+def diff_files(diff: str) -> Iterator[DiffFile]:
+    """Yield each file of a ``-U0`` diff with its old and new paths and its hunks.
+
+    File headers are read only between a ``diff --git`` line and the first
+    hunk, so a removed line that itself begins ``--`` is not mistaken for
+    one. A hunk header that does not parse starts no hunk, and its body is
+    dropped. The diff MUST come from `git`, which prints paths unquoted.
+    """
+    paths: list[str | None] | None = None
+    hunks: list[Hunk] = []
+    hunk: Hunk | None = None
+    in_header = False
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            if paths is not None:
+                yield DiffFile(paths[0], paths[1], tuple(hunks))
+            paths, hunks, hunk, in_header = [None, None], [], None, True
+        elif paths is None:
+            continue
+        elif in_header and line.startswith("rename from "):
+            paths[0] = line.removeprefix("rename from ")
+        elif in_header and line.startswith("rename to "):
+            paths[1] = line.removeprefix("rename to ")
+        elif in_header and line.startswith(("--- ", "+++ ")):
+            # Git ends a header path that contains a space with a tab.
+            path = line[4:].rstrip("\t")
+            side = 0 if line.startswith("--- ") else 1
+            paths[side] = None if path == "/dev/null" else path.removeprefix("ab"[side] + "/")
+        elif line.startswith("@@"):
+            in_header = False
+            match = _HUNK.match(line)
+            hunk = None
+            if match is not None:
+                hunk = Hunk(
+                    int(match["old"]),
+                    int(match["old_count"]) if match["old_count"] is not None else 1,
+                    int(match["new"]),
+                    int(match["new_count"]) if match["new_count"] is not None else 1,
+                )
+                hunks.append(hunk)
+        elif hunk is not None:
+            hunk.lines.append(line)
+    if paths is not None:
+        yield DiffFile(paths[0], paths[1], tuple(hunks))
 
 
 def diff_hunks(diff: str) -> Iterator[tuple[str, str, int, str]]:
@@ -295,30 +372,20 @@ def diff_hunks(diff: str) -> Iterator[tuple[str, str, int, str]]:
     ``sign`` is ``"+"`` or ``"-"``; ``line`` is the new-side line number an
     added line takes, or for a removed line the new-side position it was
     removed at. ``path`` is the new path, or the old one for a deleted
-    file. File headers are read only between a ``diff --git`` line and the
-    first hunk, so a removed line that itself begins ``--`` is not mistaken
-    for one. The diff MUST come from `git`, which prints paths unquoted.
+    file. Read with `diff_files`, so the diff MUST come from `git`.
     """
-    current: str | None = None
-    in_header = False
-    number = 0
-    for line in diff.splitlines():
-        if line.startswith("diff --git "):
-            in_header, current = True, None
-        elif in_header and line.startswith(("--- ", "+++ ")):
-            # Git ends a header path that contains a space with a tab.
-            path = line[4:].rstrip("\t")
-            if path != "/dev/null":
-                current = path[2:] if path.startswith(("a/", "b/")) else path
-        elif line.startswith("@@"):
-            in_header = False
-            hunk = _HUNK.match(line)
-            number = int(hunk.group("start")) if hunk else 0
-        elif current is not None and not in_header and line[:1] == "+":
-            yield current, "+", number, line[1:]
-            number += 1
-        elif current is not None and not in_header and line[:1] == "-":
-            yield current, "-", number, line[1:]
+    for file in diff_files(diff):
+        path = file.new or file.old
+        if path is None:
+            continue
+        for hunk in file.hunks:
+            number = hunk.new_start
+            for line in hunk.lines:
+                if line[:1] == "+":
+                    yield path, "+", number, line[1:]
+                    number += 1
+                elif line[:1] == "-":
+                    yield path, "-", number, line[1:]
 
 
 def is_dirty(repo: Path) -> bool:
