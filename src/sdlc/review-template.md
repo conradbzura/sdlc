@@ -3,6 +3,9 @@
 **Pass <k>** — <B> blocking, <A> advisory, <I> incidental open. Closed <c>, rejected <r>, added <a>, carried unexamined <u> this pass.
 
 Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>` → `<base-ref>`, Closes #<issue>) at HEAD `<sha>`. Composition: `<reviewers-per-role>` reviewer(s) per role across role(s) `<role-a>`, `<role-b>`, … (`<reviewers-per-role> × <role-count>` reviewer subagents total). Findings are deduped within each role, merged across roles, and grouped by severity tier (blocking first). Each role's findings are confined to the files mapped to it in `guide-map.role`; any file may be read for context. The Scope line below records what each role actually covered.
+<!-- iterate:begin -->
+<(iterate) Write ` on <model>` after each role stem in the Composition sentence above, unbackticked — ``role(s) `<role-a>` on <model>, …`` — and omit this line.>
+<!-- iterate:end -->
 
 **Round token:** `<Round token>`
 

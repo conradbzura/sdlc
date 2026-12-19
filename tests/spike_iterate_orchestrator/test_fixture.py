@@ -61,4 +61,4 @@ def test_seeded_should_parse_as_a_review_document_with_two_blocking_and_one_advi
 
     # Assert
     assert {f.id: f.severity for f in parsed.findings} == {"B1": "blocking", "B2": "blocking", "A1": "advisory"}
-    assert pr_state.parse_composition_roles(path) == ["general-purpose"]
+    assert list(pr_state.parse_composition_models(path)) == ["general-purpose"]

@@ -22,7 +22,8 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
-from sdlc.server import PHASES, review_phase
+from sdlc import pr_state
+from sdlc.server import PHASES, review_phase, review_template
 from skill_text import (
     AGENTS,
     RATIONALE,
@@ -3378,7 +3379,7 @@ def test_review_phase_should_register_the_dispatch_before_spawning():
         Its step 7 and step 2 are read.
     Then:
         Step 7 should register every reviewer with sdlc_review_register
-        before any is spawned; step 2's metadata should record the round
+        and read its return before any is spawned; step 2's metadata should record the round
         token and say a resumed round reruns the block.
     """
     # Arrange
@@ -3389,10 +3390,36 @@ def test_review_phase_should_register_the_dispatch_before_spawning():
     step2 = text.split("#### Record the reviewed state (all modes)", 1)[1].split("\n### 3.", 1)[0]
 
     # Assert
-    assert "**Register the dispatch before spawning any reviewer.**" in step7
+    assert "**Register the dispatch, and read its return, before spawning any reviewer.**" in step7
     assert "sdlc_review_register(<Round token>, reviewers=[" in step7
     assert '"round_token": "<Round token>",' in step2
     assert "a resumed round MUST run it again" in step2
+
+
+def test_review_phase_should_name_the_reviewer_model_where_an_iterate_re_review_spawns():
+    """Test the re-review spawn instruction names the Agent call's model only in iterate mode.
+
+    Given:
+        The register phase of a re-review, assembled with and without
+        iterate mode.
+    When:
+        The text after the Claude Code spawn sentence is read.
+    Then:
+        The iterate assembly should set the spawn's model from Reviewer
+        model:, and the ordinary one should not.
+    """
+    # Arrange
+    iterate = review_phase("register", rereview=True, iterate=True)
+    plain = review_phase("register", rereview=True, iterate=False)
+    spawn = "**Claude Code:** spawn a **`general-purpose`** subagent"
+
+    # Act
+    iterate_spawn = iterate.split(spawn, 1)[1].split("**Other LLM assistants:**", 1)[0]
+    plain_spawn = plain.split(spawn, 1)[1].split("**Other LLM assistants:**", 1)[0]
+
+    # Assert
+    assert "Spawn each with `model` set from `Reviewer model:` (none for `inherit`)" in iterate_spawn
+    assert "`model`" not in plain_spawn
 
 
 def test_review_phase_should_have_finalize_seal_the_round_with_its_token():
@@ -4005,3 +4032,152 @@ def test_the_blocking_defect_close_rule_should_name_the_confirmed_deferral_excep
     assert "Confirmed by user" in invariant
     assert "its own artifact cannot pin" in invariant
     assert "`record_round` still adds its closure to the batched confirmation" in pending
+
+
+# ---------------------------------------------------------------------------
+# The reviewer model (#57)
+# ---------------------------------------------------------------------------
+
+
+def test_review_skill_should_pass_the_reviewer_model_to_every_spawn_in_iterate_mode():
+    """Test the register phase tells the consolidator to spawn reviewers on the model.
+
+    Given:
+        The review skill's register phase, assembled for a fresh round and a
+        re-review, with and without iterate.
+    When:
+        It is read.
+    Then:
+        Only the iterate assemblies should describe the `Reviewer model:`
+        directive, say to pass it as the Agent call's `model` on every
+        reviewer spawn, a fresh round's as well as a re-review's (the fresh
+        iterate return included), and to pass none for `inherit`.
+    """
+    # Arrange
+    assemblies = {
+        (rereview, iterate): review_phase("register", rereview=rereview, iterate=iterate)
+        for rereview in (False, True)
+        for iterate in (False, True)
+    }
+
+    # Act & assert
+    for (rereview, iterate), text in assemblies.items():
+        has = "- `Reviewer model: <m>` — *(iterate only)*" in text
+        assert has is iterate, (rereview, iterate)
+        if iterate:
+            bullet = _line(text, "- `Reviewer model: <m>`")
+            assert "pass `<m>` as the Agent call's `model` on every reviewer spawn" in bullet
+            assert "a fresh round's and a re-review's phase 1 alike" in bullet
+            assert "no `model` for `inherit`" in bullet
+            assert "Phase 3 repeats it for the Composition line" in bullet
+
+
+def test_review_skill_should_keep_the_rereview_protocol_out_of_a_fresh_register_return():
+    """Test a fresh iterate round's register return carries only what applies to it.
+
+    Given:
+        The register phase assembled for a fresh iterate round and for an
+        iterate re-review.
+    When:
+        They are read.
+    Then:
+        The re-review header and protocol should be in the re-review only.
+    """
+    # Act
+    fresh = review_phase("register", rereview=False, iterate=True)
+    rereview = review_phase("register", rereview=True, iterate=True)
+
+    # Assert
+    for heading in ("# Review Skill — re-review dispatch", "### 7. Dispatch reviewer subagents — the re-review protocol"):
+        assert heading not in fresh
+        assert heading in rereview
+
+
+def test_review_skill_should_record_the_reviewer_model_on_the_composition_line_in_iterate_mode():
+    """Test the finalize phase writes each role's model on the Composition line.
+
+    Given:
+        The finalize phase with and without iterate.
+    When:
+        It is read.
+    Then:
+        Only the iterate assembly should say to follow each role stem with
+        ` on <m>` from the `Reviewer model:` directive, unbackticked so the
+        stems parse as before, and show the shape.
+    """
+    # Act
+    iterate = review_phase("finalize", rereview=False, iterate=True)
+    plain = review_phase("finalize", rereview=False, iterate=False)
+
+    # Assert
+    rule = _line(iterate, "  **(iterate)** Follow each role stem with ` on <m>`")
+    assert "the `Reviewer model:` directive" in rule
+    assert "unbackticked so the stems parse as before" in rule
+    assert "``role(s) `general-purpose` on sonnet, `python` on sonnet (…)``" in rule
+    assert "Follow each role stem with ` on <m>`" not in plain
+
+
+def test_review_skills_composition_example_should_parse_to_roles_and_models(tmp_path):
+    """Test the iterate example the skill shows parses to its roles and their models.
+
+    Given:
+        A Composition line built from the finalize phase's iterate example.
+    When:
+        parse_composition_models reads it.
+    Then:
+        The roles should be the backticked stems and each should map to
+        sonnet.
+    """
+    # Arrange
+    rule = _line(review_phase("finalize", rereview=False, iterate=True), "  **(iterate)** Follow each role stem")
+    example = re.search(r"``(role\(s\) .*?)``", rule).group(1)
+    document = tmp_path / "review-1.md"
+    document.write_text(f"# Review\n\nComposition: `1` reviewer(s) per role across {example}\n")
+
+    # Act
+    models = pr_state.parse_composition_models(document)
+
+    # Assert
+    assert list(models) == ["general-purpose", "python"]
+    assert models == {"general-purpose": "sonnet", "python": "sonnet"}
+
+
+async def test_review_template_should_give_the_composition_line_a_model_slot_in_iterate_mode_only():
+    """Test the template the consolidator fills carries each role's model only in an iterate round.
+
+    Given:
+        The review template.
+    When:
+        The review_template resource is read, and the template's iterate
+        spans are removed for an ordinary round.
+    Then:
+        The resource's iterate assembly should carry a placeholder asking for
+        ` on <model>` after each role stem, and the ordinary template should
+        not.
+    """
+    # Act
+    iterate = await review_template()
+    plain = re.sub(r"<!-- iterate:begin -->.*?<!-- iterate:end -->\n", "", TEMPLATE.read_text(), flags=re.DOTALL)
+
+    # Assert
+    assert "<(iterate) Write ` on <model>` after each role stem in the Composition sentence above" in iterate
+    assert "and omit this line.>" in iterate
+    assert " on <model>" not in plain
+
+
+def test_review_skills_composition_contract_should_admit_the_iterate_model():
+    """Test the Composition contract sentence allows the model the iterate span asks for.
+
+    Given:
+        The finalize phase assembled for an iterate round.
+    When:
+        The Composition contract is read.
+    Then:
+        It should admit each stem's ` on <m>` in iterate mode between the
+        literal and the parenthesis.
+    """
+    # Act
+    finalize = review_phase("finalize", rereview=False, iterate=True)
+
+    # Assert
+    assert "but the stems and, in iterate mode, each stem's ` on <m>`" in finalize

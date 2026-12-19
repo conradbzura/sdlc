@@ -373,7 +373,7 @@ def test_build_should_stamp_the_file_and_every_round(built):
 
     # Assert
     assert stamps == [(ledger.SCHEMA_VERSION, ledger.producer())] * 3
-    assert ledger.SCHEMA_VERSION == 5
+    assert ledger.SCHEMA_VERSION == 6
 
 
 def test_build_should_record_the_baseline_and_flag_an_under_powered_one(built):
@@ -935,7 +935,7 @@ def test_update_recorded_should_create_a_stamped_ledger_or_replace_the_section(t
     replaced = json.loads(path.read_text())
 
     # Assert
-    assert created["schema"] == 5 and created["producer"] == ledger.producer()
+    assert created["schema"] == 6 and created["producer"] == ledger.producer()
     assert created["recorded"] == _recorded()
     assert replaced["rounds"] == ["kept"] and replaced["recorded"] == ledger.empty_recorded()
 
@@ -1369,3 +1369,555 @@ def test_build_should_record_no_noise_floor_without_a_control_round(built):
     # Act & assert
     assert "noise_floor" not in built
     assert [(r["control"], r["noise"]) for r in built["rounds"]] == [(False, None), (False, None)]
+
+
+# ---------------------------------------------------------------------------
+# Models per round and the comparison by model
+# ---------------------------------------------------------------------------
+
+
+def test_build_should_record_each_rounds_models_and_the_gates_settings(tmp_path):
+    """Test the ledger carries the models behind each round and the gate's answer.
+
+    Given:
+        A state whose round 2 summary records its models and whose gate
+        approved a sonnet reviewer, and whose round 1 records none.
+    When:
+        The ledger is built.
+    Then:
+        Round 2 should carry its reviewers by role, consolidator,
+        remediator, source and notes; round 1 None; and the ledger the
+        gate's model settings.
+    """
+    # Arrange
+    paths = _write_rounds(tmp_path)
+    state = _state(paths)
+    models = {
+        "reviewers": {"general-purpose": "sonnet"},
+        "consolidator": "opus",
+        "remediator": "opus",
+        "source": "transcripts",
+        "notes": ["a general-purpose reviewer ran on claude-opus-5-5, not sonnet"],
+    }
+    state["rounds"][1]["models"] = models
+    state["models"] = {"reviewer": "sonnet", "remediator": "inherit"}
+
+    # Act
+    built = ledger.build(state, issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="state.json")
+
+    # Assert
+    first, second = built["rounds"]
+    assert first["models"] is None
+    assert second["models"] == models
+    assert built["model_settings"] == {"reviewer": "sonnet", "remediator": "inherit"}
+
+
+def test_build_should_record_no_model_settings_for_a_state_without_them(built):
+    """Test a run gated before models were recorded has none in its ledger.
+
+    Given:
+        A state with no models.
+    When:
+        The ledger is built.
+    Then:
+        model_settings should be None.
+    """
+    # Act & assert
+    assert built["model_settings"] is None
+
+
+def _round_entry(
+    *, reviewers=None, remediator=None, latent=(), attempts=(), tokens=None, verdict="continue", loop_round=1,
+    recorded=True, control=False,
+):
+    """Return a ledger round as compare_models reads it."""
+    entry = {
+        "loop_round": loop_round,
+        "control": control,
+        "latent": list(latent),
+        "attempts": [{"outcome": outcome} for outcome in attempts],
+        "budget": {"tokens_weighted": tokens},
+        "verdict": verdict,
+    }
+    if recorded:
+        entry["models"] = {"reviewers": dict(reviewers or {}), "remediator": remediator}
+    return entry
+
+
+def _ledger(*rounds, per_role=2, ended=None):
+    run = {"baseline": {"reviewers_per_role": per_role}, "rounds": list(rounds)}
+    if ended is not None:
+        run["resume"] = {"ended": ended}
+    return run
+
+
+def _two_model_ledgers():
+    """Return a clean sonnet-reviewer ledger and a clean opus-reviewer one, two reviewers per role."""
+    sonnet = _ledger(
+        _round_entry(reviewers={"general-purpose": "sonnet"}, tokens=1_000, loop_round=1),
+        _round_entry(reviewers={"general-purpose": "sonnet"}, remediator="opus", latent=["A2", "A3"],
+                     attempts=["strategy-right", "strategy-wrong"], tokens=1_300, loop_round=2),
+        _round_entry(reviewers={"general-purpose": "sonnet"}, remediator="opus", attempts=["strategy-right"],
+                     tokens=1_500, verdict="clean", loop_round=3),
+    )
+    opus = _ledger(
+        _round_entry(reviewers={"general-purpose": "claude-opus-5-5", "python": "opus"}, tokens=5_000, loop_round=1),
+        _round_entry(reviewers={"general-purpose": "opus", "python": "opus"}, remediator="opus",
+                     latent=["A9"], attempts=["execution-poor"], tokens=6_000, verdict="clean", loop_round=2),
+    )
+    return [sonnet, opus]
+
+
+def test_compare_models_should_group_rounds_by_reviewer_model():
+    """Test the reviewer grouping keys each model and counts its ledgers and rounds.
+
+    Given:
+        Two clean ledgers, one wholly on sonnet reviewers and one wholly on
+        opus, two reviewers per role, with latents, attempts and running
+        token totals per round.
+    When:
+        compare_models is called.
+    Then:
+        Each reviewer model should be a key, counting its ledgers and
+        rounds.
+    """
+    # Arrange
+    ledgers = _two_model_ledgers()
+
+    # Act
+    result = ledger.compare_models(ledgers)["reviewer"]
+
+    # Assert
+    assert set(result) == {"sonnet", "opus"}
+    assert result["sonnet"]["ledgers"] == 1 and result["sonnet"]["rounds"] == 3
+    assert result["opus"]["ledgers"] == 1 and result["opus"]["rounds"] == 2
+
+
+def test_compare_models_should_normalise_latents_per_reviewer():
+    """Test each model's latents are counted over the rounds after the first and normalised per reviewer.
+
+    Given:
+        Two clean ledgers, one wholly on sonnet reviewers and one wholly on
+        opus, two reviewers per role, with latents, attempts and running
+        token totals per round.
+    When:
+        compare_models is called.
+    Then:
+        Each model should count its latents over the rounds after the
+        first, and divide them per round per reviewer.
+    """
+    # Arrange
+    ledgers = _two_model_ledgers()
+
+    # Act
+    result = ledger.compare_models(ledgers)["reviewer"]
+
+    # Assert
+    assert result["sonnet"]["latent_rounds"] == 2 and result["sonnet"]["latents"] == 2
+    assert result["sonnet"]["latents_per_reviewer"] == 2 / (2 * 2)
+    assert result["opus"]["latents_per_reviewer"] == 1 / (2 * 2)
+
+
+def test_compare_models_should_share_outcomes_per_model():
+    """Test each model counts its attempts and each outcome's share of them.
+
+    Given:
+        Two clean ledgers, one wholly on sonnet reviewers and one wholly on
+        opus, two reviewers per role, with latents, attempts and running
+        token totals per round.
+    When:
+        compare_models is called.
+    Then:
+        Each model should count its attempts and give each outcome's
+        share of them.
+    """
+    # Arrange
+    ledgers = _two_model_ledgers()
+
+    # Act
+    result = ledger.compare_models(ledgers)["reviewer"]
+
+    # Assert
+    assert result["sonnet"]["attempts"] == 3
+    assert result["sonnet"]["strategy-right"] == 2 / 3
+    assert result["sonnet"]["strategy-wrong"] == 1 / 3
+    assert result["sonnet"]["execution-poor"] == 0
+    assert result["opus"]["execution-poor"] == 1
+
+
+def test_compare_models_should_list_rounds_to_clean():
+    """Test each model lists the loop rounds its ledgers took to come clean.
+
+    Given:
+        Two clean ledgers, one wholly on sonnet reviewers and one wholly on
+        opus, two reviewers per role, with latents, attempts and running
+        token totals per round.
+    When:
+        compare_models is called.
+    Then:
+        Each model should list its ledgers' loop rounds to clean.
+    """
+    # Arrange
+    ledgers = _two_model_ledgers()
+
+    # Act
+    result = ledger.compare_models(ledgers)["reviewer"]
+
+    # Assert
+    assert result["sonnet"]["rounds_to_clean"] == [3]
+    assert result["opus"]["rounds_to_clean"] == [2]
+
+
+def test_compare_models_should_average_tokens_per_round():
+    """Test each model averages the tokens its rounds spent, from the running totals.
+
+    Given:
+        Two clean ledgers, one wholly on sonnet reviewers and one wholly on
+        opus, two reviewers per role, with latents, attempts and running
+        token totals per round.
+    When:
+        compare_models is called.
+    Then:
+        Each model should average the tokens per round, taken as the
+        differences of the running totals.
+    """
+    # Arrange
+    ledgers = _two_model_ledgers()
+
+    # Act
+    result = ledger.compare_models(ledgers)["reviewer"]
+
+    # Assert
+    assert result["sonnet"]["tokens_per_round"] == (300 + 200) / 2
+    assert result["opus"]["tokens_per_round"] == 1_000
+
+
+def test_compare_models_should_group_a_ledger_without_models_as_unrecorded():
+    """Test a ledger written before schema 6 still counts, as unrecorded.
+
+    Given:
+        A ledger whose rounds carry no models field, with an attempt.
+    When:
+        compare_models is called.
+    Then:
+        Both groupings should hold its rounds under `unrecorded`.
+    """
+    # Arrange
+    old = _ledger(
+        _round_entry(recorded=False),
+        _round_entry(recorded=False, attempts=["strategy-right"], loop_round=2, verdict="clean"),
+    )
+
+    # Act
+    result = ledger.compare_models([old])
+
+    # Assert
+    assert list(result["reviewer"]) == [ledger.UNRECORDED_MODEL]
+    assert list(result["remediator"]) == [ledger.UNRECORDED_MODEL]
+    assert result["reviewer"]["unrecorded"]["rounds"] == 2
+    assert result["reviewer"]["unrecorded"]["strategy-right"] == 1
+    assert result["reviewer"]["unrecorded"]["rounds_to_clean"] == [2]
+
+
+def test_compare_models_should_leave_a_round_without_a_remediator_out_of_the_remediator_grouping():
+    """Test loop round 1 and the control round say nothing about a remediator.
+
+    Given:
+        A ledger whose first round records models with no remediator and
+        whose second records the remediator sonnet.
+    When:
+        compare_models is called.
+    Then:
+        The remediator grouping should count only the second round, under
+        sonnet, and no unrecorded group.
+    """
+    # Arrange
+    run = _ledger(
+        _round_entry(reviewers={"general-purpose": "opus"}),
+        _round_entry(reviewers={"general-purpose": "opus"}, remediator="claude-sonnet-5-5", loop_round=2),
+    )
+
+    # Act
+    result = ledger.compare_models([run])["remediator"]
+
+    # Assert
+    assert list(result) == ["sonnet"]
+    assert result["sonnet"]["rounds"] == 1
+
+
+def test_compare_models_should_group_a_later_round_with_an_unknown_remediator_as_unrecorded():
+    """Test a remediated round whose remediator is unknown is counted, not dropped.
+
+    Given:
+        A ledger whose loop round 1 and control round record no remediator,
+        as no remediation precedes them, and whose loop round 2 records
+        models with a null remediator and an attempt.
+    When:
+        compare_models is called.
+    Then:
+        The remediator grouping should count loop round 2 and its attempt
+        under `unrecorded`, and neither loop round 1 nor the control round.
+    """
+    # Arrange
+    run = _ledger(
+        _round_entry(reviewers={"general-purpose": "opus"}),
+        _round_entry(reviewers={"general-purpose": "opus"}, loop_round=2, attempts=["strategy-right"]),
+        _round_entry(reviewers={"general-purpose": "opus"}, loop_round=2, control=True),
+    )
+
+    # Act
+    result = ledger.compare_models([run])["remediator"]
+
+    # Assert
+    assert list(result) == [ledger.UNRECORDED_MODEL]
+    assert result["unrecorded"]["rounds"] == 1
+    assert result["unrecorded"]["attempts"] == 1
+
+
+def test_compare_models_should_join_a_rounds_mixed_reviewer_models():
+    """Test a round whose roles ran on different models is its own group.
+
+    Given:
+        A round whose general-purpose reviewers ran on sonnet and python
+        reviewers on opus.
+    When:
+        compare_models is called.
+    Then:
+        The round should fall in the `opus+sonnet` reviewer group.
+    """
+    # Arrange
+    run = _ledger(_round_entry(reviewers={"general-purpose": "sonnet", "python": "opus"}))
+
+    # Act
+    result = ledger.compare_models([run])["reviewer"]
+
+    # Assert
+    assert list(result) == ["opus+sonnet"]
+
+
+def test_compare_models_should_count_a_run_that_ended_clean_after_a_batched_confirmation():
+    """Test the recorded ending, not the last verdict, decides a clean run.
+
+    Given:
+        A ledger whose last round's verdict is confirm and whose recorded
+        ending is clean.
+    When:
+        compare_models is called.
+    Then:
+        Its loop rounds should count toward rounds to clean.
+    """
+    # Arrange
+    run = _ledger(
+        _round_entry(reviewers={"general-purpose": "opus"}),
+        _round_entry(reviewers={"general-purpose": "opus"}, remediator="opus", loop_round=2, verdict="confirm"),
+        ended={"condition": "clean", "at": "2026-01-01T00:00:00+00:00"},
+    )
+
+    # Act
+    result = ledger.compare_models([run])["reviewer"]
+
+    # Assert
+    assert result["opus"]["rounds_to_clean"] == [2]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "ended"),
+    [
+        ("clean", {"condition": "stop", "at": "2026-01-01T00:00:00+00:00"}),
+        ("confirm", None),
+    ],
+    ids=["ended-stop", "running-at-confirm"],
+)
+def test_compare_models_should_not_count_a_run_that_did_not_end_clean(verdict, ended):
+    """Test a stopped run, or one still awaiting its confirmation, has no rounds to clean.
+
+    Given:
+        A ledger that ended on a stop, or one with no recorded ending whose
+        last round's verdict is confirm.
+    When:
+        compare_models is called.
+    Then:
+        Its reviewer group should list no rounds to clean.
+    """
+    # Arrange
+    run = _ledger(
+        _round_entry(reviewers={"general-purpose": "opus"}),
+        _round_entry(reviewers={"general-purpose": "opus"}, remediator="opus", loop_round=2, verdict=verdict),
+        ended=ended,
+    )
+
+    # Act
+    result = ledger.compare_models([run])["reviewer"]
+
+    # Assert
+    assert result["opus"]["rounds_to_clean"] == []
+
+
+def test_compare_models_should_count_a_round_without_models_as_one_role():
+    """Test an unrecorded round's latents are normalised by one role, an upper bound.
+
+    Given:
+        A ledger before schema 6, two reviewers per role, whose second
+        round found four latents.
+    When:
+        compare_models is called.
+    Then:
+        The unrecorded group's latents per reviewer should be the latents
+        over the reviewers per role alone.
+    """
+    # Arrange
+    old = _ledger(
+        _round_entry(recorded=False),
+        _round_entry(recorded=False, latent=["A1", "A2", "A3", "A4"], loop_round=2),
+        per_role=2,
+    )
+
+    # Act
+    metrics = ledger.compare_models([old])["reviewer"][ledger.UNRECORDED_MODEL]
+
+    # Assert
+    assert metrics["reviewer_rounds"] == 2
+    assert metrics["latents_per_reviewer"] == 4 / 2
+
+
+def test_compare_models_should_split_a_roles_joined_models():
+    """Test a role recorded under two models joins both rather than the first alias its value names.
+
+    Given:
+        A round whose only role, general-purpose, ran reviewers on sonnet
+        and opus, recorded as sonnet+opus.
+    When:
+        compare_models is called.
+    Then:
+        The round should fall in the opus+sonnet reviewer group, joining
+        both models, and not under the first alias the value names.
+    """
+    # Arrange
+    run = _ledger(_round_entry(reviewers={"general-purpose": "sonnet+opus"}))
+
+    # Act
+    result = ledger.compare_models([run])["reviewer"]
+
+    # Assert
+    assert list(result) == ["opus+sonnet"]
+
+
+def test_compare_models_should_not_count_rounds_to_clean_for_a_ledger_across_groups():
+    """Test a run that changed reviewer model mid-run credits neither model with its ending.
+
+    Given:
+        A clean ledger whose first round ran sonnet reviewers and second
+        opus.
+    When:
+        compare_models is called.
+    Then:
+        Neither reviewer group should list rounds to clean, while each
+        counts the ledger.
+    """
+    # Arrange
+    run = _ledger(
+        _round_entry(reviewers={"general-purpose": "sonnet"}),
+        _round_entry(reviewers={"general-purpose": "opus"}, remediator="opus", loop_round=2, verdict="clean"),
+    )
+
+    # Act
+    result = ledger.compare_models([run])["reviewer"]
+
+    # Assert
+    assert result["sonnet"]["rounds_to_clean"] == [] and result["opus"]["rounds_to_clean"] == []
+    assert result["sonnet"]["ledgers"] == 1 and result["opus"]["ledgers"] == 1
+
+
+def test_compare_models_should_return_none_rates_without_their_counts():
+    """Test a rate with nothing under it is None, not zero.
+
+    Given:
+        A one-round ledger with no attempts, no latent round and no token
+        count.
+    When:
+        compare_models is called.
+    Then:
+        Its latents per reviewer, outcome shares and tokens per round
+        should be None.
+    """
+    # Arrange
+    run = _ledger(_round_entry(reviewers={"general-purpose": "haiku"}))
+
+    # Act
+    metrics = ledger.compare_models([run])["reviewer"]["haiku"]
+
+    # Assert
+    assert metrics["latents_per_reviewer"] is None
+    assert [metrics[o] for o in ledger.OUTCOMES] == [None, None, None]
+    assert metrics["tokens_per_round"] is None
+
+
+def test_compare_models_should_return_empty_groupings_without_ledgers():
+    """Test comparing no ledgers yields both groupings, each empty.
+
+    Given:
+        No ledgers.
+    When:
+        compare_models is called.
+    Then:
+        It should return an empty reviewer and an empty remediator grouping.
+    """
+    # Act
+    result = ledger.compare_models([])
+
+    # Assert
+    assert result == {"reviewer": {}, "remediator": {}}
+
+
+_MODEL_NAMES = st.sampled_from(["opus", "sonnet", "haiku", "claude-opus-5-5", None])
+
+_ROUNDS = st.lists(
+    st.builds(
+        lambda reviewer, remediator, outcomes, latent, recorded: _round_entry(
+            reviewers={"general-purpose": reviewer} if reviewer else {},
+            remediator=remediator,
+            attempts=outcomes,
+            latent=[f"A{i}" for i in range(latent)],
+            recorded=recorded,
+        ),
+        _MODEL_NAMES,
+        _MODEL_NAMES,
+        st.lists(st.sampled_from(ledger.OUTCOMES), max_size=3),
+        st.integers(0, 3),
+        st.booleans(),
+    ),
+    min_size=1,
+    max_size=5,
+)
+
+
+@settings(max_examples=150, deadline=None)
+@given(ledgers=st.lists(_ROUNDS.map(lambda rounds: _ledger(*rounds)), min_size=1, max_size=3))
+def test_compare_models_should_account_for_every_round_and_attempt(ledgers):
+    """Test the reviewer grouping partitions the rounds and the outcome shares are shares.
+
+    Given:
+        Any ledgers of rounds with or without recorded models, any reviewer
+        and remediator models, attempts of any outcome and any latents.
+    When:
+        compare_models is called.
+    Then:
+        The reviewer groups' rounds, attempts and latents should sum to the
+        ledgers' totals, and each group with attempts should have outcome
+        shares that sum to 1.
+    """
+    # Arrange
+    rounds = [r for led in ledgers for r in led["rounds"]]
+
+    # Act
+    result = ledger.compare_models(ledgers)["reviewer"]
+
+    # Assert
+    assert sum(m["rounds"] for m in result.values()) == len(rounds)
+    assert sum(m["attempts"] for m in result.values()) == sum(len(r["attempts"]) for r in rounds)
+    assert sum(m["latents"] for m in result.values()) == sum(
+        len(r["latent"]) for led in ledgers for r in led["rounds"][1:]
+    )
+    for metrics in result.values():
+        if metrics["attempts"]:
+            assert sum(metrics[o] for o in ledger.OUTCOMES) == pytest.approx(1)

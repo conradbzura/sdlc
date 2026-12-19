@@ -245,7 +245,15 @@ RATIONALE_BUDGET = 43_700
 # became unconditional, the unavailable-count remedy branched on whether a
 # session is recorded or its transcript is lost, the resume directives named
 # the `Session:` line, and the gate-refusal carve-out covered step 1.
-ITERATE_SKILL_BUDGET = 25_100
+# Raised to 25,700 (measured 25,657) when the gate offered the reviewer and
+# remediator models, stated the session's model and that the remediator is
+# recorded, not enforced, and the summary named each round's models —
+# iterate-only text in an iterate-only skill, so unfenceable. Raised to
+# 25,800 (measured 25,800) when step 2 said what to do with a gate `Note:`
+# that names another session model than the plan stated. Raised to 26,100
+# (measured 26,043) when step 2 ended the run on a no to that question and
+# step 1 said when a resume's remediator `Note:` needs the user.
+ITERATE_SKILL_BUDGET = 26_100
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for

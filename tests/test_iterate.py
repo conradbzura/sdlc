@@ -7239,3 +7239,762 @@ def test_render_tokens_should_name_the_counts_source(source, rendered):
     """
     # Act & assert
     assert iterate.render_tokens(7, source) == rendered
+
+
+# ---------------------------------------------------------------------------
+# Models: the gate's answer, the session's model and each round's record
+# ---------------------------------------------------------------------------
+
+
+def _modelled(seconds, model):
+    """Return an assistant record produced by ``model``, ``seconds`` after T0."""
+    return {"type": "assistant", "timestamp": _at(seconds), "message": {"role": "assistant", "model": model}}
+
+
+def _models_document(root, pairs, name="review-1.md"):
+    """Write a round document whose Composition line gives each ``(role, model)``."""
+    path = Path(root) / name
+    roles = ", ".join(f"`{role}` on {model}" if model else f"`{role}`" for role, model in pairs)
+    path.write_text(f"# Review\n\nComposition: `2` reviewer(s) per role across role(s) {roles} (total).\n")
+    return str(path)
+
+
+def _round_models(state, document, projects, cwd, **kwargs):
+    return iterate.round_models(state, document, projects, cwd=cwd, now=T0 + timedelta(hours=1), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("caps_models", "answer", "expected"),
+    [
+        ({"reviewer": "sonnet", "remediator": "opus"}, None, {"reviewer": "sonnet", "remediator": "opus"}),
+        ({"reviewer": "sonnet", "remediator": "opus"}, {"reviewer": "haiku"}, {"reviewer": "haiku", "remediator": "opus"}),
+        (None, {"remediator": "fable"}, {"reviewer": "inherit", "remediator": "fable"}),
+        (None, None, {"reviewer": "inherit", "remediator": "inherit"}),
+    ],
+    ids=["config", "answer-over-config", "answer-over-inherit", "inherit"],
+)
+def test_approved_models_should_take_the_answer_then_the_config_then_inherit(caps_models, answer, expected):
+    """Test where each recorded model comes from.
+
+    Given:
+        Caps with or without an iterate.models section, and a gate answer
+        naming none, one or both models.
+    When:
+        approved_models is called.
+    Then:
+        Each model should be the answer's, else the config's, else inherit.
+    """
+    # Arrange
+    caps = {"models": caps_models} if caps_models else {}
+
+    # Act
+    result = iterate.approved_models(caps, answer)
+
+    # Assert
+    assert result == expected
+
+
+def test_recorded_models_should_fall_back_to_the_caps_for_a_state_without_models():
+    """Test a run gated before models were recorded takes its caps' models.
+
+    Given:
+        A state with no models entry, whose caps configure a sonnet
+        reviewer and no remediator.
+    When:
+        recorded_models is called.
+    Then:
+        It should return the caps' reviewer and the remediator defaulted to
+        inherit.
+    """
+    # Arrange
+    state = _state(caps=_caps(models={"reviewer": "sonnet"}))
+    state.pop("models")
+
+    # Act
+    result = iterate.recorded_models(state)
+
+    # Assert
+    assert result == {"reviewer": "sonnet", "remediator": "inherit"}
+
+
+def test_recorded_models_should_return_a_copy():
+    """Test a caller changing the returned models leaves the state unchanged.
+
+    Given:
+        A state whose gate recorded a haiku reviewer.
+    When:
+        recorded_models is called and its result is changed.
+    Then:
+        The state's models should be unchanged.
+    """
+    # Arrange
+    state = _state()
+    state["models"] = {"reviewer": "haiku", "remediator": "inherit"}
+
+    # Act
+    result = iterate.recorded_models(state)
+    result["reviewer"] = "opus"
+
+    # Assert
+    assert state["models"] == {"reviewer": "haiku", "remediator": "inherit"}
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("claude-sonnet-5-5", "sonnet"),
+        ("claude-opus-5-5[1m]", "opus"),
+        ("Claude-Haiku-4", "haiku"),
+        ("fable", "fable"),
+        ("inherit", "inherit"),
+        ("gpt-5", "gpt-5"),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_model_alias_should_name_the_agent_tools_alias(model, expected):
+    """Test a model id is reduced to the alias rounds are grouped by.
+
+    Given:
+        A transcript model id, an alias, inherit, an unknown id, an empty
+        string or None.
+    When:
+        model_alias is called.
+    Then:
+        It should return the alias the id belongs to, the value unchanged
+        when it names none, and None for no model.
+    """
+    # Act & assert
+    assert iterate.model_alias(model) == expected
+
+
+@settings(max_examples=200, deadline=None)
+@given(model=st.none() | st.text(max_size=30) | st.sampled_from(["claude-opus-5-5", "claude-sonnet-5-5", "inherit"]))
+def test_model_alias_should_be_idempotent(model):
+    """Test grouping a grouped name again changes nothing.
+
+    Given:
+        Any model name, alias, free text or None.
+    When:
+        model_alias is applied twice.
+    Then:
+        It should return what one application returns.
+    """
+    # Act
+    once = iterate.model_alias(model)
+
+    # Assert
+    assert iterate.model_alias(once) == once
+
+
+def test_new_state_should_record_the_approved_models_and_the_sessions_model():
+    """Test the gate's model answers are kept in the run's state.
+
+    Given:
+        Caps whose iterate.models sets the remediator to opus, and a gate
+        answer setting the reviewer to sonnet and naming the session's model.
+    When:
+        new_state is called.
+    Then:
+        It should record the reviewer sonnet, the remediator from the
+        config, and the session's model as named.
+    """
+    # Act
+    state = iterate.new_state(
+        40,
+        caps=_caps(models={"reviewer": "inherit", "remediator": "opus"}),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock="2h",
+        tokens=None,
+        models={"reviewer": "sonnet"},
+        model="claude-opus-5-5",
+        now=T0,
+    )
+
+    # Assert
+    assert state["models"] == {"reviewer": "sonnet", "remediator": "opus"}
+    assert state["session_model"] == "claude-opus-5-5"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"models": {"consolidator": "opus"}}, "'models' has unknown keys: \\['consolidator'\\]"),
+        ({"models": {"reviewer": "gpt-5"}}, "'models.reviewer' must be one of"),
+        ({"model": "my model"}, "model must name the session's model"),
+        ({"model": "-opus"}, "model must name the session's model"),
+    ],
+    ids=["unknown-key", "unknown-model", "free-text-model", "leading-hyphen"],
+)
+def test_new_state_should_raise_on_a_model_it_does_not_take(kwargs, match):
+    """Test the gate refuses a model setting it could not honour or record.
+
+    Given:
+        A gate answer with an unknown models key, a model name the Agent tool
+        does not take, or a session model that is not a model name.
+    When:
+        new_state is called.
+    Then:
+        It should raise ValueError naming what is wrong.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match=match):
+        iterate.new_state(
+            40, caps=_caps(), approved_files=["src/**"], push="never", wall_clock="2h", tokens=None, now=T0, **kwargs
+        )
+
+
+def test_amend_gate_should_change_a_model_and_record_the_change():
+    """Test a resume can change the models the gate approved.
+
+    Given:
+        A run gated with the default models.
+    When:
+        amend_gate is called with the reviewer set to haiku and the
+        session's model named.
+    Then:
+        It should record the new reviewer, keep the remediator, and name
+        both changes in the amend history entry.
+    """
+    # Arrange
+    state = _state()
+
+    # Act
+    amended = iterate.amend_gate(state, models={"reviewer": "haiku"}, model="sonnet", now=T0)
+
+    # Assert
+    assert amended["models"] == {"reviewer": "haiku", "remediator": "inherit"}
+    assert amended["session_model"] == "sonnet"
+    assert amended["history"][-1]["changed"] == {"reviewer_model": "haiku", "model": "sonnet"}
+    assert state["models"]["reviewer"] == "inherit"
+
+
+def test_amend_gate_should_record_no_change_for_the_same_models():
+    """Test restating the recorded models is not a change.
+
+    Given:
+        A run gated with the reviewer sonnet and the session's model opus.
+    When:
+        amend_gate is called with the same reviewer and model.
+    Then:
+        The amend entry should name no change.
+    """
+    # Arrange
+    state = iterate.amend_gate(_state(), models={"reviewer": "sonnet"}, model="opus", now=T0)
+
+    # Act
+    amended = iterate.amend_gate(state, models={"reviewer": "sonnet"}, model="opus", now=T0)
+
+    # Assert
+    assert amended["history"][-1]["changed"] == {}
+
+
+def test_amend_gate_should_raise_on_an_unknown_model():
+    """Test a resume cannot record a model the gate would refuse.
+
+    Given:
+        A gated run.
+    When:
+        amend_gate is called with the remediator set to a model the Agent
+        tool does not take.
+    Then:
+        It should raise ValueError.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="'models.remediator' must be one of"):
+        iterate.amend_gate(_state(), models={"remediator": "gpt-5"}, now=T0)
+
+
+def test_refresh_caps_should_not_report_a_models_change_as_a_cap_change():
+    """Test a config edit to iterate.models is not a cap change at a resume.
+
+    Given:
+        A run gated with the default models, and a config whose models moved.
+    When:
+        refresh_caps is called.
+    Then:
+        It should report no change and keep the models the gate approved.
+    """
+    # Arrange
+    state = _state()
+    caps = _caps(models={"reviewer": "opus", "remediator": "opus"})
+
+    # Act
+    refreshed, changed = iterate.refresh_caps(state, caps)
+
+    # Assert
+    assert changed == {}
+    assert refreshed["models"] == {"reviewer": "inherit", "remediator": "inherit"}
+
+
+def test_resolve_session_model_should_return_the_latest_transcript_model_in_the_window(tmp_path):
+    """Test the main thread's model is the latest its transcript records.
+
+    Given:
+        A recorded session whose transcript names opus, then sonnet, then a
+        synthetic record, and a record after the window.
+    When:
+        resolve_session_model is called over the transcripts' models with that window.
+    Then:
+        It should return sonnet from the transcripts, skipping the synthetic and late records.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(
+        projects,
+        tmp_path,
+        [_modelled(1, "claude-opus-5-5"), _modelled(2, "claude-sonnet-5-5"), _modelled(3, "<synthetic>"), _modelled(9_000, "claude-haiku-4")],
+    )
+    state = _session_state(_SESSION)
+    records = iterate.transcript_models(state, projects, cwd=tmp_path)
+
+    # Act
+    result = iterate.resolve_session_model(state, records, since=T0, until=T0 + timedelta(hours=1))
+
+    # Assert
+    assert result == ("claude-sonnet-5-5", "transcripts")
+
+
+def test_resolve_session_model_should_return_no_model_and_no_source_when_no_record_names_a_model(tmp_path):
+    """Test a transcript with no model is not a model.
+
+    Given:
+        A recorded session whose transcript carries only usage records, and
+        no model recorded at the gate.
+    When:
+        resolve_session_model is called over the transcripts' models.
+    Then:
+        It should return (None, None).
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_usage(1, "r1", input=5)])
+    state = _session_state(_SESSION)
+    records = iterate.transcript_models(state, projects, cwd=tmp_path)
+
+    # Act & assert
+    assert iterate.resolve_session_model(state, records) == (None, None)
+
+
+def test_transcript_models_should_raise_without_a_transcript(tmp_path):
+    """Test a missing transcript is unavailable, not modelless.
+
+    Given:
+        A recorded session with no transcript under the projects folder.
+    When:
+        transcript_models is called to read the models resolve_session_model takes.
+    Then:
+        It should raise TranscriptsUnavailable.
+    """
+    # Act & assert
+    with pytest.raises(iterate.TranscriptsUnavailable):
+        iterate.transcript_models(_session_state(_SESSION), tmp_path / "projects", cwd=tmp_path)
+
+
+def test_round_models_should_read_the_reviewers_and_the_main_threads_model(tmp_path):
+    """Test a first round's models: reviewers from the header, the rest from the transcript.
+
+    Given:
+        A recorded session whose transcript says it ran on claude-opus-5-5,
+        and loop round 1's document naming `general-purpose` on sonnet and
+        `python` on inherit.
+    When:
+        round_models is called before any round is recorded.
+    Then:
+        The reviewers should be sonnet and the session's opus, the
+        consolidator opus from the transcripts, and the remediator None,
+        since no remediation precedes round 1.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_modelled(5, "claude-opus-5-5")])
+    document = _models_document(tmp_path, [("general-purpose", "sonnet"), ("python", "inherit")])
+
+    # Act
+    models = _round_models(_session_state(_SESSION), document, projects, tmp_path)
+
+    # Assert
+    assert models == {
+        "reviewers": {"general-purpose": "sonnet", "python": "opus"},
+        "consolidator": "opus",
+        "remediator": None,
+        "source": "transcripts",
+        "notes": [],
+    }
+
+
+def test_round_models_should_record_the_remediator_after_a_remediation(tmp_path):
+    """Test a later round records the main thread's model as the remediator.
+
+    Given:
+        A run with loop round 1 recorded, and a transcript naming sonnet
+        after it.
+    When:
+        round_models is called for the next round.
+    Then:
+        The consolidator and the remediator should both be sonnet.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_modelled(60, "claude-sonnet-5-5")])
+    state, _ = _round(_session_state(_SESSION), _finding("B1"))
+    document = _models_document(tmp_path, [("general-purpose", "haiku")], name="review-1.2.md")
+
+    # Act
+    models = _round_models(state, document, projects, tmp_path)
+
+    # Assert
+    assert (models["consolidator"], models["remediator"]) == ("sonnet", "sonnet")
+
+
+def test_round_models_should_record_no_remediator_on_the_control_round(tmp_path):
+    """Test the control round, which no remediation precedes, has no remediator.
+
+    Given:
+        A run with loop round 1 recorded and a transcript naming opus.
+    When:
+        round_models is called with control=True.
+    Then:
+        The consolidator should be opus and the remediator None.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_modelled(60, "claude-opus-5-5")])
+    state, _ = _round(_session_state(_SESSION), _finding("B1"))
+    document = _models_document(tmp_path, [("general-purpose", "opus")], name="review-1.2.md")
+
+    # Act
+    models = _round_models(state, document, projects, tmp_path, control=True)
+
+    # Assert
+    assert (models["consolidator"], models["remediator"]) == ("opus", None)
+
+
+def test_round_models_should_read_only_the_rounds_window(tmp_path):
+    """Test a model the transcript recorded before the previous round is not this round's.
+
+    Given:
+        A run whose loop round 1 was recorded at T0 + 30s, and a transcript
+        naming opus before it and none after.
+    When:
+        round_models is called for the next round with no gate model.
+    Then:
+        The consolidator should be None, with no source.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    _main_transcript(projects, tmp_path, [_modelled(10, "claude-opus-5-5")])
+    state, _ = _round(_session_state(_SESSION), _finding("B1"), now=T0 + timedelta(seconds=30))
+    document = _models_document(tmp_path, [("general-purpose", "sonnet")], name="review-1.2.md")
+
+    # Act
+    models = _round_models(state, document, projects, tmp_path)
+
+    # Assert
+    assert (models["consolidator"], models["source"]) == (None, None)
+
+
+def test_round_models_should_fall_back_to_the_gates_model(tmp_path):
+    """Test the model the agent named at the gate stands in for a transcript.
+
+    Given:
+        A run with no recorded session, gated with model claude-sonnet-5-5,
+        and a document naming `general-purpose` on inherit.
+    When:
+        round_models is called.
+    Then:
+        The consolidator and the inherited reviewer should be sonnet, from
+        the gate.
+    """
+    # Arrange
+    state = iterate.amend_gate(_state(), model="claude-sonnet-5-5", now=T0)
+    document = _models_document(tmp_path, [("general-purpose", "inherit")])
+
+    # Act
+    models = _round_models(state, document, tmp_path / "projects", tmp_path)
+
+    # Assert
+    assert models["reviewers"] == {"general-purpose": "sonnet"}
+    assert (models["consolidator"], models["source"]) == ("sonnet", "gate")
+    assert models["notes"] == []
+
+
+def test_round_models_should_leave_inherit_when_no_model_is_known(tmp_path):
+    """Test an inherited reviewer model is not guessed.
+
+    Given:
+        A run with no session and no gate model, and a document naming
+        `python` on inherit and `docs` with no model.
+    When:
+        round_models is called.
+    Then:
+        Both roles' reviewers should stay inherit (docs taking the run's
+        inherit reviewer model), and the consolidator None with no source.
+    """
+    # Arrange
+    document = _models_document(tmp_path, [("python", "inherit"), ("docs", None)])
+
+    # Act
+    models = _round_models(_state(), document, tmp_path / "projects", tmp_path)
+
+    # Assert
+    assert models["reviewers"] == {"python": "inherit", "docs": "inherit"}
+    assert (models["consolidator"], models["source"]) == (None, None)
+
+
+def test_round_models_should_record_the_runs_reviewer_model_for_a_role_named_without_one(tmp_path):
+    """Test a Composition line in its pre-iterate shape still records what ran.
+
+    Given:
+        A run gated with reviewer sonnet, a transcript naming opus for the
+        main thread and sonnet for a `python-1` reviewer, and a document
+        naming `python` with no model.
+    When:
+        round_models is called.
+    Then:
+        The python reviewers should be recorded as sonnet, the run's
+        reviewer model, with a note saying the Composition line named none,
+        and no note of a mismatch, since the transcript check ran against it.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_modelled(5, "claude-opus-5-5")])
+    _subagent(main, "a1", [_modelled(6, "claude-sonnet-5-5")], meta={"name": "python-1", "description": "python-1"})
+    state = iterate.amend_gate(_session_state(_SESSION), models={"reviewer": "sonnet"}, now=T0)
+    document = _models_document(tmp_path, [("python", None)])
+
+    # Act
+    models = _round_models(state, document, projects, tmp_path)
+
+    # Assert
+    assert models["reviewers"] == {"python": "sonnet"}
+    assert models["notes"] == [
+        "the Composition line names no model for python; recorded the run's reviewer model (sonnet)"
+    ]
+
+
+def test_round_models_should_note_a_reviewer_that_ran_on_another_model(tmp_path):
+    """Test a reviewer whose transcript disagrees with its role's model is noted.
+
+    Given:
+        A session whose `general-purpose-1` reviewer subagent ran on
+        claude-opus-5-5 and `python-1` on claude-sonnet-5-5, and a document
+        naming both roles on sonnet.
+    When:
+        round_models is called.
+    Then:
+        It should record general-purpose under the opus its reviewer ran
+        on and python on sonnet, and note only the general-purpose
+        reviewer's opus.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_modelled(1, "claude-sonnet-5-5")])
+    _subagent(main, "agent-a", [_modelled(2, "claude-opus-5-5")], meta={"name": "general-purpose-1"})
+    _subagent(main, "agent-b", [_modelled(3, "claude-sonnet-5-5")], meta={"description": "python-1, phase 1"})
+    document = _models_document(tmp_path, [("general-purpose", "sonnet"), ("python", "sonnet")])
+
+    # Act
+    models = _round_models(_session_state(_SESSION), document, projects, tmp_path)
+
+    # Assert
+    assert models["reviewers"] == {"general-purpose": "opus", "python": "sonnet"}
+    assert models["notes"] == [
+        "a general-purpose reviewer ran on claude-opus-5-5, not sonnet: the Agent call's model did not take effect"
+    ]
+
+
+def test_round_models_should_record_a_role_whose_reviewers_ran_on_mixed_models_under_both(tmp_path):
+    """Test a role whose reviewers split across models is recorded under each.
+
+    Given:
+        A session whose `general-purpose-1` reviewer ran on
+        claude-sonnet-5-5 and `general-purpose-2` on claude-opus-5-5, and a
+        document naming general-purpose on sonnet.
+    When:
+        round_models is called.
+    Then:
+        It should record general-purpose as opus+sonnet and note the opus
+        reviewer.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_modelled(1, "claude-sonnet-5-5")])
+    _subagent(main, "agent-a", [_modelled(2, "claude-sonnet-5-5")], meta={"name": "general-purpose-1"})
+    _subagent(main, "agent-b", [_modelled(3, "claude-opus-5-5")], meta={"name": "general-purpose-2"})
+    document = _models_document(tmp_path, [("general-purpose", "sonnet")])
+
+    # Act
+    models = _round_models(_session_state(_SESSION), document, projects, tmp_path)
+
+    # Assert
+    assert models["reviewers"] == {"general-purpose": "opus+sonnet"}
+    assert models["notes"] == [
+        "a general-purpose reviewer ran on claude-opus-5-5, not sonnet: the Agent call's model did not take effect"
+    ]
+
+
+def test_round_models_should_read_the_models_token_spend_collected(tmp_path):
+    """Test the round's models come from the token count's single pass.
+
+    Given:
+        A session whose main transcript ran on claude-opus-5-5 and whose
+        `python-1` reviewer ran on claude-sonnet-5-5, counted by
+        token_spend, and a run state naming no session.
+    When:
+        round_models is called with the spend's models.
+    Then:
+        It should take the main thread's model and check the reviewer from
+        those records, without reading the transcripts again.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_modelled(1, "claude-opus-5-5")])
+    _subagent(main, "agent-a", [_modelled(2, "claude-sonnet-5-5")], meta={"name": "python-1"})
+    spend = iterate.token_spend(_session_state(_SESSION), projects, cwd=tmp_path, now=T0 + timedelta(hours=1))
+    document = _models_document(tmp_path, [("python", "opus")])
+
+    # Act
+    models = _round_models(_state(), document, projects, tmp_path, records=spend.models)
+
+    # Assert
+    assert (models["consolidator"], models["source"]) == ("opus", "transcripts")
+    assert models["reviewers"] == {"python": "sonnet"}
+
+
+def test_round_models_should_not_check_a_subagent_outside_the_window_or_of_no_role(tmp_path):
+    """Test only this round's reviewers of a named role are checked.
+
+    Given:
+        A session with a `general-purpose-1` subagent whose only record
+        precedes the run, and an implementer subagent on another model.
+    When:
+        round_models is called for a document naming general-purpose on
+        sonnet.
+    Then:
+        It should note nothing.
+    """
+    # Arrange
+    projects = tmp_path / "projects"
+    main = _main_transcript(projects, tmp_path, [_modelled(1, "claude-sonnet-5-5")])
+    _subagent(main, "agent-a", [_modelled(-60, "claude-opus-5-5")], meta={"name": "general-purpose-1"})
+    _subagent(main, "agent-b", [_modelled(2, "claude-haiku-4")], meta={"description": "Implement the fix"})
+    document = _models_document(tmp_path, [("general-purpose", "sonnet")])
+
+    # Act
+    models = _round_models(_session_state(_SESSION), document, projects, tmp_path)
+
+    # Assert
+    assert models["notes"] == []
+
+
+@pytest.mark.parametrize(
+    ("model", "noted"),
+    [("sonnet", True), ("inherit", False)],
+)
+def test_round_models_should_note_an_unchecked_model_only_when_one_was_named(tmp_path, model, noted):
+    """Test an unreadable transcript is noted only when there was a model to check.
+
+    Given:
+        A recorded session with no transcript, and a document naming
+        general-purpose on sonnet or on inherit.
+    When:
+        round_models is called.
+    Then:
+        It should note that the reviewer models were not checked only for
+        sonnet.
+    """
+    # Arrange
+    document = _models_document(tmp_path, [("general-purpose", model)])
+
+    # Act
+    models = _round_models(_session_state(_SESSION), document, tmp_path / "projects", tmp_path)
+
+    # Assert
+    assert bool(models["notes"]) is noted
+    assert all(n.startswith("reviewer models not checked against the transcripts:") for n in models["notes"])
+
+
+def test_round_models_should_note_an_unchecked_model_when_no_session_is_recorded(tmp_path):
+    """Test a run with no recorded session does not read as a checked record.
+
+    Given:
+        A run with no recorded session and a document naming
+        general-purpose on sonnet.
+    When:
+        round_models is called.
+    Then:
+        It should note that the reviewer models were not checked because no
+        session is recorded.
+    """
+    # Arrange
+    state = _state()
+    state["sessions"] = []
+    document = _models_document(tmp_path, [("general-purpose", "sonnet")])
+
+    # Act
+    models = _round_models(state, document, tmp_path / "projects", tmp_path)
+
+    # Assert
+    assert models["notes"] == [
+        "reviewer models not checked against the transcripts: no Claude Code session is recorded for the run"
+    ]
+
+
+def test_round_models_should_record_no_reviewers_for_a_missing_document(tmp_path):
+    """Test an unreadable round document records no reviewer models rather than raising.
+
+    Given:
+        A document path that does not exist.
+    When:
+        round_models is called.
+    Then:
+        It should record no reviewers.
+    """
+    # Act
+    models = _round_models(_state(), str(tmp_path / "missing.md"), tmp_path / "projects", tmp_path)
+
+    # Assert
+    assert models["reviewers"] == {}
+
+
+def test_record_round_should_record_the_rounds_models_in_its_summary():
+    """Test the models behind a round are stored with it.
+
+    Given:
+        A gated run and the models round_models would return.
+    When:
+        record_round is called with them.
+    Then:
+        The round's summary should carry them as given.
+    """
+    # Arrange
+    models = {"reviewers": {"general-purpose": "sonnet"}, "consolidator": "opus", "remediator": None, "source": "gate", "notes": []}
+
+    # Act
+    state, _ = iterate.record_round(_state(), _document(_finding("B1")), models=models, now=T0)
+
+    # Assert
+    assert state["rounds"][-1]["models"] == models
+
+
+def test_record_round_should_record_no_models_for_a_round_given_none():
+    """Test a round recorded without models carries None rather than a guess.
+
+    Given:
+        A run with one round recorded with models.
+    When:
+        record_round is called for the next round without models.
+    Then:
+        That round's summary should carry None for its models.
+    """
+    # Arrange
+    models = {"reviewers": {"general-purpose": "sonnet"}, "consolidator": "opus", "remediator": None, "source": "gate", "notes": []}
+    state, _ = iterate.record_round(_state(), _document(_finding("B1")), models=models, now=T0)
+
+    # Act
+    later, _ = iterate.record_round(state, _document(_finding("B1"), round=2), now=T0)
+
+    # Assert
+    assert later["rounds"][-1]["models"] is None

@@ -5861,7 +5861,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
         tools/list is dumped as compact JSON.
     Then:
         Every description should be at most 1,200 characters, averaging at
-        most 400, and the whole listing at most 20,650 characters.
+        most 400, and the whole listing at most 21,600 characters.
     """
     # Act
     tools = await _listing()
@@ -5870,7 +5870,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
     sizes = {t["name"]: len(t["description"]) for t in tools}
     assert max(sizes.values()) <= 1_200, sizes
     assert sum(sizes.values()) / len(sizes) <= 400, sizes
-    assert len(json.dumps(tools, separators=(",", ":"))) <= 20_650
+    assert len(json.dumps(tools, separators=(",", ":"))) <= 21_600
 
 
 @pytest.mark.asyncio
@@ -7385,3 +7385,445 @@ async def test_agents_md_should_describe_the_phased_review():
     assert pr_state.RETURN_LIMIT in {int(n.replace(",", "")) for n in re.findall(r"\b\d{1,3}(?:,\d{3})+\b", text)}
     assert "Refused (<code>)" in text
     assert "full workflow instructions" not in text
+
+
+# ---------------------------------------------------------------------------
+# The iterate run's models (#57)
+# ---------------------------------------------------------------------------
+
+
+def _modelled_now(model):
+    """Return an assistant record produced by ``model``, made now."""
+    return {"type": "assistant", "timestamp": _transcript_now(), "message": {"model": model}}
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_record_the_models_and_render_them():
+    """Test the gate records the approved models and the session's model.
+
+    Given:
+        No state.
+    When:
+        sdlc_iterate_gate is called with a sonnet reviewer and the agent's
+        model named.
+    Then:
+        The state should record the reviewer sonnet, the default remediator
+        and the session's model, and the return render them on a Models
+        line that marks the reviewer model passed to each spawn and checked
+        against transcripts, and the remediator recorded, not enforced.
+    """
+    # Act
+    result = await sdlc_iterate_gate(
+        40, approved_files=["src/**"], models={"reviewer": "sonnet"}, model="claude-opus-5-5"
+    )
+
+    # Assert
+    state = load_state()
+    assert state["models"] == {"reviewer": "sonnet", "remediator": "inherit"}
+    assert state["session_model"] == "claude-opus-5-5"
+    assert (
+        "Models: reviewer sonnet (passed to each reviewer spawn, checked against transcripts), "
+        "remediator inherit (recorded, not enforced); session model claude-opus-5-5" in result
+    )
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_render_an_inherited_reviewer_model_as_not_passed():
+    """Test an inherited reviewer model is rendered as passing no model.
+
+    Given:
+        No state.
+    When:
+        sdlc_iterate_gate is called with the reviewer model inherit.
+    Then:
+        The Models line should say no model is passed and the reviewers run
+        on the session's, and not that a model is passed to each spawn.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"], models={"reviewer": "inherit"})
+
+    # Assert
+    assert "Models: reviewer inherit (no model passed; reviewers run on the session's), " in result
+    assert "passed to each reviewer spawn" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_take_the_models_from_the_config():
+    """Test the gate's default models are the config's.
+
+    Given:
+        A user config setting iterate.models.reviewer to haiku, written after
+        the server loaded.
+    When:
+        sdlc_iterate_gate is called without models.
+    Then:
+        The state should record the reviewer haiku.
+    """
+    # Arrange
+    _with_iterate_config(models={"reviewer": "haiku"})
+
+    # Act
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    assert load_state()["models"] == {"reviewer": "haiku", "remediator": "inherit"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"models": {"reviewer": "gpt-5"}}, "'models.reviewer' must be one of"),
+        ({"models": {"orchestrator": "opus"}}, "'models' has unknown keys: ['orchestrator']"),
+        ({"model": "two words"}, "model must name the session's model"),
+    ],
+)
+async def test_sdlc_iterate_gate_should_refuse_a_model_it_does_not_take(kwargs, message):
+    """Test an unknown model setting is refused and nothing is recorded.
+
+    Given:
+        No state.
+    When:
+        sdlc_iterate_gate is called with an unknown model, an unknown models
+        key or a session model that is no model name.
+    Then:
+        It should answer Gate not recorded, naming the problem, and write no
+        state.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"], **kwargs)
+
+    # Assert
+    assert result.startswith("Gate not recorded")
+    assert message in result
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_state_the_session_model_and_an_unenforced_remediator():
+    """Test the gate says the remediator setting is recorded, not enforced.
+
+    Given:
+        No state and no readable transcript.
+    When:
+        sdlc_iterate_gate is called with the remediator haiku and the agent's
+        model named opus.
+    Then:
+        It should state the session's model as named, that the remediator is
+        recorded and not enforced, that haiku will not take effect and
+        remediation runs on opus, and to ask only if that is not the model
+        the approved plan stated.
+    """
+    # Act
+    result = await sdlc_iterate_gate(
+        40, approved_files=["src/**"], models={"remediator": "haiku"}, model="opus"
+    )
+
+    # Assert
+    line = next(line for line in result.splitlines() if line.startswith("Session model:"))
+    assert line.startswith("Session model: opus (as you named it).")
+    assert "The remediator model (haiku) is recorded, not enforced" in line
+    assert "Note: remediator haiku will not take effect; remediation runs on opus." in line
+    assert "If that is not the model the approved plan stated, tell the user and ask whether to proceed." in line
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_read_the_session_model_from_the_transcript():
+    """Test the transcript's model wins over a named one.
+
+    Given:
+        A session whose transcript records claude-sonnet-5-5.
+    When:
+        sdlc_iterate_gate is called with that session, the remediator sonnet
+        and the model named opus.
+    Then:
+        It should name the transcript's model, from the transcript, and not
+        say the remediator will not take effect.
+    """
+    # Arrange
+    _transcript_append(_gate_call(), _modelled_now("claude-sonnet-5-5"))
+
+    # Act
+    result = await sdlc_iterate_gate(
+        40,
+        approved_files=["src/**"],
+        models={"remediator": "sonnet"},
+        session_id=_SESSION_ID,
+        model="opus",
+    )
+
+    # Assert
+    assert "Session model: claude-sonnet-5-5 (from the session transcript)." in result
+    assert "will not take effect" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_say_when_the_session_model_is_unknown():
+    """Test an unknown session model is said, with an inherited remediator not flagged.
+
+    Given:
+        No state, no transcript and no model passed.
+    When:
+        sdlc_iterate_gate is called.
+    Then:
+        It should say the session's model is unknown and why, and not say
+        the remediator will not take effect.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    assert "Session model: unknown (no readable transcript and no `model` passed)." in result
+    assert "will not take effect" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_not_assert_a_remediator_mismatch_it_cannot_check():
+    """Test an unknown session model makes the remediator check unknown, not failed.
+
+    Given:
+        No state, no transcript and no model passed.
+    When:
+        sdlc_iterate_gate is called with the remediator opus.
+    Then:
+        It should say whether opus takes effect cannot be checked and ask
+        for `model=`, and not say it will not take effect.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"], models={"remediator": "opus"})
+
+    # Assert
+    line = next(line for line in result.splitlines() if line.startswith("Session model:"))
+    assert line.startswith("Session model: unknown (no readable transcript and no `model` passed).")
+    assert "whether remediator opus takes effect cannot be checked; pass `model=`" in line
+    assert "will not take effect" not in line
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_amend_the_models_at_a_resume():
+    """Test a resume's gate call changes only the model it names.
+
+    Given:
+        A run gated with the reviewer sonnet.
+    When:
+        sdlc_iterate_gate is called again with only the reviewer opus.
+    Then:
+        The state should record the reviewer opus and keep the approved
+        file set.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], models={"reviewer": "sonnet"})
+
+    # Act
+    await sdlc_iterate_gate(40, models={"reviewer": "opus"})
+
+    # Assert
+    state = load_state()
+    assert state["models"]["reviewer"] == "opus"
+    assert state["approved_files"] == ["src/**"]
+    assert state["history"][-1]["changed"] == {"reviewer_model": "opus"}
+
+
+async def _iterate_dispatch(mocker):
+    """Dispatch a fresh iterate PR round for issue #40 and return its token."""
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
+    return _round_token(await sdlc_review(pr_number=45, iterate=True))
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_append_the_runs_reviewer_model_in_iterate_mode(mocker):
+    """Test registration hands the reviewer model over just before the spawn.
+
+    Given:
+        A run gated with the reviewer sonnet, and a fresh iterate round.
+    When:
+        sdlc_review_register is called.
+    Then:
+        It should carry the register phase's model rule and a
+        `Reviewer model: sonnet` directive after the registration.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], models={"reviewer": "sonnet"})
+    token = await _iterate_dispatch(mocker)
+
+    # Act
+    result = await _registered(token)
+
+    # Assert
+    assert "Reviewer model: sonnet\n" in result
+    assert result.index("Registered 1 reviewer(s)") < result.index("Reviewer model: sonnet\n")
+    assert "pass `<m>` as the Agent call's `model` on every reviewer spawn" in result
+    assert "<!-- iterate:" not in result and "<!-- rereview:" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_read_the_reviewer_model_from_the_config_without_a_run(mocker):
+    """Test a round with no run state takes the config's reviewer model.
+
+    Given:
+        A user config setting iterate.models.reviewer to fable, and no state.
+    When:
+        A fresh iterate round is registered.
+    Then:
+        It should append `Reviewer model: fable`.
+    """
+    # Arrange
+    _with_iterate_config(models={"reviewer": "fable"})
+    token = await _iterate_dispatch(mocker)
+
+    # Act
+    result = await _registered(token)
+
+    # Assert
+    assert "Reviewer model: fable" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_not_name_a_model_outside_iterate_mode():
+    """Test an ordinary round's registration is unchanged.
+
+    Given:
+        A fresh paths-mode round dispatched without iterate.
+    When:
+        sdlc_review_register is called.
+    Then:
+        It should begin with the registration and name no reviewer model.
+    """
+    # Arrange
+    token = await _dispatched()
+
+    # Act
+    result = await _registered(token)
+
+    # Assert
+    assert result.startswith("Registered 1 reviewer(s)")
+    assert "Reviewer model" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_append_the_reviewer_model_on_an_iterate_rereview(tmp_path, mocker):
+    """Test an iterate re-review's registration names the model too.
+
+    Given:
+        A run gated with the reviewer haiku whose round 1 was recorded, and
+        an iterate `--verify` round over it.
+    When:
+        sdlc_review_register is called.
+    Then:
+        It should carry `Reviewer model: haiku` and the re-review protocol.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
+    await sdlc_iterate_gate(40, approved_files=["src/**"], models={"reviewer": "haiku"})
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+    token = _round_token(await sdlc_review(pr_number=45, verify=1, iterate=True))
+
+    # Act
+    result = await _registered(token)
+
+    # Assert
+    assert "Reviewer model: haiku\n" in result
+    assert "the re-review protocol" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_finalize_should_name_the_reviewer_model_only_in_iterate_mode(mocker):
+    """Test the Composition line's model arrives with phase 3, in iterate mode only.
+
+    Given:
+        A run gated with the reviewer sonnet, and two PR rounds dispatched
+        with and without iterate.
+    When:
+        Each is registered, consolidated and finalized.
+    Then:
+        Only the iterate finalize return should carry `Reviewer model:
+        sonnet` and the Composition rule's ` on <m>`.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
+    await sdlc_iterate_gate(40, approved_files=["src/**"], models={"reviewer": "sonnet"})
+
+    # Act
+    plain = await _finalize(await sdlc_review(pr_number=45))
+    looped = await _finalize(await sdlc_review(pr_number=45, iterate=True))
+
+    # Assert
+    assert "Reviewer model: sonnet" in looped.splitlines()
+    assert "Follow each role stem with ` on <m>`" in looped
+    assert "Reviewer model" not in plain
+    assert "Follow each role stem with ` on <m>`" not in plain
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_finalize_should_name_the_reviewer_model_fixed_at_registration(mocker):
+    """Test a gate amendment mid-round does not change the model the round records.
+
+    Given:
+        A run gated with the reviewer sonnet and a fresh iterate round
+        registered under it.
+    When:
+        The gate is amended to the reviewer opus and the round is
+        consolidated and finalized.
+    Then:
+        The finalize return should name `Reviewer model: sonnet`, the model
+        the reviewers were spawned on.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], models={"reviewer": "sonnet"})
+    token = await _iterate_dispatch(mocker)
+    await _registered(token)
+    await sdlc_iterate_gate(40, models={"reviewer": "opus"})
+    await sdlc_review_consolidate(token)
+
+    # Act
+    result = await sdlc_review_finalize(token)
+
+    # Assert
+    assert "Reviewer model: sonnet" in result.splitlines()
+    assert "Reviewer model: opus" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_record_the_rounds_models_and_note_a_mismatch(tmp_path):
+    """Test a recorded round carries its models, checked against the transcripts.
+
+    Given:
+        A run gated in a session whose transcript records claude-opus-5-5
+        and whose `general-purpose-1` reviewer subagent ran on
+        claude-opus-5-5, and a round-1 document naming `general-purpose` on
+        sonnet.
+    When:
+        sdlc_iterate_round is called with it.
+    Then:
+        The round should record the reviewer under the opus it ran on, the
+        consolidator opus from the transcripts and no remediator, and the
+        return should note the reviewer that ran on another model.
+    """
+    # Arrange
+    _transcript_append(_gate_call())
+    await sdlc_iterate_gate(40, approved_files=["src/**"], session_id=_SESSION_ID)
+    main = _transcript_append(_modelled_now("claude-opus-5-5"))
+    subagent = main.with_suffix("") / "subagents" / "agent-a.jsonl"
+    subagent.parent.mkdir(parents=True)
+    subagent.write_text(json.dumps(_modelled_now("claude-opus-5-5")) + "\n")
+    subagent.with_suffix(".meta.json").write_text(json.dumps({"name": "general-purpose-1"}))
+    path = write_round(tmp_path, round=1)
+    document = Path(path)
+    document.write_text(
+        document.read_text().replace(
+            "Header prose.",
+            "Composition: `1` reviewer(s) per role across role(s) `general-purpose` on sonnet (1 total).",
+        )
+    )
+
+    # Act
+    result = await sdlc_iterate_round(40, path, tokens_used=10)
+
+    # Assert
+    models = load_state()["rounds"][-1]["models"]
+    assert models["reviewers"] == {"general-purpose": "opus"}
+    assert (models["consolidator"], models["remediator"], models["source"]) == ("opus", None, "transcripts")
+    assert (
+        "Note: a general-purpose reviewer ran on claude-opus-5-5, not sonnet: the Agent call's model did not take effect"
+        in result.splitlines()
+    )

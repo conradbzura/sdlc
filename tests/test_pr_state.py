@@ -3872,7 +3872,7 @@ def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
     document = written.read_text()
     assert "**Pass 1** — 1 blocking," in document
     assert "**Retired ids** — none." in document
-    assert pr_state.parse_composition_roles(written) == ["general-purpose"]
+    assert list(pr_state.parse_composition_models(written)) == ["general-purpose"]
 
 
 def test_convert_pr_review_to_document_should_carry_an_empty_incidental_tier(
@@ -4162,7 +4162,7 @@ def test_convert_pr_review_to_document_should_round_trip_a_fenced_heading(
     assert "### Do" in result.findings[0].issue
 
 
-def test_parse_composition_roles_should_ignore_a_finding_that_quotes_the_literal(
+def test_parse_composition_models_should_ignore_a_finding_that_quotes_the_literal(
     tmp_path,
 ):
     """Test a finding body quoting `role(s)` cannot shadow the header.
@@ -4172,9 +4172,9 @@ def test_parse_composition_roles_should_ignore_a_finding_that_quotes_the_literal
         finding whose prose quotes the literal `role(s)` with a backticked
         stem — the shape any review discussing this contract produces.
     When:
-        parse_composition_roles is called on it.
+        parse_composition_models is called on it.
     Then:
-        It should return an empty list rather than the quoted stem, so the
+        It should return an empty mapping rather than the quoted stem, so the
         caller emits its coverage warning instead of dispatching a role the
         round never ran.
     """
@@ -4191,13 +4191,13 @@ def test_parse_composition_roles_should_ignore_a_finding_that_quotes_the_literal
     )
 
     # Act
-    result = pr_state.parse_composition_roles(document)
+    result = pr_state.parse_composition_models(document)
 
     # Assert
-    assert result == []
+    assert result == {}
 
 
-def test_parse_composition_roles_should_return_empty_when_the_line_ends_at_the_literal(
+def test_parse_composition_models_should_return_empty_when_the_line_ends_at_the_literal(
     tmp_path,
 ):
     """Test a Composition line truncated at `role(s)` names nothing.
@@ -4206,9 +4206,9 @@ def test_parse_composition_roles_should_return_empty_when_the_line_ends_at_the_l
         A review document whose Composition line ends exactly at the literal
         `role(s)`, with no stems after it.
     When:
-        parse_composition_roles is called on it.
+        parse_composition_models is called on it.
     Then:
-        It should return an empty list, which the caller reports as a
+        It should return an empty mapping, which the caller reports as a
         coverage warning rather than inheriting a role.
     """
     # Arrange
@@ -4219,10 +4219,10 @@ def test_parse_composition_roles_should_return_empty_when_the_line_ends_at_the_l
     )
 
     # Act
-    result = pr_state.parse_composition_roles(document)
+    result = pr_state.parse_composition_models(document)
 
     # Assert
-    assert result == []
+    assert result == {}
 
 
 def test_convert_pr_review_to_document_should_round_trip_an_unfenced_heading(
@@ -4275,15 +4275,15 @@ def test_convert_pr_review_to_document_should_round_trip_an_unfenced_heading(
     assert "C9 — Phantom" in result.findings[0].issue
 
 
-def test_parse_composition_roles_should_return_the_documented_roles(tmp_path):
+def test_parse_composition_models_should_return_the_documented_roles(tmp_path):
     """Test the roles a round ran under are recovered from the header.
 
     Given:
         A review document whose Composition line names two roles.
     When:
-        parse_composition_roles is called on it.
+        parse_composition_models is called on it.
     Then:
-        It should return both stems in order.
+        It should return both stems as its keys, in order.
     """
     # Arrange
     document = tmp_path / "review-1.md"
@@ -4295,42 +4295,150 @@ def test_parse_composition_roles_should_return_the_documented_roles(tmp_path):
     )
 
     # Act
-    result = pr_state.parse_composition_roles(document)
+    result = pr_state.parse_composition_models(document)
 
     # Assert
-    assert result == ["aie", "architect"]
+    assert list(result) == ["aie", "architect"]
 
-def test_parse_composition_roles_should_return_empty_without_the_line(tmp_path):
-    """Test a document predating the Composition line yields nothing.
+
+def test_parse_composition_models_should_return_each_roles_model(tmp_path):
+    """Test an iterate round's reviewer models are recovered from the header.
 
     Given:
-        A review document with no Composition line.
+        A review document whose Composition line follows each role stem with
+        ` on <model>`, one of them `inherit`.
     When:
-        parse_composition_roles is called on it.
+        parse_composition_models is called on it.
     Then:
-        It should return an empty list rather than raising, so the caller
-        can fall back instead of failing an older document.
+        It should map each role to its model as written, and
+        its keys should be both stems in order.
     """
     # Arrange
     document = tmp_path / "review-1.md"
-    document.write_text("# PR #1 — Round 1 Review\n\nNo composition here.\n")
+    document.write_text(
+        "# PR #1 — Round 1 Review\n\n"
+        "Composition: `2` reviewer(s) per role across role(s) `general-purpose` on sonnet, "
+        "`python` on inherit (2 × 2 = 4 reviewer subagents total).\n"
+    )
 
     # Act
-    result = pr_state.parse_composition_roles(document)
+    result = pr_state.parse_composition_models(document)
 
     # Assert
-    assert result == []
+    assert result == {"general-purpose": "sonnet", "python": "inherit"}
+    assert list(result) == ["general-purpose", "python"]
 
-def test_parse_composition_roles_should_return_empty_when_unbackticked(tmp_path):
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        (
+            "Composition: `2` reviewer(s) per role across role(s) `general-purpose`, `python` (4 total).\n",
+            {"general-purpose": None, "python": None},
+        ),
+        ("No composition here.\n", {}),
+    ],
+    ids=["no-models", "no-line"],
+)
+def test_parse_composition_models_should_record_no_model_without_one(tmp_path, header, expected):
+    """Test a document written outside iterate mode, or before models, names no model.
+
+    Given:
+        A review document whose Composition line names roles with no
+        ` on <model>`, or that has no Composition line.
+    When:
+        parse_composition_models is called on it.
+    Then:
+        It should map each role to None, or return an empty dict without
+        the line, rather than raising.
+    """
+    # Arrange
+    document = tmp_path / "review-1.md"
+    document.write_text("# PR #1 — Round 1 Review\n\n" + header)
+
+    # Act
+    result = pr_state.parse_composition_models(document)
+
+    # Assert
+    assert result == expected
+
+
+def test_parse_composition_models_should_map_a_role_without_a_model_to_none(tmp_path):
+    """Test a role named with no model is recorded as unknown, not guessed.
+
+    Given:
+        A Composition line where only the second role carries ` on <model>`.
+    When:
+        parse_composition_models is called on it.
+    Then:
+        It should map both roles in order, the first to None.
+    """
+    # Arrange
+    document = tmp_path / "review-1.md"
+    document.write_text(
+        "# Review\n\nComposition: `1` reviewer(s) per role across role(s) `docs`, `qa` on haiku (2 total).\n"
+    )
+
+    # Act
+    result = pr_state.parse_composition_models(document)
+
+    # Assert
+    assert list(result.items()) == [("docs", None), ("qa", "haiku")]
+
+
+_STEMS = st.text(alphabet=string.ascii_lowercase + "-", min_size=1, max_size=12).filter(
+    lambda s: s[0] != "-"
+)
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    pairs=st.lists(
+        st.tuples(_STEMS, st.sampled_from(["opus", "sonnet", "haiku", "fable", "inherit", "claude-opus-5-5"])),
+        min_size=1,
+        max_size=4,
+        unique_by=lambda pair: pair[0],
+    )
+)
+def test_parse_composition_models_should_round_trip_any_rendered_line(pairs):
+    """Test the Composition line's model record parses back without disturbing the roles.
+
+    Given:
+        Any list of distinct role stems, each with a model name, rendered as
+        the review skill asks: backticked stems, ` on <model>` after each,
+        comma-separated, then a parenthesis.
+    When:
+        parse_composition_models reads it.
+    Then:
+        The models should map back to the rendered pairs, and the roles
+        should be the stems in order.
+    """
+    # Arrange
+    rendered = ", ".join(f"`{role}` on {model}" for role, model in pairs)
+    with tempfile.TemporaryDirectory() as root:
+        document = Path(root) / "review-1.md"
+        document.write_text(
+            f"# Review\n\nComposition: `1` reviewer(s) per role across role(s) {rendered} (total).\n"
+        )
+
+        # Act
+        models = pr_state.parse_composition_models(document)
+
+    # Assert
+    assert models == dict(pairs)
+    assert list(models) == [role for role, _ in pairs]
+
+
+def test_parse_composition_models_should_return_empty_when_unbackticked(tmp_path):
     """Test a paraphrased Composition line names no roles.
 
     Given:
         A review document whose Composition line names its roles in prose,
         with no backticked stems for the parser to collect.
     When:
-        parse_composition_roles is called on it.
+        parse_composition_models is called on it.
     Then:
-        It should return an empty list. The caller treats that as nothing
+        It should return an empty mapping. The caller treats that as nothing
         to inherit, so this is the branch a re-review's silent fallback to
         general-purpose runs through.
     """
@@ -4343,10 +4451,10 @@ def test_parse_composition_roles_should_return_empty_when_unbackticked(tmp_path)
     )
 
     # Act
-    result = pr_state.parse_composition_roles(document)
+    result = pr_state.parse_composition_models(document)
 
     # Assert
-    assert result == []
+    assert result == {}
 
 
 def _titles_document(heading: str) -> str:
