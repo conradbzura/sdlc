@@ -16,7 +16,7 @@ import pytest
 
 from spikes.findings_overview import __main__ as cli
 
-from .helpers import make_workspace
+from .helpers import document, finding, make_workspace, write_chain
 
 
 @pytest.fixture
@@ -194,3 +194,75 @@ def test_main_should_exit_with_a_message_when_no_multi_round_chain_is_found(tmp_
     assert exited.value.code == 2
     assert "--reviews" in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_remeasure_should_grade_the_consolidators_natures_against_an_isolated_grader(tmp_path, mocker):
+    """Test `remeasure` writes the cross-model agreement over consolidator-assigned natures.
+
+    Given:
+        A chain whose findings carry consolidator natures (`correctness`,
+        `docs-drift`), and subprocess.run replaced by a grader answering
+        `docs-drift` for every key.
+    When:
+        main is called with `remeasure --model haiku`.
+    Then:
+        One isolated `haiku` grader should run, and `remeasure.json` should
+        hold both graders, the single `correctness` ↔ `docs-drift`
+        disagreement and the displaced-problem count.
+    """
+    # Arrange
+    reviews = tmp_path / "reviews"
+    out = tmp_path / "out"
+    write_chain(
+        reviews,
+        40,
+        1,
+        [
+            document([finding("B1", nature="correctness")]),
+            document([finding("A2", "Doc", nature="docs-drift")], closed=["- `B1` — A problem — closed: fixed"]),
+        ],
+    )
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        keys = re.findall(r"^### (\S+)$", kwargs["input"], re.MULTILINE)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(dict.fromkeys(keys, "docs-drift")), stderr="")
+
+    mocker.patch.object(subprocess, "run", run)
+
+    # Act
+    cli.main(["remeasure", "--reviews", str(reviews), "--out", str(out), "--model", "haiku"])
+
+    # Assert
+    data = json.loads((out / "remeasure.json").read_text())
+    assert commands == [["claude", "-p", "--bare", "--strict-mcp-config", "--model", "haiku", "--tools", ""]]
+    assert data["model"] == "haiku"
+    assert data["a"] == {"40.1.B1": "correctness", "40.1.A2": "docs-drift"}
+    assert data["b"] == {"40.1.B1": "docs-drift", "40.1.A2": "docs-drift"}
+    assert data["correctness_docs_drift"] == 1
+    assert data["displaced"]["new"] == 1
+    assert (out / "remeasure-40.txt").is_file()
+
+
+def test_remeasure_should_exit_when_no_chain_carries_consolidator_natures(tmp_path, mocker):
+    """Test the re-measure refuses a corpus it cannot measure.
+
+    Given:
+        A chain whose findings carry no Nature line.
+    When:
+        main is called with `remeasure`.
+    Then:
+        It should exit saying so, without running a grader.
+    """
+    # Arrange
+    reviews = tmp_path / "reviews"
+    write_chain(reviews, 40, 1, [document([finding("B1")]), document([finding("B1")])])
+    run = mocker.patch.object(subprocess, "run")
+
+    # Act
+    with pytest.raises(SystemExit, match="no chain under --reviews carries consolidator-assigned natures"):
+        cli.main(["remeasure", "--reviews", str(reviews), "--out", str(tmp_path / "out")])
+
+    # Assert
+    run.assert_not_called()

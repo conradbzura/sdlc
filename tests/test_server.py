@@ -50,6 +50,7 @@ from sdlc.server import (
     sdlc_review_consolidate,
     sdlc_review_finalize,
     sdlc_review_findings,
+    sdlc_review_overview,
     sdlc_review_register,
     sdlc_role,
     sdlc_role_scope,
@@ -58,6 +59,7 @@ from sdlc.server import (
     sdlc_understand_chat,
 )
 from server_helpers import (
+    LISTING_BUDGET,
     STATE,
     current_repo,
     edit_state,
@@ -5862,7 +5864,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
         tools/list is dumped as compact JSON.
     Then:
         Every description should be at most 1,200 characters, averaging at
-        most 400, and the whole listing at most 23,250 characters.
+        most 400, and the whole listing at most 24,250 characters.
     """
     # Act
     tools = await _listing()
@@ -5874,8 +5876,10 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
     # 22,800 (measured 22,757) since `sdlc_iterate_lint` and `sdlc_iterate_summary`;
     # 23,150 (measured 23,136) since their docstrings name `base`, `body`,
     # the default prose and each reply; 23,250 (measured 23,236) since
-    # `sdlc_iterate_record`'s names the clean finish's residue refusal.
-    assert len(json.dumps(tools, separators=(",", ":"))) <= 23_250
+    # `sdlc_iterate_record`'s names the clean finish's residue refusal;
+    # 24,100 (measured 24,083) since `sdlc_review_overview`; 24,250 (measured
+    # 24,244) since its docstring states its refusal and failure reply.
+    assert len(json.dumps(tools, separators=(",", ":"))) <= LISTING_BUDGET
 
 
 @pytest.mark.asyncio
@@ -5932,20 +5936,30 @@ async def test_list_tools_should_title_and_annotate_every_tool():
 
 @pytest.mark.asyncio
 async def test_list_tools_should_mark_the_repo_resolving_stage_tools_open_world():
-    """Test every stage tool that resolves the target repo is open-world.
+    """Test every stage tool that resolves the target repo, and the overview tool, is open-world.
 
     Given:
         The server's registered tools.
     When:
         Their annotations are read.
     Then:
-        Each stage tool that resolves the target repo should be open-world.
+        Each stage tool that resolves the target repo, and
+        sdlc_review_overview, which resolves a PR's closing issue with gh,
+        should be open-world.
     """
     # Act
     hints = {t["name"]: t["annotations"] for t in await _listing()}
 
     # Assert
-    for name in ("sdlc_issue", "sdlc_implement", "sdlc_test", "sdlc_commit", "sdlc_pr", "sdlc_review"):
+    for name in (
+        "sdlc_issue",
+        "sdlc_implement",
+        "sdlc_test",
+        "sdlc_commit",
+        "sdlc_pr",
+        "sdlc_review",
+        "sdlc_review_overview",
+    ):
         assert hints[name]["openWorldHint"] is True, name
 
 
@@ -8130,3 +8144,221 @@ async def test_list_tools_should_list_the_lint_and_the_summary_read_only(name):
 
     # Assert
     assert hints[name].get("readOnlyHint") is True
+
+
+# ---------------------------------------------------------------------------
+# sdlc_review_overview
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [{}, {"pr_number": 10, "paths": ["src/a.py"]}])
+async def test_sdlc_review_overview_should_refuse_anything_but_exactly_one_target(target):
+    """Test the overview takes one target, as sdlc_review does.
+
+    Given:
+        Neither a PR number nor paths, or both.
+    When:
+        sdlc_review_overview is called.
+    Then:
+        It should refuse as `one-target`.
+    """
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review_overview(**target)
+
+    # Assert
+    assert refused.value.code == "one-target"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_overview_should_not_render_for_a_pr_that_closes_no_issue(mocker):
+    """Test a PR with no review directory is answered, not refused.
+
+    Given:
+        closing_issue returns None for PR 10.
+    When:
+        sdlc_review_overview(pr_number=10) is called.
+    Then:
+        It should answer `Overview not rendered:` naming the PR.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: None)
+
+    # Act
+    result = await sdlc_review_overview(pr_number=10)
+
+    # Assert
+    assert result == "Overview not rendered: PR #10 closes no issue, so it has no review directory"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_overview_should_not_render_when_gh_is_unavailable(mocker):
+    """Test an unreachable gh is reported as gh, not as a property of the PR.
+
+    Given:
+        closing_issue raises GhUnavailable.
+    When:
+        sdlc_review_overview(pr_number=10) is called.
+    Then:
+        It should answer `Overview not rendered:`, naming the error and the
+        gh remedy, and not say the PR closes no issue.
+    """
+    # Arrange
+    def unavailable(pr_number):
+        raise GhUnavailable("gh not found")
+
+    mocker.patch.object(pr_state, "closing_issue", unavailable)
+
+    # Act
+    result = await sdlc_review_overview(pr_number=10)
+
+    # Assert
+    assert result == (
+        "Overview not rendered: the closing issue of PR #10 could not be resolved: gh not found "
+        "(install or authenticate gh, or pass paths=…)"
+    )
+    assert "closes no issue" not in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_overview_should_not_render_without_a_review(mocker):
+    """Test an issue with no review on disk is answered, not refused.
+
+    Given:
+        PR 10 closing issue 7, which has no review document.
+    When:
+        sdlc_review_overview(pr_number=10) is called.
+    Then:
+        It should answer `Overview not rendered:` naming the directory.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+
+    # Act
+    result = await sdlc_review_overview(pr_number=10)
+
+    # Assert
+    assert result == "Overview not rendered: no review under .sdlc/reviews/issue-#7/"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_overview_should_not_render_a_review_with_no_round(tmp_path, mocker):
+    """Test a named review with nothing on disk is answered, not raised.
+
+    Given:
+        Issue 7 with review 1 on disk, and review 3 named explicitly.
+    When:
+        sdlc_review_overview(pr_number=10, review=3) is called.
+    Then:
+        It should answer `Overview not rendered:` naming review 3, and write
+        no page.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+
+    # Act
+    result = await sdlc_review_overview(pr_number=10, review=3)
+
+    # Assert
+    assert result.startswith("Overview not rendered: review 3 has no round")
+    assert not list((tmp_path / ".sdlc/reviews/issue-#7").glob("overview-*"))
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_overview_should_render_the_latest_review_by_default(tmp_path, mocker):
+    """Test the review defaults to the latest in the directory.
+
+    Given:
+        Issue 7 with reviews 1 and 2, review 2 in two rounds.
+    When:
+        sdlc_review_overview(pr_number=10) is called with no review.
+    Then:
+        It should write `overview-2.html` and reply with its path and one
+        line per round of review 2.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 2)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 2, round=2)
+
+    # Act
+    result = await sdlc_review_overview(pr_number=10)
+
+    # Assert
+    lines = result.splitlines()
+    assert lines[0] == "Overview: .sdlc/reviews/issue-#7/overview-2.html"
+    assert lines[2] == "Rounds:"
+    assert [line.split(":")[0] for line in lines[3:]] == ["- round 1", "- round 2"]
+    assert (tmp_path / ".sdlc/reviews/issue-#7/overview-2.html").is_file()
+    assert not (tmp_path / ".sdlc/reviews/issue-#7/overview-1.html").exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_overview_should_render_a_paths_review_under_its_slug(tmp_path):
+    """Test paths mode resolves the directory as sdlc_review does.
+
+    Given:
+        A paths-mode review of `src/sdlc/role-guides/aie.md`, written under
+        the `aie` slug.
+    When:
+        sdlc_review_overview(paths=[that path]) is called.
+    Then:
+        It should write the page under `.sdlc/reviews/aie/` with no issue in
+        its title.
+    """
+    # Arrange
+    write_review_doc(tmp_path, ".sdlc/reviews/aie", 1)
+
+    # Act
+    result = await sdlc_review_overview(paths=["src/sdlc/role-guides/aie.md"])
+
+    # Assert
+    assert result.splitlines()[0] == "Overview: .sdlc/reviews/aie/overview-1.html"
+    page = (tmp_path / ".sdlc/reviews/aie/overview-1.html").read_text()
+    assert "<title>Review 1: findings overview</title>" in page
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_overview_should_not_render_with_an_unreadable_config(tmp_path, mocker):
+    """Test a malformed project config is answered, not raised.
+
+    Given:
+        A review on disk and a `.sdlc/config.json` that is not JSON.
+    When:
+        sdlc_review_overview(pr_number=10) is called.
+    Then:
+        It should answer `Overview not rendered:` with the config error.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
+    (tmp_path / ".sdlc/config.json").write_text("{ not json")
+
+    # Act
+    result = await sdlc_review_overview(pr_number=10)
+
+    # Assert
+    assert result.startswith("Overview not rendered: Malformed JSON")
+
+
+@pytest.mark.asyncio
+async def test_list_tools_should_list_the_overview_as_idempotent():
+    """Test the overview tool is listed as a repeatable write.
+
+    Given:
+        The server's registered tools.
+    When:
+        The listing is read.
+    Then:
+        `sdlc_review_overview` should be listed idempotent and not
+        read-only, since it writes the page.
+    """
+    # Act
+    hints = {t["name"]: t["annotations"] for t in await _listing()}
+
+    # Assert
+    assert hints["sdlc_review_overview"].get("idempotentHint") is True
+    assert hints["sdlc_review_overview"].get("readOnlyHint") is not True

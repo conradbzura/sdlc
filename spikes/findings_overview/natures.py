@@ -74,6 +74,54 @@ def items(chain_list: list[chains.Chain]) -> list[dict]:
     return out
 
 
+def assigned(chain_list: list[chains.Chain]) -> dict[str, str]:
+    """Return the nature each distinct finding's consolidator wrote, keyed as `items` keys them.
+
+    A finding written with no recognised ``**Nature:**`` line is left out:
+    the re-measure grades only consolidator-assigned natures.
+    """
+    out = {}
+    for chain in chain_list:
+        for finding in chains.distinct_findings(chain):
+            if finding.nature != pr_state.NATURE_UNASSIGNED:
+                out[f"{chain.key}.{finding.id}"] = finding.nature
+    return out
+
+
+def displaced_matches(chain_list: list[chains.Chain]) -> dict:
+    """Return how often the displaced-problem check's nature test would match on these chains.
+
+    For every finding new in a round after the first whose nature is one of
+    `pr_state.NATURES`, whether a finding the same round closed, at another
+    reference, shares that nature: the condition
+    `attribution.displaced_problem` adds to a regression. A ``none`` (no
+    category fits) or ``unassigned`` nature never matches in the check, so
+    such a finding is not counted. Counted over every new finding, not only
+    regressions, since archived chains record no origin, so this is the
+    test's match rate, an upper bound on how often the check itself would
+    fire.
+    """
+    new = matched = 0
+    by_nature: Counter = Counter()
+    for chain in chain_list:
+        documents = chains.parse(chain)
+        seen: dict[str, pr_state.ReviewFinding] = {}
+        for index, document in enumerate(documents):
+            current = {f.id: f for f in document.findings}
+            if index:
+                closed = [seen[i] for i in document.closed if i in seen]
+                for finding in current.values():
+                    if finding.id in seen or finding.nature not in pr_state.NATURES:
+                        continue
+                    new += 1
+                    if any(c.nature == finding.nature and c.reference != finding.reference for c in closed):
+                        matched += 1
+                        by_nature[finding.nature] += 1
+            for finding in current.values():
+                seen.setdefault(finding.id, finding)
+    return {"new": new, "matched": matched, "rate": matched / new if new else None, "by_nature": dict(by_nature)}
+
+
 def selected_remediation(remediation: str) -> str:
     """Return the pre-selected (``[x]``) options of a remediation checklist, else all of it."""
     chosen = [line.strip() for line in remediation.splitlines() if re.match(r"\s*-\s*\[x\]", line, re.I)]
@@ -120,17 +168,20 @@ def grade(
     model: str = "opus",
     cwd: Path | None = None,
     taxonomy: Path = pr_state.NATURE_TAXONOMY_PATH,
+    isolated: bool = False,
 ) -> str:
     """Run one blind grader over ``batch`` with the headless CLI and return its raw answer.
 
     No built-in tools, so it cannot read the repository or the rounds; run it
     from a ``cwd`` outside the repository so no project instructions load
     either. User-level instructions, auto-memory, hooks and user-scope MCP
-    servers still load, the same for every grader; ``--bare`` and
-    ``--strict-mcp-config`` would exclude them.
+    servers still load, the same for every grader, unless ``isolated`` adds
+    ``--bare`` and ``--strict-mcp-config``, which exclude them (``--bare``
+    authenticates only with ``ANTHROPIC_API_KEY`` or an ``apiKeyHelper``).
     """
+    isolation = ["--bare", "--strict-mcp-config"] if isolated else []
     result = subprocess.run(
-        ["claude", "-p", "--model", model, "--tools", ""],
+        ["claude", "-p", *isolation, "--model", model, "--tools", ""],
         input=prompt(batch, seed, taxonomy),
         capture_output=True,
         text=True,

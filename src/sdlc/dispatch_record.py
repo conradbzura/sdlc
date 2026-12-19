@@ -120,19 +120,30 @@ def save(path: Path, record: dict) -> None:
 def write_json(path: Path, data: dict, *, prefix: str) -> None:
     """Write a state file as JSON atomically, creating its directory.
 
-    The JSON goes to a temporary file named ``<prefix>*.json`` beside
-    ``path`` and replaces it only once written, so an interrupted write
-    leaves the old file. On any failure — an unserialisable value raises
-    ``TypeError`` — the temporary file is removed and the error re-raised.
-    It sits in this leaf module so every state writer can share it without
-    an import cycle.
+    The JSON is serialised first — an unserialisable value raises
+    ``TypeError`` before any directory or file is created — then written
+    with `write_text` under ``<prefix>*.json``, so an interrupted write
+    leaves the old file. It sits in this leaf module so every state writer
+    can share it without an import cycle.
+    """
+    write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n", prefix=prefix, suffix=".json")
+
+
+def write_text(path: Path, text: str, *, prefix: str, suffix: str) -> None:
+    """Write ``text`` to ``path`` atomically as UTF-8, creating its directory.
+
+    The text goes to a temporary file named ``<prefix>*<suffix>`` beside
+    ``path`` and replaces it only once written, so a reader never opens a
+    half-written file and an interrupted write leaves the old one. The
+    temporary name is unique, so two concurrent writers of one path do not
+    share it; on any failure the temporary file is removed and the error
+    re-raised.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=".json")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=suffix)
     try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)

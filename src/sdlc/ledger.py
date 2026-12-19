@@ -24,7 +24,11 @@ and per-role totals. Each round's ``models`` records the model its
 reviewers ran on, by role, and the main thread's, which consolidated it
 and made the remediation before it (`iterate.round_models`), and the
 ledger records the models the gate approved; `compare_models` groups
-rounds across ledgers by those models. `summary_counts` derives the
+rounds across ledgers by those models. Each round also records, for the
+findings overview, each finding's title, reference and stated residue
+(`residue_of`), what it did to every finding open in the round before
+(`outcomes`), the ids it rejected, its own token spend and its
+reviewers' composition. `summary_counts` derives the
 figures the iterate summary states from the ledgers and the run's state,
 and `render_summary` puts them into the agent's prose in place of its
 ``{{token}}``s, refusing a count the prose types itself.
@@ -72,7 +76,19 @@ from sdlc import attribution, guides, iterate, pr_state
 # models the gate approved (`model_settings`).
 # 7: each round records the ids in its `Rejected in earlier passes` ledger
 # (`rejected`), which `summary_counts` reads.
-SCHEMA_VERSION = 7
+# 8: what the findings overview draws from the ledger alone: each finding's
+# `title`, `reference` and `residue_of` (the `**Residue of:**` ids a
+# consolidator stated); each round's `outcomes` (what it did to every
+# finding open in the round before, `ROUND_OUTCOMES`), the ids it rejected
+# (`rejected_this_round`), its own token spend (`tokens_spent`) and its
+# reviewers' `composition` (roles and reviewers per role).
+SCHEMA_VERSION = 8
+
+# What a round does to a finding open in the round before it (`outcomes`): a
+# finding still open is ``carried``; one that left the tiers is ``reverted``
+# when the round reverted its remediation, ``closed`` or ``rejected`` by the
+# round's ledgers, and ``vanished`` when the round recorded neither.
+ROUND_OUTCOMES = ("carried", "closed", "rejected", "reverted", "vanished")
 
 # The group a round with no recorded model falls in (`compare_models`): a
 # ledger written before schema 6, or a round whose model nothing recorded.
@@ -162,7 +178,21 @@ def producer() -> str:
 
 def ledger_path(issue_number: int, review: int, root: Path | None = None) -> Path:
     """Return the ledger of review ``review`` for ``issue_number``."""
-    return (root or Path(".")) / pr_state.reviews_dir(issue_number) / f"iterate-{review}.json"
+    return ledger_file((root or Path(".")) / pr_state.reviews_dir(issue_number), review)
+
+
+def ledger_file(directory: Path, review: int) -> Path:
+    """Return the ledger of review ``review`` in the review directory ``directory``."""
+    return directory / f"iterate-{review}.json"
+
+
+def load(path: Path) -> dict | None:
+    """Return the ledger at ``path``, ``None`` when it is absent, unreadable or not a JSON object."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def empty_recorded() -> dict:
@@ -172,11 +202,8 @@ def empty_recorded() -> dict:
 
 def load_recorded(path: Path) -> dict:
     """Return the recorded section of the ledger at ``path``, empty when there is none."""
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return empty_recorded()
-    recorded = data.get("recorded") if isinstance(data, dict) else None
+    data = load(path)
+    recorded = data.get("recorded") if data is not None else None
     if not isinstance(recorded, dict):
         return empty_recorded()
     return {field: list(recorded.get(field, [])) for field in RECORDED_FIELDS}
@@ -265,6 +292,9 @@ def build(
     rounds = []
     earlier: list[tuple[set[str], set[str], set[str]]] = []
     previous_head: str | None = None
+    previous_open: set[str] = set()
+    previous_rejected: set[str] = set()
+    previous_count: tuple[int | None, str | None] = (None, None)
     for index, (summary, document) in enumerate(zip(summaries, documents)):
         head = attribution.round_head(summary["document"]) or summary.get("head")
         findings = document.findings if document is not None else []
@@ -288,6 +318,11 @@ def build(
         ) if index and not is_control else []
         dispositions = document.dispositions if document is not None else {}
         verdict = summary.get("verdict", {})
+        rejected = list(document.rejected) if document is not None else []
+        round_reverts = [] if is_control else [r for r in reverts if r.get("round") == loop_round]
+        open_now = {f.id for f in findings}
+        count = (summary.get("tokens_used"), summary.get("tokens_source"))
+        reviewers_per_role, roles = iterate.composition(summary["document"])
         rounds.append(
             {
                 **stamp,
@@ -298,6 +333,15 @@ def build(
                 "head": head,
                 "open": _open_counts(findings, origins),
                 "findings": {f.id: _facets(f) for f in findings},
+                "outcomes": round_outcomes(
+                    previous_open,
+                    open_now,
+                    closed=set(document.closed) | _pending(document, "close") if document is not None else set(),
+                    rejected=(set(rejected) - previous_rejected) | _pending(document, "reject")
+                    if document is not None
+                    else set(),
+                    reverted={r["finding"] for r in round_reverts if r.get("finding")},
+                ),
                 "unresolved_subsystems": [f.id for f in findings if f.subsystem == guides.RESERVED_SUBSYSTEM],
                 "graph": _round_graph(summary["document"]),
                 "new": new,
@@ -318,7 +362,8 @@ def build(
                 ],
                 "deferred": pr_state.deferrals(findings),
                 "closed": list(document.closed) if document is not None else [],
-                "rejected": list(document.rejected) if document is not None else [],
+                "rejected": rejected,
+                "rejected_this_round": sorted(set(rejected) - previous_rejected),
                 "dispositions": {
                     i: d for i, d in dispositions.items() if d.get("disposition") != "unexamined"
                 },
@@ -327,9 +372,11 @@ def build(
                 ),
                 "remediation_commits": commits,
                 "attempts": attempts,
-                "reverts": [] if is_control else [r for r in reverts if r.get("round") == loop_round],
+                "reverts": round_reverts,
                 "frozen": frozen,
                 "budget": _budget(summary),
+                "tokens_spent": tokens_spent(previous_count, count) if index else None,
+                "composition": {"roles": roles, "reviewers_per_role": reviewers_per_role},
                 "models": _models(summary.get("models")),
                 "verdict": verdict.get("verdict"),
                 "stop": (
@@ -347,6 +394,9 @@ def build(
             )
         )
         previous_head = head
+        previous_open = open_now
+        previous_rejected |= set(rejected)
+        previous_count = count
     control_summary, control_entry = next(
         (
             (s, entry)
@@ -365,7 +415,7 @@ def build(
         else None
     )
     baseline_document = summaries[0]["document"] if summaries else None
-    reviewers = iterate.composition(baseline_document)[0] if baseline_document else None
+    reviewers = rounds[0]["composition"]["reviewers_per_role"] if rounds else None
     return {
         **stamp,
         "issue": issue_number,
@@ -391,6 +441,52 @@ def build(
             "ended": state.get("ended"),
         },
     }
+
+
+def round_outcomes(
+    previous: set[str], current: set[str], *, closed: set[str], rejected: set[str], reverted: set[str]
+) -> dict[str, str]:
+    """Return what a round did to each finding open in the round before it (`ROUND_OUTCOMES`).
+
+    ``previous`` and ``current`` are the open ids of the two rounds;
+    ``closed`` and ``rejected`` are the ids the caller counts as closed and
+    rejected this round, and ``reverted`` the findings whose remediation it
+    reverted. A revert outranks a closure, which outranks a
+    rejection; an id in none of them ``vanished``.
+    """
+    outcomes = {}
+    for finding in sorted(previous, key=id_order):
+        if finding in current:
+            outcomes[finding] = "carried"
+        elif finding in reverted:
+            outcomes[finding] = "reverted"
+        elif finding in closed:
+            outcomes[finding] = "closed"
+        elif finding in rejected:
+            outcomes[finding] = "rejected"
+        else:
+            outcomes[finding] = "vanished"
+    return outcomes
+
+
+def tokens_spent(previous: tuple[int | None, str | None], current: tuple[int | None, str | None]) -> int | None:
+    """Return a round's own token spend from two running totals, ``None`` when unknown.
+
+    Each argument is a round's ``(tokens_used, tokens_source)``. The counts
+    are the run's running total, so a round's spend is its count less the
+    previous round's — known only when both are recorded from the same
+    source, since a reported count and a transcript count do not subtract.
+    """
+    (before, before_source), (after, after_source) = previous, current
+    if before is None or after is None or before_source != after_source:
+        return None
+    return after - before
+
+
+def id_order(finding: str) -> tuple[str, int]:
+    """Return the sort key of a finding id: its prefix, then its number."""
+    number = finding[1:]
+    return (finding[:1], int(number) if number.isdigit() else 0)
 
 
 def write(path: Path, ledger: dict) -> None:
@@ -432,9 +528,8 @@ def write_all(
 
 def update_recorded(path: Path, recorded: dict) -> None:
     """Replace the recorded section of the ledger at ``path``, creating it if absent."""
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
+    data = load(path)
+    if data is None:
         data = {"schema": SCHEMA_VERSION, "producer": producer()}
     data["recorded"] = recorded
     write(path, data)
@@ -810,6 +905,9 @@ def _facets(finding: pr_state.ReviewFinding) -> dict:
         "subsystem": finding.subsystem,
         "nature": finding.nature,
         "anchor": anchor,
+        "title": finding.title,
+        "reference": finding.reference,
+        "residue_of": list(finding.residue_of),
     }
 
 
@@ -849,6 +947,11 @@ def _commits(repo: Path, base: str | None, head: str | None, recorded: dict, rou
     ]
 
 
+def _pending(document: pr_state.ReviewFindings, kind: str) -> set[str]:
+    """Return the ids the round removed provisionally by ``kind`` (``close`` or ``reject``), awaiting confirmation."""
+    return {i for i in document.pending_confirmation if document.pending_kinds.get(i) == kind}
+
+
 def _attempts(
     *,
     loop_round: int,
@@ -869,9 +972,7 @@ def _attempts(
         for finding in commit["findings"]:
             if finding not in findings:
                 findings.append(finding)
-    closed = set(document.closed) if document is not None else set()
-    if document is not None:
-        closed |= {i for i in document.pending_confirmation if document.pending_kinds.get(i) == "close"}
+    closed = set(document.closed) | _pending(document, "close") if document is not None else set()
     dispositions = document.dispositions if document is not None else {}
     attempts = []
     for finding in findings:

@@ -11,7 +11,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ValidationError
 
-from sdlc import attribution, dispatch_record, facets, guides, ledger, pr_state
+from sdlc import attribution, dispatch_record, facets, guides, ledger, overview, pr_state
 from sdlc import iterate as iterate_state
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -780,11 +780,36 @@ def _render_rereview(
     """
     mode = "paths" if paths is not None else "pr"
     skill = review_phase("dispatch", rereview=True, iterate=iterate, mode=mode)
-    issue_number = None
+    try:
+        issue_number, directory = _review_directory(pr_number, paths)
+    except pr_state.GhUnavailable as exc:
+        # The fresh PR path guards this same call and carries on with an
+        # `unresolved` directive. A re-review cannot: without the issue
+        # number there is no `issue-#<N>/` directory to read
+        # `review-<verify>.md` from. Stopping is right; stopping with a
+        # bare GhUnavailable is not, because every other way this target
+        # can fail is a `verify-target` refusal, and the caller tells a
+        # refusal from an escalation by its first line.
+        raise Refusal(
+            "verify-target",
+            f"--verify {verify} for PR #{pr_number}: the closing issue could "
+            f"not be resolved: {exc}",
+            "Without the closing issue there is no .sdlc/reviews/issue-#<N>/ "
+            f"directory to read review-{verify}.md from.",
+            "install or authenticate gh, or run the review in paths mode",
+        ) from exc
+    if directory is None:
+        raise Refusal(
+            "verify-target",
+            f"--verify {verify} for PR #{pr_number}: the PR closes no issue",
+            "A re-review reads the review from .sdlc/reviews/issue-#<N>/, "
+            "keyed on the issue the PR closes.",
+            "link the issue (`Closes #<N>` in the PR body), then call "
+            "sdlc_review again",
+        )
+    findings = _load_seeded(issue_number, verify, directory)
     if paths is not None:
-        slug = _paths_slug(paths)
-        directory = dispatch_record.REVIEWS_ROOT / slug
-        findings = _load_seeded(0, verify, directory)
+        issue_number = None
         paths_block = "\n".join(paths)
         target_directive = f"Target paths:\n{paths_block}"
         mode_note = (
@@ -794,35 +819,6 @@ def _render_rereview(
         )
         repo_directive = None
     else:
-        try:
-            issue_number = pr_state.closing_issue(pr_number)
-        except pr_state.GhUnavailable as exc:
-            # The fresh PR path guards this same call and carries on with an
-            # `unresolved` directive. A re-review cannot: without the issue
-            # number there is no `issue-#<N>/` directory to read
-            # `review-<verify>.md` from. Stopping is right; stopping with a
-            # bare GhUnavailable is not, because every other way this target
-            # can fail is a `verify-target` refusal, and the caller tells a
-            # refusal from an escalation by its first line.
-            raise Refusal(
-                "verify-target",
-                f"--verify {verify} for PR #{pr_number}: the closing issue could "
-                f"not be resolved: {exc}",
-                "Without the closing issue there is no .sdlc/reviews/issue-#<N>/ "
-                f"directory to read review-{verify}.md from.",
-                "install or authenticate gh, or run the review in paths mode",
-            ) from exc
-        if issue_number is None:
-            raise Refusal(
-                "verify-target",
-                f"--verify {verify} for PR #{pr_number}: the PR closes no issue",
-                "A re-review reads the review from .sdlc/reviews/issue-#<N>/, "
-                "keyed on the issue the PR closes.",
-                "link the issue (`Closes #<N>` in the PR body), then call "
-                "sdlc_review again",
-            )
-        directory = pr_state.reviews_dir(issue_number)
-        findings = _load_seeded(issue_number, verify, directory)
         target_directive = (
             f"Target PR: #{pr_number}\n"
             f"Resolved issue: #{issue_number}"
@@ -966,14 +962,7 @@ async def sdlc_review(
     """
     if subagents is None:
         subagents = iterate_state.REVIEWERS_PER_ROLE if iterate else 1
-    if (pr_number is None) == (paths is None):
-        raise Refusal(
-            "one-target",
-            "pr_number and paths" if pr_number is not None else "pr_number or paths",
-            "sdlc_review requires exactly one target: pass either pr_number "
-            "(PR mode) or paths (paths mode), not both and not neither.",
-            "sdlc_review(pr_number=<PR>) or sdlc_review(paths=[<path or glob>, …])",
-        )
+    _require_one_target("sdlc_review", pr_number, paths)
     if verify is not None:
         # `roles` stays None here on purpose: a re-review inherits the roles the
         # seeded document was produced under, and only an explicit list overrides
@@ -985,10 +974,13 @@ async def sdlc_review(
     skill = review_phase("dispatch", rereview=False, iterate=iterate, mode=mode)
     roles_line = ", ".join(roles)
     fields = {"mode": mode, "roles": roles, "reviewers_per_role": subagents, "iterate": iterate}
+    try:
+        issue_number, directory = _review_directory(pr_number, paths)
+    except pr_state.GhUnavailable:
+        issue_number, directory = None, None
     if paths is not None:
-        slug = _paths_slug(paths)
+        slug = directory.name
         paths_block = "\n".join(paths)
-        directory = dispatch_record.REVIEWS_ROOT / slug
         iteration = pr_state._next_iteration(0, directory=directory)
         document = f".sdlc/reviews/{slug}/review-{iteration}.md"
         parts = [
@@ -1008,12 +1000,7 @@ async def sdlc_review(
         token = _mint_round(document, round=1, target=paths, issue=None, review=iteration, **fields)
         parts.append(f"\n\n{_round_token_directive(token)}")
         return "".join(parts)
-    try:
-        issue_number = pr_state.closing_issue(pr_number)
-    except pr_state.GhUnavailable:
-        issue_number = None
-    if issue_number is not None:
-        directory = pr_state.reviews_dir(issue_number)
+    if directory is not None:
         iteration = pr_state._next_iteration(issue_number, directory=directory)
         document = (
             f".sdlc/reviews/issue-#{issue_number}/review-{iteration}.md"
@@ -1050,6 +1037,35 @@ async def sdlc_review(
         )
         parts.append(f"\n\n{_round_token_directive(token)}")
     return "".join(parts)
+
+
+def _require_one_target(tool: str, pr_number: int | None, paths: list[str] | None) -> None:
+    """Refuse ``tool``'s call as `one-target` unless exactly one of ``pr_number`` and ``paths`` is given."""
+    if (pr_number is None) == (paths is None):
+        raise Refusal(
+            "one-target",
+            "pr_number and paths" if pr_number is not None else "pr_number or paths",
+            f"{tool} requires exactly one target: pass either pr_number "
+            "(PR mode) or paths (paths mode), not both and not neither.",
+            f"{tool}(pr_number=<PR>) or {tool}(paths=[<path or glob>, …])",
+        )
+
+
+def _review_directory(pr_number: int | None, paths: list[str] | None) -> tuple[int | None, Path | None]:
+    """Return a review target's issue number and the review directory `sdlc_review` resolves.
+
+    In paths mode the issue number is ``0`` and the directory is the paths
+    slug's under `dispatch_record.REVIEWS_ROOT`; in PR mode they are the
+    PR's closing issue and its ``issue-#<N>/`` directory, or ``(None,
+    None)`` when the PR closes no issue. `pr_state.GhUnavailable`
+    propagates, so each caller reports it in its own way.
+    """
+    if paths is not None:
+        return 0, dispatch_record.REVIEWS_ROOT / _paths_slug(paths)
+    issue_number = pr_state.closing_issue(pr_number)
+    if issue_number is None:
+        return None, None
+    return issue_number, pr_state.reviews_dir(issue_number)
 
 
 def _review_iterate_directive(issue_number: int | None, *, rereview: bool = False) -> str:
@@ -1495,6 +1511,57 @@ async def sdlc_review_facets(findings: list[dict], metadata: str | None = None) 
     return "\n".join(
         [graph.render(), *lines, f"Unresolved: {', '.join(unresolved) or 'none'}"]
     ) + note
+
+
+@_tool("Render a review's findings overview", idempotent=True, gh=True)
+async def sdlc_review_overview(
+    pr_number: int | None = None, paths: list[str] | None = None, review: int | None = None
+) -> str:
+    """Render a review's rounds as a self-contained HTML overview page.
+
+    Call after a review round or from the iterate summary. One of `pr_number`
+    or `paths`; `review` defaults to the latest. Writes `overview-<#>.html`
+    (and a graph overlay) beside the rounds; returns paths and round lines.
+    Refused (`one-target`) unless exactly one target is given; other failures
+    answer `Overview not rendered:`. The overlay is written only beside a
+    current graph.
+    """
+    _require_one_target("sdlc_review_overview", pr_number, paths)
+    try:
+        issue_number, directory = _review_directory(pr_number, paths)
+    except pr_state.GhUnavailable as exc:
+        return (
+            f"Overview not rendered: the closing issue of PR #{pr_number} could not be resolved: {exc} "
+            "(install or authenticate gh, or pass paths=…)"
+        )
+    if directory is None:
+        return f"Overview not rendered: PR #{pr_number} closes no issue, so it has no review directory"
+    if review is None:
+        found = pr_state.iterations(issue_number, directory=directory)
+        if not found:
+            return f"Overview not rendered: no review under {directory.as_posix()}/"
+        review = found[-1]
+    top = _repo_top()
+    try:
+        written, lines, note, notices = overview.write(
+            directory,
+            issue_number=issue_number,
+            review=review,
+            top=top,
+            subsystems=_config_section("subsystems"),
+        )
+    except (OSError, ValueError) as exc:
+        return f"Overview not rendered: {exc}"
+    shown = [overview.sanitize(path.resolve().as_posix(), top) for path in written]
+    parts = [f"Overview: {shown[0]}"]
+    if len(shown) > 1:
+        parts.append(f"Overlay: {shown[1]}")
+    elif note:
+        parts.append(f"Overlay: {note}")
+    parts += [f"Note: {notice}" for notice in notices]
+    parts.append("Rounds:")
+    parts += [f"- {line}" for line in lines]
+    return "\n".join(parts)
 
 
 def _repo_top() -> Path:

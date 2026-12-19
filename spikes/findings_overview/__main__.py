@@ -2,6 +2,8 @@
 
 ``grade`` runs the double-blind nature check over the archived multi-round
 chains and writes both graders' answers and the agreement statistics.
+``remeasure`` grades the consolidator-assigned natures of the chains that
+carry them against one isolated grader of another model.
 ``build`` derives each chain's ledger, the stand-in graph per round, the
 overlays and the suspected-regression hints, and renders the overview.
 Every output goes under ``--out``; nothing is written to the repository.
@@ -24,12 +26,13 @@ from . import chains, graph, natures, overlay, overview
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m spikes.findings_overview")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("grade", "build"):
+    for name in ("grade", "build", "remeasure"):
         command = sub.add_parser(name)
         command.add_argument("--reviews", type=Path, default=Path(".sdlc/reviews"))
         command.add_argument("--out", type=Path, required=True)
     sub.choices["grade"].add_argument("--taxonomy", type=Path, default=pr_state.NATURE_TAXONOMY_PATH)
     sub.choices["grade"].add_argument("--model", default="opus")
+    sub.choices["remeasure"].add_argument("--model", default="sonnet", help="the second grader's model")
     sub.choices["build"].add_argument("--repo", type=Path, default=Path("."))
     sub.choices["build"].add_argument("--natures", type=Path, help="a run.json written by `grade`")
     args = parser.parse_args(argv)
@@ -39,6 +42,8 @@ def main(argv: list[str] | None = None) -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     if args.command == "grade":
         grade(found, args.out, args.taxonomy, args.model)
+    elif args.command == "remeasure":
+        remeasure(found, args.out, args.model)
     else:
         build(found, args.out, args.repo, args.natures)
 
@@ -82,6 +87,44 @@ def grade(found: list[chains.Chain], out: Path, taxonomy: Path, model: str) -> N
         "confusions": natures.confusions(graders["a"], graders["b"]),
     }
     (out / "run.json").write_text(json.dumps(run, indent=1))
+
+
+def remeasure(found: list[chains.Chain], out: Path, model: str) -> None:
+    """Grade the consolidators' natures against one isolated grader of ``model`` and write ``remeasure.json``.
+
+    The consolidators' assignments are grader ``a``; grader ``b`` runs with
+    ``--bare`` and ``--strict-mcp-config``, so no user-level instructions,
+    auto-memory, hooks or user-scope MCP servers reach it. ``remeasure.json``
+    holds the agreement per category (``security`` and ``performance``
+    included), the categories to drop, the disagreement pairs with the
+    ``correctness`` ↔ ``docs-drift`` count apart, and the displaced-problem
+    nature test's match rate.
+    """
+    consolidator = natures.assigned(found)
+    issues = sorted({c.issue for c in found if any(k.startswith(f"{c.key}.") for k in consolidator)})
+    if not issues:
+        sys.exit("no chain under --reviews carries consolidator-assigned natures")
+    graded: dict[str, str] = {}
+    with tempfile.TemporaryDirectory() as cwd:
+        for issue in issues:
+            batch = [i for i in natures.items([c for c in found if c.issue == issue]) if i["key"] in consolidator]
+            text = natures.grade(batch, 3000 + issue, model=model, cwd=Path(cwd), isolated=True)
+            (out / f"remeasure-{issue}.txt").write_text(text)
+            graded.update(natures.parse_answer(text, [i["key"] for i in batch]))
+    a = {k: v for k, v in consolidator.items() if k in graded}
+    stats = natures.agreement(a, graded)
+    pairs = natures.confusions(a, graded, top=50)
+    run = {
+        "model": model,
+        "a": a,
+        "b": graded,
+        "stats": stats,
+        "dropped": natures.dropped(stats),
+        "confusions": pairs,
+        "correctness_docs_drift": sum(n for x, y, n in pairs if {x, y} == {"correctness", "docs-drift"}),
+        "displaced": natures.displaced_matches(found),
+    }
+    (out / "remeasure.json").write_text(json.dumps(run, indent=1))
 
 
 def build(found: list[chains.Chain], out: Path, repo: Path, natures_run: Path | None) -> None:

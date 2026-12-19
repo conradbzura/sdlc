@@ -285,29 +285,87 @@ def test_round_head_should_return_none_without_a_recorded_head(tmp_path, content
     assert attribution.round_head(str(tmp_path / "review-1.md")) is None
 
 
-def test_diff_lines_should_split_each_files_added_and_removed_lines():
-    """Test a -U0 diff reads into per-file added and removed lines.
+_DIFF_LINE = st.one_of(
+    st.text(st.characters(min_codepoint=32, max_codepoint=126), max_size=12),
+    st.sampled_from(["+++ x", "--- y", "++ b/z.py", "-- a/z.py", "@@ -1 +1 @@", "diff --git a/q b/q"]),
+)
+
+
+@pytest.mark.parametrize(
+    ("diff", "expected"),
+    [
+        pytest.param(
+            "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n",
+            [("old.py", "new.py", [])],
+            id="pure rename",
+        ),
+        pytest.param(
+            "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n--- a/gone.py\n+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n-a\n-b\n",
+            [("gone.py", None, [(1, 2, 0, 0)])],
+            id="deleted file",
+        ),
+        pytest.param(
+            "diff --git a/new.py b/new.py\nnew file mode 100644\n--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+a\n",
+            [(None, "new.py", [(0, 0, 1, 1)])],
+            id="new file",
+        ),
+        pytest.param(
+            "diff --git a/my file.py b/my file.py\n--- a/my file.py\t\n+++ b/my file.py\t\n"
+            "@@ -2 +2,2 @@\n-old\n+new\n+more\n@@ -9,0 +11 @@ def f():\n+tail\n",
+            [("my file.py", "my file.py", [(2, 1, 2, 2), (9, 0, 11, 1)])],
+            id="path with a space",
+        ),
+        pytest.param(
+            "diff --git a/a.py b/b.py\nsimilarity index 80%\nrename from a.py\nrename to b.py\n"
+            "--- a/a.py\n+++ b/b.py\n@@ -3 +3 @@\n-x\n+y\n",
+            [("a.py", "b.py", [(3, 1, 3, 1)])],
+            id="rename with an edit",
+        ),
+    ],
+)
+def test_diff_files_should_yield_each_files_paths_and_hunk_ranges(diff, expected):
+    """Test the per-file walker reads both paths and every hunk's ranges.
 
     Given:
-        A diff modifying one file (removing a line that starts with `--`)
-        and creating another.
+        A -U0 diff of a pure rename, a deleted file, a new file, a path
+        holding a space (its header ending in a tab) or a rename with an edit.
     When:
-        diff_lines is called.
+        diff_files is called.
     Then:
-        It should return each file's lines, the `--` line as removed.
+        It should yield the old and new paths (``None`` for /dev/null,
+        following ``rename from`` / ``rename to``) and each hunk's old start
+        and count and new start and count, an omitted count read as 1.
     """
-    # Arrange
-    diff = (
-        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n"
-        "--- not a header\n+new\n"
-        "diff --git a/b.py b/b.py\nnew file mode 100644\n--- /dev/null\n+++ b/b.py\n@@ -0,0 +1 @@\n+b\n"
-    )
-
     # Act
-    files = attribution.diff_lines(diff)
+    files = list(attribution.diff_files(diff))
 
     # Assert
-    assert files == {"a.py": (["new"], ["-- not a header"]), "b.py": (["b"], [])}
+    assert [
+        (f.old, f.new, [(h.old_start, h.old_count, h.new_start, h.new_count) for h in f.hunks]) for f in files
+    ] == expected
+
+
+def test_diff_files_should_keep_each_hunks_body_lines_and_not_read_a_removed_dash_line_as_a_header():
+    """Test a hunk keeps its body lines, a removed ``--`` line among them.
+
+    Given:
+        A -U0 diff whose one hunk removes a line that begins ``--``.
+    When:
+        diff_files is called.
+    Then:
+        The hunk should hold the removed and added lines with their signs,
+        and the file's paths should be its header's.
+    """
+    # Arrange
+    diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n--- not a header\n+new\n"
+
+    # Act
+    (file,) = attribution.diff_files(diff)
+
+    # Assert
+    assert (file.old, file.new) == ("a.py", "a.py")
+    assert file.hunks[0].lines == ["--- not a header", "+new"]
 
 
 def test_diff_hunks_should_number_each_line_on_the_new_side_across_hunks():
@@ -343,49 +401,6 @@ def test_diff_hunks_should_number_each_line_on_the_new_side_across_hunks():
         ("b.py", "-", 3, "x"),
         ("b.py", "-", 3, "y"),
     ]
-
-
-_DIFF_LINE = st.one_of(
-    st.text(st.characters(min_codepoint=32, max_codepoint=126), max_size=12),
-    st.sampled_from(["+++ x", "--- y", "++ b/z.py", "-- a/z.py", "@@ -1 +1 @@", "diff --git a/q b/q"]),
-)
-
-
-@settings(max_examples=60, deadline=None)
-@given(
-    st.dictionaries(
-        st.from_regex(r"[a-z]{1,6}(/[a-z]{1,6})?\.py", fullmatch=True),
-        st.tuples(st.lists(_DIFF_LINE, max_size=5), st.lists(_DIFF_LINE, max_size=5)).filter(
-            lambda lines: lines[0] or lines[1]
-        ),
-        max_size=4,
-    )
-)
-def test_diff_lines_should_recover_every_added_and_removed_line_of_any_diff(changes):
-    """Test diff_lines returns each body line exactly once and no header line.
-
-    Given:
-        Any set of files, each with added and removed lines, some of which
-        look like diff headers, rendered as a git -U0 unified diff.
-    When:
-        diff_lines is called.
-    Then:
-        It should return exactly each file's added and removed lists.
-    """
-    # Arrange
-    diff = "".join(
-        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
-        f"@@ -1,{len(removed)} +1,{len(added)} @@\n"
-        + "".join(f"-{line}\n" for line in removed)
-        + "".join(f"+{line}\n" for line in added)
-        for path, (added, removed) in changes.items()
-    )
-
-    # Act
-    files = attribution.diff_lines(diff)
-
-    # Assert
-    assert files == changes
 
 
 @settings(max_examples=60, deadline=None)
@@ -434,6 +449,68 @@ def test_diff_hunks_should_agree_with_diff_lines_and_number_added_lines_consecut
     for path, (start, added, _) in changes.items():
         numbers = [number for p, sign, number, _ in lines if p == path and sign == "+"]
         assert numbers == list(range(start, start + len(added)))
+
+
+def test_diff_lines_should_split_each_files_added_and_removed_lines():
+    """Test a -U0 diff reads into per-file added and removed lines.
+
+    Given:
+        A diff modifying one file (removing a line that starts with `--`)
+        and creating another.
+    When:
+        diff_lines is called.
+    Then:
+        It should return each file's lines, the `--` line as removed.
+    """
+    # Arrange
+    diff = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n"
+        "--- not a header\n+new\n"
+        "diff --git a/b.py b/b.py\nnew file mode 100644\n--- /dev/null\n+++ b/b.py\n@@ -0,0 +1 @@\n+b\n"
+    )
+
+    # Act
+    files = attribution.diff_lines(diff)
+
+    # Assert
+    assert files == {"a.py": (["new"], ["-- not a header"]), "b.py": (["b"], [])}
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    st.dictionaries(
+        st.from_regex(r"[a-z]{1,6}(/[a-z]{1,6})?\.py", fullmatch=True),
+        st.tuples(st.lists(_DIFF_LINE, max_size=5), st.lists(_DIFF_LINE, max_size=5)).filter(
+            lambda lines: lines[0] or lines[1]
+        ),
+        max_size=4,
+    )
+)
+def test_diff_lines_should_recover_every_added_and_removed_line_of_any_diff(changes):
+    """Test diff_lines returns each body line exactly once and no header line.
+
+    Given:
+        Any set of files, each with added and removed lines, some of which
+        look like diff headers, rendered as a git -U0 unified diff.
+    When:
+        diff_lines is called.
+    Then:
+        It should return exactly each file's added and removed lists.
+    """
+    # Arrange
+    diff = "".join(
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -1,{len(removed)} +1,{len(added)} @@\n"
+        + "".join(f"-{line}\n" for line in removed)
+        + "".join(f"+{line}\n" for line in added)
+        for path, (added, removed) in changes.items()
+    )
+
+    # Act
+    files = attribution.diff_lines(diff)
+
+    # Assert
+    assert files == changes
 
 
 # ---------------------------------------------------------------------------

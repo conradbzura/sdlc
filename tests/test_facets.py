@@ -51,6 +51,15 @@ def _graph_data(nodes: list[dict], commit: str = HEAD) -> dict:
     return {"project": {"name": "x", "gitCommitHash": commit}, "nodes": nodes, "edges": []}
 
 
+def _graph_with_edges_and_layers():
+    """Return graph data with a well-formed edge, an edge with a non-string end, a layer and a layer with no id."""
+    return {
+        **_graph_data(_NODES),
+        "edges": [{"source": "file:src/app.py", "target": "class:src/app.py:App"}, {"source": 1, "target": "x"}],
+        "layers": [{"id": "layer:core", "nodeIds": ["file:src/app.py", 3]}, {"nodeIds": ["file:src/app.py"]}],
+    }
+
+
 _NODES = [
     {"id": "file:src/app.py", "type": "file", "filePath": "src/app.py"},
     {"id": "class:src/app.py:App", "type": "class", "filePath": "src/app.py", "lineRange": [1, 40]},
@@ -551,6 +560,49 @@ def test_load_graph_should_read_nodes_tolerantly(tmp_path):
         ("function:a.py:g", "a.py", None),
         ("file:b.py", "b.py", (1, 2)),
     ]
+
+
+def test_load_graph_should_keep_the_edges_and_layers_of_a_current_graph(tmp_path):
+    """Test one parse of the graph carries what the findings overlay reads.
+
+    Given:
+        A current graph with a well-formed edge, an edge with a non-string
+        end, a layer, and a layer with no id.
+    When:
+        load_graph is called at its head.
+    Then:
+        It should carry the well-formed edge and the layer.
+    """
+    # Arrange
+    _graph(tmp_path, _graph_with_edges_and_layers())
+
+    # Act
+    current = facets.load_graph(tmp_path, HEAD)
+
+    # Assert
+    assert current.edges == (("file:src/app.py", "class:src/app.py:App"),)
+    assert current.layers == (("layer:core", ("file:src/app.py",)),)
+
+
+def test_load_graph_should_drop_the_edges_and_layers_of_a_stale_graph(tmp_path):
+    """Test a graph built at another commit gives the overlay nothing to read.
+
+    Given:
+        A graph with an edge and a layer, built at HEAD.
+    When:
+        load_graph is called at another commit.
+    Then:
+        It should carry no edge and no layer.
+    """
+    # Arrange
+    _graph(tmp_path, _graph_with_edges_and_layers())
+
+    # Act
+    stale = facets.load_graph(tmp_path, OTHER)
+
+    # Assert
+    assert stale.edges == ()
+    assert stale.layers == ()
 
 
 @pytest.mark.parametrize(

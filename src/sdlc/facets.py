@@ -44,14 +44,18 @@ class Graph:
     ``status`` is one of `GRAPH_CURRENT`, `GRAPH_ABSENT`,
     `GRAPH_INCOMPATIBLE` or `GRAPH_STALE`; ``commit`` is the graph's
     ``project.gitCommitHash`` when it could be read; ``reason`` says why a
-    graph is not current; ``nodes`` holds the anchorable nodes, and is empty
-    unless the graph is current.
+    graph is not current; ``nodes`` holds the anchorable nodes, ``edges``
+    each edge's ``(source, target)`` and ``layers`` each layer's ``(id,
+    node ids)``, all three empty unless the graph is current, so a reader
+    of the graph works from this one parse of it.
     """
 
     status: str
     commit: str | None = None
     reason: str = ""
     nodes: tuple[Node, ...] = ()
+    edges: tuple[tuple[str, str], ...] = ()
+    layers: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def record(self) -> dict:
         """Return what a round's metadata records about the graph."""
@@ -133,7 +137,7 @@ def load_graph(top: Path, head: str | None) -> Graph:
     if not _same_commit(commit, head):
         return Graph(GRAPH_STALE, commit, reason=f"graph at {commit[:7]}, round HEAD {head[:7]}")
     nodes = tuple(node for node in (_node(n) for n in typed) if node is not None)
-    return Graph(GRAPH_CURRENT, commit, nodes=nodes)
+    return Graph(GRAPH_CURRENT, commit, nodes=nodes, edges=_edges(data.get("edges")), layers=_layers(data.get("layers")))
 
 
 def anchor_for(reference: str, graph: Graph) -> str | None:
@@ -312,6 +316,26 @@ def _same_commit(graph_commit: str, head: str) -> bool:
     if len(a) < 7 or len(b) < 7:
         return a == b
     return a.startswith(b) or b.startswith(a)
+
+
+def _edges(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(
+        (edge["source"], edge["target"])
+        for edge in value
+        if isinstance(edge, dict) and isinstance(edge.get("source"), str) and isinstance(edge.get("target"), str)
+    )
+
+
+def _layers(value: object) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(
+        (layer["id"], tuple(n for n in layer.get("nodeIds") if isinstance(n, str)))
+        for layer in value
+        if isinstance(layer, dict) and isinstance(layer.get("id"), str) and isinstance(layer.get("nodeIds"), list)
+    )
 
 
 def _node(raw: dict) -> Node | None:

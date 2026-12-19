@@ -30,6 +30,7 @@ from sdlc.dispatch_record import (
     save,
     unrouted,
     write_json,
+    write_text,
 )
 
 _AT = "2026-01-01T00:00:00Z"
@@ -129,6 +130,75 @@ def test_record_path_should_nest_the_record_under_the_token():
     assert path == Path(".sdlc/reviews/issue-#7/dispatch/0123456789abcdef/round.json")
 
 
+def test_write_text_should_write_the_text_and_leave_no_temporary_file(tmp_path):
+    """Test text is written atomically under a unique temporary name.
+
+    Given:
+        A path in a directory that does not exist yet.
+    When:
+        write_text writes to it twice.
+    Then:
+        The path should hold the second text, and no temporary file
+        should remain.
+    """
+    # Arrange
+    path = tmp_path / "out" / "page.html"
+
+    # Act
+    write_text(path, "<p>old</p>", prefix=".page.", suffix=".html.tmp")
+    write_text(path, "<p>new</p>", prefix=".page.", suffix=".html.tmp")
+
+    # Assert
+    assert path.read_text() == "<p>new</p>"
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_write_text_should_open_its_temporary_file_as_utf_8(tmp_path, mocker):
+    """Test non-ASCII text is written as UTF-8, the charset the page declares.
+
+    Given:
+        Text holding non-ASCII characters.
+    When:
+        write_text writes it.
+    Then:
+        It should open the temporary file with the UTF-8 encoding, asserted
+        at the open rather than the locale's, and the bytes should decode as
+        UTF-8 to the text.
+    """
+    # Arrange
+    path = tmp_path / "page.html"
+    opened = mocker.spy(dispatch_record.os, "fdopen")
+
+    # Act
+    write_text(path, "round 1 → 2 × 3 — …", prefix=".page.", suffix=".html.tmp")
+
+    # Assert
+    assert opened.call_args.kwargs["encoding"] == "utf-8"
+    assert path.read_bytes().decode("utf-8") == "round 1 → 2 × 3 — …"
+
+
+def test_write_text_should_remove_its_temporary_file_when_the_replace_fails(tmp_path, mocker):
+    """Test a failed atomic write leaves the old file and no temporary one.
+
+    Given:
+        An existing file, and os.replace failing.
+    When:
+        write_text writes to it.
+    Then:
+        It should raise, keep the old text and leave no temporary file.
+    """
+    # Arrange
+    path = tmp_path / "page.html"
+    path.write_text("old")
+    mocker.patch.object(dispatch_record.os, "replace", side_effect=OSError("disk full"))
+
+    # Act & assert
+    with pytest.raises(OSError, match="disk full"):
+        write_text(path, "new", prefix=".page.", suffix=".html.tmp")
+    assert path.read_text() == "old"
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_write_json_should_replace_an_existing_file_atomically(tmp_path):
     """Test a successful write creates the directory and replaces the file.
 
@@ -160,8 +230,8 @@ def test_write_json_should_leave_no_temporary_file_when_the_data_cannot_be_seria
     When:
         write_json writes it.
     Then:
-        It should raise TypeError, leave no file at the path and no
-        temporary file beside it.
+        It should raise TypeError before creating anything: no directory,
+        no file and no temporary file.
     """
     # Arrange
     path = tmp_path / "out" / "data.json"
@@ -169,7 +239,7 @@ def test_write_json_should_leave_no_temporary_file_when_the_data_cannot_be_seria
     # Act & assert
     with pytest.raises(TypeError):
         write_json(path, {"bad": object()}, prefix=".tmp.")
-    assert list(path.parent.iterdir()) == []
+    assert not path.parent.exists()
 
 
 def test_save_should_round_trip_through_load(tmp_path):
