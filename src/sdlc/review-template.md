@@ -65,6 +65,7 @@ Generated from a `<reviewers-per-role>`-reviewer review of PR #<N> (`<head-ref>`
 **Subsystem:** <What `sdlc_review_facets` returned for the finding: a subsystem name, or `unresolved (<why>)` when the reference names no file. A carried finding keeps its own.>
 **Nature:** <One value of the Nature legend, or `none — <why>`.>
 **Anchor:** <Only when `sdlc_review_facets` returned one — the graph matched HEAD: `` `<node id>` @ `<graph sha>` ``. Omit the line otherwise.>
+**Residue of:** <(re-review) Only on a new finding that is what an earlier finding's remediation left behind: that finding's id(s). Omit the line otherwise.>
 
 **Issue:** <What is wrong and why it matters. State the evidence concretely — quote the offending text or name the exact symbol — and tie it to the guide rule, correctness property, or role lens it violates. If roles disagreed on severity, say so here and explain the dissent.>
 

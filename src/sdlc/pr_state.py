@@ -206,6 +206,11 @@ class ReviewFinding:
     # (3/3 reviewers), python (1/3)`), which a re-review routes the finding
     # by; empty when the heading carries no readable attribution.
     roles: tuple[str, ...] = ()
+    # The ids the `**Residue of:**` line names: the earlier findings whose
+    # remediation the consolidator read this one as the residue of. Stated,
+    # not established — an `**Origin:** regression of …` is the established
+    # relation — and empty for a finding with no such line.
+    residue_of: tuple[str, ...] = ()
 
 
 def basis_may_gate(basis: str, *, iterate: bool, rule_gates: bool = True) -> bool:
@@ -258,43 +263,6 @@ def _by_severity(findings: list[ReviewFinding]) -> list[ReviewFinding]:
         + [f for f in findings if f.severity == "advisory"]
         + [f for f in findings if f.severity == "incidental"]
     )
-
-
-def _render_finding(index: int, finding: ReviewFinding) -> list[str]:
-    """Render one finding as the numbered block both renderings emit.
-
-    Shared by ``ReviewFindings.format`` and ``render_findings`` so the text a
-    consumer sees when a finding is disclosed up front and the text it sees
-    when it fetches the body later cannot diverge.
-    """
-    lines = [
-        "",
-        f"  {index}. [{finding.severity}] {finding.id} — {finding.title}",
-        f"     Reference: {finding.reference}",
-    ]
-    if finding.issue:
-        lines.append(f"     Issue: {finding.issue}")
-    basis = finding.basis
-    if finding.basis_evidence:
-        basis = f"{basis} — {finding.basis_evidence}"
-    lines.append(f"     Basis: {basis}")
-    if finding.escalated is not None:
-        lines.append(f"     Escalated: {finding.escalated}")
-    if finding.confirmed_by_user is not None:
-        lines.append(f"     Confirmed by user: {finding.confirmed_by_user}")
-    if finding.origin is not None:
-        lines.append(f"     Origin: {finding.origin}")
-    if finding.subsystem is not None:
-        lines.append(f"     Subsystem: {finding.subsystem}")
-    if finding.nature != NATURE_UNASSIGNED:
-        lines.append(f"     Nature: {finding.nature}")
-    if finding.anchor is not None:
-        lines.append(f"     Anchor: {finding.anchor} @ {finding.anchor_commit}")
-    lines.append("     Remediation:")
-    lines.extend(f"       {line}" for line in finding.remediation.splitlines())
-    if finding.touched_commit is not None:
-        lines.append(f"     Touched commit: {finding.touched_commit}")
-    return lines
 
 
 def _render_enumeration(
@@ -407,7 +375,7 @@ class ReviewFindings:
         """
         lines = self._header(f"Findings ({len(self.findings)}):")
         for index, finding in enumerate(_by_severity(self.findings), start=1):
-            lines.extend(_render_finding(index, finding))
+            lines.extend(render_finding(index, finding))
         return "\n".join(lines)
 
     def disclose(self) -> str:
@@ -903,6 +871,7 @@ def _parse_finding_block(
     subsystem = _parse_subsystem(_extract_field(body, "Subsystem"))
     nature = parse_nature(_extract_field(body, "Nature"))
     anchor, anchor_commit = _parse_anchor(_extract_field(body, "Anchor"))
+    residue_of = parse_residue_of(_extract_field(body, "Residue of"))
 
     # The issue text is the labelled `**Issue:**` paragraph for blocking
     # findings; advisory findings carry a bare paragraph between the Reference
@@ -928,7 +897,18 @@ def _parse_finding_block(
         anchor=anchor,
         anchor_commit=anchor_commit,
         roles=_parse_roles(attribution),
+        residue_of=residue_of,
     )
+
+
+_FINDING_ID = re.compile(r"\b[BAI]\d+\b")
+
+
+def parse_residue_of(value: str | None) -> tuple[str, ...]:
+    """Return the finding ids a ``**Residue of:**`` value names, in order, once each."""
+    if not value:
+        return ()
+    return tuple(dict.fromkeys(_FINDING_ID.findall(value)))
 
 
 _PARENTHESISED = re.compile(r"\([^()]*\)")
@@ -1539,7 +1519,7 @@ def gates(
 # dissent to be noted whenever a blocking finding stays open uncorroborated,
 # and `implement-feedback.md` forbids reading the document whole, so a record
 # the outline drops is one the user is never shown. Note this closes the
-# outline half only — `_render_finding` has no field for them either, so the
+# outline half only — `render_finding` has no field for them either, so the
 # fetch still cannot return them; `ReviewFinding` would have to grow first.
 _OUTLINE_KEEP = (
     "**Reference:**",
@@ -1550,6 +1530,7 @@ _OUTLINE_KEEP = (
     "**Subsystem:**",
     "**Nature:**",
     "**Anchor:**",
+    "**Residue of:**",
     "**Touched commit:**",
     "**Tests to add:**",
     "**Corroboration:**",
@@ -1579,6 +1560,7 @@ _FIELD_LABELS = (
     "**Subsystem:**",
     "**Nature:**",
     "**Anchor:**",
+    "**Residue of:**",
     "**Remediation:**",
     "**Tests to add:**",
     "**Touched commit:**",
@@ -1599,6 +1581,7 @@ _PRECURSOR_LABELS = (
     "**Subsystem:**",
     "**Nature:**",
     "**Anchor:**",
+    "**Residue of:**",
 )
 
 _ELIDED = "**Elided:** _(body elided — fetch with `sdlc_review_findings`)_"
@@ -1731,6 +1714,44 @@ def render_outline(path: str | Path) -> str:
     return "".join(out)
 
 
+def render_finding(index: int, finding: ReviewFinding) -> list[str]:
+    """Return the lines of one finding's numbered block.
+
+    Every rendering of a finding goes through this, so a body read up front
+    and a body fetched later cannot differ.
+    """
+    lines = [
+        "",
+        f"  {index}. [{finding.severity}] {finding.id} — {finding.title}",
+        f"     Reference: {finding.reference}",
+    ]
+    if finding.issue:
+        lines.append(f"     Issue: {finding.issue}")
+    basis = finding.basis
+    if finding.basis_evidence:
+        basis = f"{basis} — {finding.basis_evidence}"
+    lines.append(f"     Basis: {basis}")
+    if finding.escalated is not None:
+        lines.append(f"     Escalated: {finding.escalated}")
+    if finding.confirmed_by_user is not None:
+        lines.append(f"     Confirmed by user: {finding.confirmed_by_user}")
+    if finding.origin is not None:
+        lines.append(f"     Origin: {finding.origin}")
+    if finding.subsystem is not None:
+        lines.append(f"     Subsystem: {finding.subsystem}")
+    if finding.nature != NATURE_UNASSIGNED:
+        lines.append(f"     Nature: {finding.nature}")
+    if finding.anchor is not None:
+        lines.append(f"     Anchor: {finding.anchor} @ {finding.anchor_commit}")
+    if finding.residue_of:
+        lines.append(f"     Residue of: {', '.join(finding.residue_of)}")
+    lines.append("     Remediation:")
+    lines.extend(f"       {line}" for line in finding.remediation.splitlines())
+    if finding.touched_commit is not None:
+        lines.append(f"     Touched commit: {finding.touched_commit}")
+    return lines
+
+
 def render_findings(path: str | Path, ids: list[str]) -> str:
     """Return the full bodies of the findings ``ids`` names, in severity order.
 
@@ -1739,7 +1760,7 @@ def render_findings(path: str | Path, ids: list[str]) -> str:
     bodies, and a consumer calls this when it
     reaches a finding it actually has to act on. Each finding renders exactly
     as ``ReviewFindings.format`` would have rendered it — both go through
-    ``_render_finding`` — so what a consumer reads does not depend on when it
+    ``render_finding`` — so what a consumer reads does not depend on when it
     read it.
 
     An id that is not in the document is **named in the result** rather than
@@ -1829,7 +1850,7 @@ def render_findings(path: str | Path, ids: list[str]) -> str:
     body: list[str] = []
     rendered = 0
     for index, finding in enumerate(ordered, start=1):
-        block = _render_finding(index, finding)
+        block = render_finding(index, finding)
         candidate = body + block
         size = len(
             "\n".join(
