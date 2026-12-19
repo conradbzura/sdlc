@@ -1059,8 +1059,8 @@ async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(tmp
     When:
         sdlc_review(pr_number=10) is called.
     Then:
-        It should inject the exact next-unused review path at iteration 1
-        alongside the retained review document directory line.
+        It should inject the exact next-unused review path, round 1 of review
+        1, alongside the retained review document directory line.
     """
     # Arrange
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
@@ -1070,7 +1070,7 @@ async def test_sdlc_review_pr_mode_should_inject_first_iteration_review_path(tmp
 
     # Assert
     assert "Review document directory: .sdlc/reviews/issue-#7/" in result
-    assert "Review document: .sdlc/reviews/issue-#7/review-1.md" in result
+    assert "Review document: .sdlc/reviews/issue-#7/review-1/round-1.md" in result
 
 
 @pytest.mark.asyncio
@@ -1078,25 +1078,26 @@ async def test_sdlc_review_pr_mode_should_inject_next_iteration_without_overwrit
     """Test sdlc_review injects the next iteration and leaves prior rounds intact.
 
     Given:
-        Issue 7 already has review-1.md and closing_issue resolves PR 10 to it.
+        Issue 7 already has review-1/round-1.md and closing_issue resolves PR
+        10 to it.
     When:
         sdlc_review(pr_number=10) is called.
     Then:
-        It should inject review-2.md as the write target and leave the seeded
-        review-1.md unmodified.
+        It should inject review-2/round-1.md as the write target and leave
+        the seeded review-1/round-1.md unmodified.
     """
     # Arrange
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
-    directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
+    directory = tmp_path / ".sdlc" / "reviews" / "issue-#7" / "review-1"
     directory.mkdir(parents=True)
-    seeded = directory / "review-1.md"
+    seeded = directory / "round-1.md"
     seeded.write_text("existing round one")
 
     # Act
     result = await sdlc_review(pr_number=10)
 
     # Assert
-    assert "Review document: .sdlc/reviews/issue-#7/review-2.md" in result
+    assert "Review document: .sdlc/reviews/issue-#7/review-2/round-1.md" in result
     assert seeded.read_text() == "existing round one"
 
 
@@ -1109,15 +1110,15 @@ async def test_sdlc_review_paths_mode_should_inject_first_iteration_review_path(
     When:
         sdlc_review(paths=["src/sdlc/server.py"]) is called.
     Then:
-        It should inject the exact next-unused review path at iteration 1 under
-        the slug directory.
+        It should inject the exact next-unused review path, round 1 of review
+        1, under the slug directory.
     """
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"])
 
     # Assert
     assert "Review document directory: .sdlc/reviews/server/" in result
-    assert "Review document: .sdlc/reviews/server/review-1.md" in result
+    assert "Review document: .sdlc/reviews/server/review-1/round-1.md" in result
 
 
 @pytest.mark.asyncio
@@ -1125,25 +1126,88 @@ async def test_sdlc_review_paths_mode_should_inject_next_iteration_without_overw
     """Test sdlc_review injects the next iteration for a seeded slug directory.
 
     Given:
-        The slug directory for a single literal path already holds review-1.md.
+        The slug directory for a single literal path already holds
+        review-1/round-1.md.
     When:
         sdlc_review(paths=["src/sdlc/server.py"]) is called.
     Then:
-        It should inject review-2.md as the write target and leave the seeded
-        review-1.md unmodified.
+        It should inject review-2/round-1.md as the write target and leave the
+        seeded review-1/round-1.md unmodified.
     """
     # Arrange
-    directory = tmp_path / ".sdlc" / "reviews" / "server"
+    directory = tmp_path / ".sdlc" / "reviews" / "server" / "review-1"
     directory.mkdir(parents=True)
-    seeded = directory / "review-1.md"
+    seeded = directory / "round-1.md"
     seeded.write_text("existing round one")
 
     # Act
     result = await sdlc_review(paths=["src/sdlc/server.py"])
 
     # Assert
-    assert "Review document: .sdlc/reviews/server/review-2.md" in result
+    assert "Review document: .sdlc/reviews/server/review-2/round-1.md" in result
     assert seeded.read_text() == "existing round one"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verify", [None, 7])
+async def test_sdlc_review_should_refuse_a_target_directory_in_the_flat_layout(tmp_path, verify):
+    """Test a fresh or re-review round refuses a target still in the flat layout.
+
+    Given:
+        A slug directory holding a flat-layout `review-7.md` and no
+        `review-<#>/` directory.
+    When:
+        sdlc_review is called over that target, fresh or with verify=7.
+    Then:
+        It should refuse as `flat-layout`, an escalating refusal naming the
+        directory and the migration command, and write no dispatch record.
+    """
+    # Arrange
+    directory = tmp_path / ".sdlc" / "reviews" / "server"
+    directory.mkdir(parents=True)
+    (directory / "review-7.md").write_text("existing flat round")
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review(paths=["src/sdlc/server.py"], verify=verify)
+
+    # Assert
+    assert refused.value.code == "flat-layout"
+    assert refused.value.code in server.Refusal.ESCALATES
+    assert refused.value.subject == ".sdlc/reviews/server"
+    assert pr_state.MIGRATE_COMMAND in str(refused.value)
+    assert not list(directory.rglob("round.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verify", [None, 7])
+async def test_sdlc_review_should_refuse_a_pr_whose_issue_directory_is_in_the_flat_layout(tmp_path, mocker, verify):
+    """Test a PR-mode round, fresh or re-review, refuses an issue directory still flat.
+
+    Given:
+        PR 10 closing issue 7, whose directory holds a flat-layout
+        `review-7.md` and no `review-<#>/` directory.
+    When:
+        sdlc_review(pr_number=10) is called, fresh or with verify=7.
+    Then:
+        It should refuse as `flat-layout`, naming the issue directory and the
+        migration command, and write no dispatch record.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
+    directory.mkdir(parents=True)
+    (directory / "review-7.md").write_text("existing flat round")
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_review(pr_number=10, verify=verify)
+
+    # Assert
+    assert refused.value.code == "flat-layout"
+    assert refused.value.subject == ".sdlc/reviews/issue-#7"
+    assert pr_state.MIGRATE_COMMAND in str(refused.value)
+    assert not list(directory.rglob("round.json"))
 
 
 @pytest.mark.asyncio
@@ -1210,7 +1274,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_pr_and_gh_is_unavaila
     # Act / Assert
     with pytest.raises(ValueError, match="gh executable not found") as raised:
         await sdlc_review(pr_number=10, verify=1)
-    assert "review-1.md" in str(raised.value)
+    assert "review-1/" in str(raised.value)
     assert not isinstance(raised.value, GhUnavailable)
 
 
@@ -1239,7 +1303,7 @@ async def test_sdlc_review_should_raise_when_rereviewing_a_missing_iteration(tmp
     """Test re-review PR mode raises when the requested iteration is absent.
 
     Given:
-        Issue 7 has only review-1.md but verify=5 is requested.
+        Issue 7 has only review-1/round-1.md but verify=5 is requested.
     When:
         sdlc_review(pr_number=10, verify=5) is called.
     Then:
@@ -1275,7 +1339,7 @@ async def test_sdlc_review_finalize_should_inline_the_template_when_rereviewing(
     """Test a re-review's finalize phase still inlines the review-document template.
 
     Given:
-        Issue 7 has review-1.md, PR 10 closes it, and a re-review round
+        Issue 7 has review-1/round-1.md, PR 10 closes it, and a re-review round
         dispatched by sdlc_review(pr_number=10, verify=1) was registered and
         consolidated.
     When:
@@ -2368,7 +2432,7 @@ async def test_sdlc_review_should_emit_the_resolved_issue_when_rereviewing_a_pr(
     """Test a PR-mode re-review names the linked issue like a fresh round does.
 
     Given:
-        Issue 7 has review-1.md and PR 10 closes it.
+        Issue 7 has review-1/round-1.md and PR 10 closes it.
     When:
         sdlc_review(pr_number=10, verify=1) is called.
     Then:
@@ -2391,7 +2455,7 @@ async def test_sdlc_review_should_raise_when_the_requested_iteration_is_zero(tmp
     """Test verify=0 is treated as a requested iteration, not as unset.
 
     Given:
-        A slug directory holding review-1.md.
+        A slug directory holding review-1/round-1.md.
     When:
         sdlc_review(paths=[...], verify=0) is called.
     Then:
@@ -2411,7 +2475,7 @@ async def test_sdlc_review_should_never_reference_a_verify_document(tmp_path):
     """Test the removed verdict artifact is absent from the whole prompt.
 
     Given:
-        A slug directory holding review-1.md.
+        A slug directory holding review-1/round-1.md.
     When:
         sdlc_review(paths=[...], verify=1) is called.
     Then:
@@ -2434,7 +2498,7 @@ async def test_sdlc_review_should_omit_the_issue_line_when_rereviewing_paths(tmp
     """Test a paths-mode seeded block is not keyed to an issue.
 
     Given:
-        A slug directory holding review-1.md, reviewed in paths mode where no
+        A slug directory holding review-1/round-1.md, reviewed in paths mode where no
         issue applies.
     When:
         sdlc_review(paths=[...], verify=1) is called.
@@ -2459,7 +2523,7 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
     """Test the mode-selecting directive precedes the seeded findings block.
 
     Given:
-        Issue 7 has review-1.md and PR 10 closes it.
+        Issue 7 has review-1/round-1.md and PR 10 closes it.
     When:
         sdlc_review(pr_number=10, verify=1) is called.
     Then:
@@ -2483,7 +2547,7 @@ async def test_sdlc_review_should_lead_with_the_target_directive_when_rereviewin
     """Test paths mode also puts its target directive ahead of the seeding.
 
     Given:
-        A slug directory holding review-1.md for the requested paths.
+        A slug directory holding review-1/round-1.md for the requested paths.
     When:
         sdlc_review(paths=[...], verify=1) is called.
     Then:
@@ -2898,7 +2962,7 @@ async def test_sdlc_review_should_write_round_one_when_the_review_is_fresh(tmp_p
     When:
         sdlc_review is called without verify.
     Then:
-        It should name review-1.md as the write target, round 1, and a
+        It should name review-1/round-1.md as the write target, round 1, and a
         metadata file beside the document.
     """
     # Act
@@ -2906,9 +2970,9 @@ async def test_sdlc_review_should_write_round_one_when_the_review_is_fresh(tmp_p
 
     # Assert
     directive = _review_directive(result)
-    assert "Review document: .sdlc/reviews/server/review-1.md" in directive
+    assert "Review document: .sdlc/reviews/server/review-1/round-1.md" in directive
     assert "Review round: 1" in directive
-    assert "Review metadata: .sdlc/reviews/server/review-1.meta.json" in directive
+    assert "Review metadata: .sdlc/reviews/server/review-1/round-1.meta.json" in directive
 
 
 @pytest.mark.asyncio
@@ -2920,7 +2984,7 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_paths(tm
     When:
         sdlc_review is called with verify=1 over the same paths.
     Then:
-        It should seed from review-1.md and name review-1.2.md as the write
+        It should seed from review-1/round-1.md and name review-1/round-2.md as the write
         target, leaving the seeded document as a read-only source.
     """
     # Arrange
@@ -2934,11 +2998,11 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_paths(tm
     lines = directive.splitlines()
     assert "Re-review: review-1" in directive
     assert sum(1 for line in lines if line.startswith("Review document:")) == 1
-    assert "Review document: .sdlc/reviews/server/review-1.2.md" in directive
-    assert "Seeded document: .sdlc/reviews/server/review-1.md" in directive
-    assert "Seeded findings: 1 in .sdlc/reviews/server/review-1.md" in directive
+    assert "Review document: .sdlc/reviews/server/review-1/round-2.md" in directive
+    assert "Seeded document: .sdlc/reviews/server/review-1/round-1.md" in directive
+    assert "Seeded findings: 1 in .sdlc/reviews/server/review-1/round-1.md" in directive
     assert "Review round: 2" in directive
-    assert "Review metadata: .sdlc/reviews/server/review-1.2.meta.json" in directive
+    assert "Review metadata: .sdlc/reviews/server/review-1/round-2.meta.json" in directive
     assert "Target PR:" not in directive
 
 
@@ -2951,7 +3015,7 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(tmp
     When:
         sdlc_review is called with a PR number and verify=1.
     Then:
-        It should name review-1.2.md under issue-#7 as the write target and
+        It should name review-1/round-2.md under issue-#7 as the write target and
         count the seeded finding.
     """
     # Arrange
@@ -2964,9 +3028,9 @@ async def test_sdlc_review_should_write_the_next_round_when_rereviewing_a_pr(tmp
     # Assert
     directive = _review_directive(result)
     assert "Target PR: #10" in directive
-    assert "Review document: .sdlc/reviews/issue-#7/review-1.2.md" in directive
+    assert "Review document: .sdlc/reviews/issue-#7/review-1/round-2.md" in directive
     assert "Review round: 2" in directive
-    assert "Seeded findings: 1 in .sdlc/reviews/issue-#7/review-1.md" in directive
+    assert "Seeded findings: 1 in .sdlc/reviews/issue-#7/review-1/round-1.md" in directive
 
 
 def _three_rounds(tmp_path):
@@ -2997,9 +3061,9 @@ async def test_sdlc_review_should_seed_from_the_latest_round(tmp_path):
 
     # Assert
     directive = _review_directive(result)
-    assert "Seeded document: .sdlc/reviews/server/review-1.3.md" in directive
+    assert "Seeded document: .sdlc/reviews/server/review-1/round-3.md" in directive
     assert "Seeded findings: 1 in " in directive
-    assert "Review document: .sdlc/reviews/server/review-1.4.md" in directive
+    assert "Review document: .sdlc/reviews/server/review-1/round-4.md" in directive
     assert "Review round: 4" in directive
 
 
@@ -3049,8 +3113,8 @@ async def test_sdlc_review_should_keep_to_the_requested_review_when_rereviewing(
 
     # Assert
     directive = _review_directive(result)
-    assert "Review document: .sdlc/reviews/server/review-1.2.md" in directive
-    assert "review-3.md" not in directive
+    assert "Review document: .sdlc/reviews/server/review-1/round-2.md" in directive
+    assert "review-3/" not in directive
     assert "B9" not in directive
 
 
@@ -3063,7 +3127,7 @@ async def test_sdlc_review_should_not_count_a_later_round_as_a_new_review(tmp_pa
     When:
         sdlc_review is called without verify.
     Then:
-        It should name review-2.md as the write target.
+        It should name review-2/round-1.md as the write target.
     """
     # Arrange
     write_review_doc(tmp_path, ".sdlc/reviews/server", 1)
@@ -3074,7 +3138,7 @@ async def test_sdlc_review_should_not_count_a_later_round_as_a_new_review(tmp_pa
 
     # Assert
     directive = _review_directive(result)
-    assert "Review document: .sdlc/reviews/server/review-2.md" in directive
+    assert "Review document: .sdlc/reviews/server/review-2/round-1.md" in directive
     assert "Review round: 1" in directive
 
 
@@ -3100,8 +3164,8 @@ async def test_sdlc_review_should_rereview_a_hashed_slug_directory(tmp_path):
 
     # Assert
     directive = _review_directive(result)
-    assert f"Review document: .sdlc/reviews/{slug}/review-1.2.md" in directive
-    assert f"Seeded findings: 1 in .sdlc/reviews/{slug}/review-1.md" in directive
+    assert f"Review document: .sdlc/reviews/{slug}/review-1/round-2.md" in directive
+    assert f"Seeded findings: 1 in .sdlc/reviews/{slug}/review-1/round-1.md" in directive
 
 
 @pytest.mark.asyncio
@@ -4250,7 +4314,7 @@ async def test_sdlc_iterate_round_should_reject_a_path_that_is_not_a_round():
     Given:
         A gated run.
     When:
-        sdlc_iterate_round is called with a path not named review-<N>[.<k>].md.
+        sdlc_iterate_round is called with a path not named review-<N>/round-<k>.md.
     Then:
         It should refuse as `not-a-round-document`.
     """
@@ -5262,7 +5326,7 @@ def _facets_graph(tmp_path, commit=_FACETS_HEAD, nodes=None):
 
 
 def _facets_metadata(tmp_path, head=_FACETS_HEAD):
-    path = tmp_path / ".sdlc/reviews/issue-#43/review-1.meta.json"
+    path = tmp_path / ".sdlc/reviews/issue-#43/review-1/round-1.meta.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"mode": "pr", "round": 1, "head": head}))
     return path
@@ -5514,7 +5578,7 @@ def _round_token(result):
 
 
 def _record_of(token):
-    return json.loads(next(Path(".sdlc/reviews").glob(f"*/dispatch/{token}/round.json")).read_text())
+    return json.loads(next(Path(".sdlc/reviews").glob(f"*/review-*/dispatch/{token}/round.json")).read_text())
 
 
 async def _dispatched(paths=("src/sdlc/server.py",), **kwargs):
@@ -5537,7 +5601,7 @@ async def _write_round(tmp_path, *, sealed, paths=("src/sdlc/server.py",)):
     await sdlc_review_consolidate(token)
     await sdlc_review_finalize(token)
     document = Path(_record_of(token)["document"])
-    write_review_doc(tmp_path, document.parent.as_posix(), 1)
+    write_review_doc(tmp_path, document.parent.parent.as_posix(), 1)
     if sealed:
         text = document.read_text()
         document.write_text(text.replace("\n", f"\n\n**Round token:** `{token}`\n", 1))
@@ -5880,6 +5944,25 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
     # 24,100 (measured 24,083) since `sdlc_review_overview`; 24,250 (measured
     # 24,244) since its docstring states its refusal and failure reply.
     assert len(json.dumps(tools, separators=(",", ":"))) <= LISTING_BUDGET
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["sdlc_review", "sdlc_implement"])
+async def test_list_tools_should_name_the_flat_layout_refusal_where_a_tool_raises_it(name):
+    """Test each tool that refuses a flat-layout target says so in its description.
+
+    Given:
+        The server's registered tools.
+    When:
+        The description of a tool that raises `Refused (flat-layout)` is read.
+    Then:
+        It should name `flat-layout` among its refusals.
+    """
+    # Act
+    tools = {t["name"]: t for t in await _listing()}
+
+    # Assert
+    assert "`flat-layout`" in tools[name]["description"]
 
 
 @pytest.mark.asyncio
@@ -6327,8 +6410,8 @@ async def test_sdlc_review_should_mint_a_round_token_and_its_dispatch_record():
     record = _record_of(token)
     assert record["mode"] == "paths"
     assert record["target"] == ["src/sdlc/server.py"]
-    assert record["document"] == ".sdlc/reviews/server/review-1.md"
-    assert record["metadata"] == ".sdlc/reviews/server/review-1.meta.json"
+    assert record["document"] == ".sdlc/reviews/server/review-1/round-1.md"
+    assert record["metadata"] == ".sdlc/reviews/server/review-1/round-1.meta.json"
     assert record["round"] == 1
     assert record["roles"] == ["general-purpose", "aie"]
     assert record["reviewers_per_role"] == 2
@@ -6434,7 +6517,7 @@ async def test_sdlc_review_consolidate_should_carry_step_8_and_the_dispatch_reco
 
     # Assert
     assert "### 8. Consolidate the findings" in consolidate
-    assert f"Dispatch record ({directory}/dispatch/{token}/round.json):" in consolidate
+    assert f"Dispatch record ({directory}/review-1/dispatch/{token}/round.json):" in consolidate
 
 
 @pytest.mark.asyncio
@@ -6462,7 +6545,7 @@ async def test_sdlc_review_finalize_should_carry_steps_9_to_11_and_the_template_
     # Assert
     for step in ("### 9. Finalize the consolidated document", "### 10. Write the review document", "### 11. Prompt the user with next steps"):
         assert step in finalize, step
-    assert f"Review document: {directory}/review-1.2.md" in finalize
+    assert f"Review document: {directory}/review-1/round-2.md" in finalize
     assert "\n\nReview document template:\n\n" in finalize
 
 
@@ -6645,7 +6728,7 @@ async def test_sdlc_review_phase_tool_should_refuse_a_superseded_round(tool):
     """Test a round released by a later one cannot be revived.
 
     Given:
-        A round consolidated for review-1.md, then a new round dispatched
+        A round consolidated for review-1/round-1.md, then a new round dispatched
         for the same document.
     When:
         A phase tool — sdlc_review_register, sdlc_review_consolidate or
@@ -6687,7 +6770,7 @@ async def test_sdlc_review_should_delete_an_abandoned_round_it_replaces():
     second = await _dispatched()
 
     # Assert
-    records = sorted(p.parent.name for p in Path(".sdlc/reviews").glob("*/dispatch/*/round.json"))
+    records = sorted(p.parent.name for p in Path(".sdlc/reviews").glob("*/review-*/dispatch/*/round.json"))
     assert records == [second]
     assert first != second
 
@@ -6816,7 +6899,8 @@ async def test_sdlc_review_register_should_route_an_unreadable_attribution_to_ev
     # Arrange
     directory = tmp_path / ".sdlc/reviews/server"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(
+    (directory / "review-1").mkdir()
+    (directory / "review-1" / "round-1.md").write_text(
         "# PR #10 — Round 1 Review\n\n---\n\n## Tier 1 — Blocking\n\n## Tier 2 — Advisory\n\n"
         f"### A1 — Dead branch — {attribution}\n"
         "**Reference:** `src/sdlc/server.py:64`\n\nProse.\n- [x] Fix it.\n\n"
@@ -6908,7 +6992,7 @@ async def test_sdlc_review_should_carry_no_seeded_finding_text_on_a_verify_dispa
     # Assert
     token = _round_token(result)
     assert (
-        f"Seeded findings: 1 in .sdlc/reviews/server/review-1.md; their enumeration, routing "
+        f"Seeded findings: 1 in .sdlc/reviews/server/review-1/round-1.md; their enumeration, routing "
         f"and the re-review dispatch protocol arrive in the return of sdlc_review_register({token}, …)."
     ) in result
     assert "Rename foo to bar" not in result
@@ -6994,7 +7078,7 @@ async def test_sdlc_review_consolidate_should_return_step_8_and_the_dispatch_rec
     assert "### 8. Consolidate the findings" in result
     assert "### 9." not in result and "### 10. Write the review document" not in result
     assert "## Tier 1 — Blocking" not in result
-    assert f"Round token: {token}\nReview document: .sdlc/reviews/server/review-1.md\nReview round: 1\nReview metadata: .sdlc/reviews/server/review-1.meta.json\nRoles: " in result
+    assert f"Round token: {token}\nReview document: .sdlc/reviews/server/review-1/round-1.md\nReview round: 1\nReview metadata: .sdlc/reviews/server/review-1/round-1.meta.json\nRoles: " in result
     assert "- `general-purpose` (general-purpose-1): none" in result
     assert "The template's Nature legend, for step 8:" in result
     assert result.endswith(f"Next: sdlc_review_finalize({token}) once step 8 is done.")
@@ -7078,9 +7162,9 @@ async def test_sdlc_review_finalize_should_return_steps_9_to_11_and_the_template
     directives = result.split("\n\nReview document template:")[0].rsplit("\n---\n\n", 1)[1].splitlines()
     assert directives == [
         "Review document directory: .sdlc/reviews/server/",
-        "Review document: .sdlc/reviews/server/review-1.md",
+        "Review document: .sdlc/reviews/server/review-1/round-1.md",
         "Review round: 1",
-        "Review metadata: .sdlc/reviews/server/review-1.meta.json",
+        "Review metadata: .sdlc/reviews/server/review-1/round-1.meta.json",
         f"Round token: {token}",
     ]
     assert "**Round token:** `<Round token>`" in result.split("Review document template:", 1)[1]
@@ -7208,7 +7292,7 @@ async def test_sdlc_review_should_verify_a_sealed_round(tmp_path):
     assert token != first
     record = _record_of(token)
     assert record["round"] == 2
-    assert record["document"] == ".sdlc/reviews/server/review-1.2.md"
+    assert record["document"] == ".sdlc/reviews/server/review-1/round-2.md"
     assert Path(record["seeded_document"]).name == document.name
 
 
@@ -7217,7 +7301,7 @@ async def test_sdlc_implement_should_refuse_an_unsealed_review(tmp_path):
     """Test the implement loop does not remediate an unsealed round.
 
     Given:
-        Issue 7's review-1.md, named by a dispatch record but written
+        Issue 7's review-1/round-1.md, named by a dispatch record but written
         without its token.
     When:
         sdlc_implement(7, review=1) is called.
@@ -7226,7 +7310,7 @@ async def test_sdlc_implement_should_refuse_an_unsealed_review(tmp_path):
     """
     # Arrange
     document = write_review_doc(tmp_path, ".sdlc/reviews/issue-#7", 1)
-    dispatch_record.mint(document.parent, at="2026-01-01T00:00:00Z", document=".sdlc/reviews/issue-#7/review-1.md")
+    dispatch_record.mint(document.parent, at="2026-01-01T00:00:00Z", document=".sdlc/reviews/issue-#7/review-1/round-1.md")
 
     # Act
     with pytest.raises(server.Refusal) as refused:
@@ -7234,6 +7318,33 @@ async def test_sdlc_implement_should_refuse_an_unsealed_review(tmp_path):
 
     # Assert
     assert refused.value.code == "unsealed-round"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_refuse_a_review_directory_in_the_flat_layout(tmp_path):
+    """Test the implement loop does not read a review directory that was never migrated.
+
+    Given:
+        Issue 7's review directory holding a flat review-7.md.
+    When:
+        sdlc_implement(7) is called.
+    Then:
+        It should refuse as `flat-layout`, a refusal retrying does not
+        clear, naming the migration command.
+    """
+    # Arrange
+    target = tmp_path / ".sdlc/reviews/issue-#7"
+    target.mkdir(parents=True)
+    (target / "review-7.md").write_text("# a flat round\n")
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_implement(7)
+
+    # Assert
+    assert refused.value.code == "flat-layout"
+    assert refused.value.code in server.Refusal.ESCALATES
+    assert pr_state.MIGRATE_COMMAND in str(refused.value)
 
 
 @pytest.mark.asyncio
@@ -8263,7 +8374,34 @@ async def test_sdlc_review_overview_should_not_render_a_review_with_no_round(tmp
 
     # Assert
     assert result.startswith("Overview not rendered: review 3 has no round")
-    assert not list((tmp_path / ".sdlc/reviews/issue-#7").glob("overview-*"))
+    assert not list((tmp_path / ".sdlc/reviews/issue-#7").rglob("overview.html"))
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_overview_should_not_render_a_target_in_the_flat_layout(tmp_path, mocker):
+    """Test a target still holding a flat-layout review is answered with the migration.
+
+    Given:
+        Issue 7's review directory holding a flat review-7.md.
+    When:
+        sdlc_review_overview(pr_number=10) is called.
+    Then:
+        It should answer `Overview not rendered:` naming the migration
+        command, and write no page.
+    """
+    # Arrange
+    mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 7)
+    target = tmp_path / ".sdlc/reviews/issue-#7"
+    target.mkdir(parents=True)
+    (target / "review-7.md").write_text("# a flat round\n")
+
+    # Act
+    result = await sdlc_review_overview(pr_number=10)
+
+    # Assert
+    assert result.startswith("Overview not rendered: ")
+    assert pr_state.MIGRATE_COMMAND in result
+    assert not list(target.rglob("overview.html"))
 
 
 @pytest.mark.asyncio
@@ -8275,7 +8413,7 @@ async def test_sdlc_review_overview_should_render_the_latest_review_by_default(t
     When:
         sdlc_review_overview(pr_number=10) is called with no review.
     Then:
-        It should write `overview-2.html` and reply with its path and one
+        It should write `review-2/overview.html` and reply with its path and one
         line per round of review 2.
     """
     # Arrange
@@ -8289,11 +8427,11 @@ async def test_sdlc_review_overview_should_render_the_latest_review_by_default(t
 
     # Assert
     lines = result.splitlines()
-    assert lines[0] == "Overview: .sdlc/reviews/issue-#7/overview-2.html"
+    assert lines[0] == "Overview: .sdlc/reviews/issue-#7/review-2/overview.html"
     assert lines[2] == "Rounds:"
     assert [line.split(":")[0] for line in lines[3:]] == ["- round 1", "- round 2"]
-    assert (tmp_path / ".sdlc/reviews/issue-#7/overview-2.html").is_file()
-    assert not (tmp_path / ".sdlc/reviews/issue-#7/overview-1.html").exists()
+    assert (tmp_path / ".sdlc/reviews/issue-#7/review-2/overview.html").is_file()
+    assert not (tmp_path / ".sdlc/reviews/issue-#7/review-1/overview.html").exists()
 
 
 @pytest.mark.asyncio
@@ -8316,8 +8454,8 @@ async def test_sdlc_review_overview_should_render_a_paths_review_under_its_slug(
     result = await sdlc_review_overview(paths=["src/sdlc/role-guides/aie.md"])
 
     # Assert
-    assert result.splitlines()[0] == "Overview: .sdlc/reviews/aie/overview-1.html"
-    page = (tmp_path / ".sdlc/reviews/aie/overview-1.html").read_text()
+    assert result.splitlines()[0] == "Overview: .sdlc/reviews/aie/review-1/overview.html"
+    page = (tmp_path / ".sdlc/reviews/aie/review-1/overview.html").read_text()
     assert "<title>Review 1: findings overview</title>" in page
 
 

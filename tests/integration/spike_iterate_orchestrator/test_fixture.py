@@ -93,13 +93,13 @@ def test_seed_should_write_the_round_1_document_where_paths_mode_puts_it(root):
         seed is called.
     Then:
         It should write the seeded document at
-        `.sdlc/reviews/inventory/review-1.md`, ignored by git.
+        `.sdlc/reviews/inventory/review-1/round-1.md`, ignored by git.
     """
     # Act
     path = fixture.seed(root)
 
     # Assert
-    assert path == root / ".sdlc" / "reviews" / "inventory" / "review-1.md"
+    assert path == root / ".sdlc" / "reviews" / "inventory" / "review-1" / "round-1.md"
     assert path.read_text() == fixture.SEEDED
     assert _git(root, "status", "--porcelain") == ""
 

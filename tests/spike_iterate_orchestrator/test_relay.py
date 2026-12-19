@@ -10,7 +10,7 @@ from spikes.iterate_orchestrator import fixture, prompts, relay
 
 from .helpers import write_state
 
-_DOCUMENT = ".sdlc/reviews/issue-#1/review-1.2.md"
+_DOCUMENT = ".sdlc/reviews/issue-#1/review-1/round-2.md"
 
 
 def _document(root):

@@ -271,8 +271,10 @@ RATIONALE_BUDGET = 43_700
 # 29,250 (measured 29,238) since step 10 links the findings overview; 29,300
 # (measured 29,298) since step 6 permits rendering it after each verdict and
 # step 10 prints its `Note:` lines; 29,400 (measured 29,392) since step 10
-# names every line of the overview's reply it prints.
-ITERATE_SKILL_BUDGET = 29_400
+# names every line of the overview's reply it prints; 29,550 (measured
+# 29,526) since the Escalation section names the `flat-layout` refusal a
+# target directory still holding flat-layout reviews returns.
+ITERATE_SKILL_BUDGET = 29_550
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for
@@ -396,7 +398,7 @@ _OPENS_REREVIEW = re.compile(r"^\s*(?:[-*]|\d+\.)?\s*(?:—\s*)?\*\*\(re-review\
 # why this list exists alongside the one above rather than instead of it.
 MODE_INDEPENDENT = (
     "**(paths mode):**",
-    'mkdir -p "<Review document directory>"',
+    'mkdir -p "$(dirname "<Review document>")"',
     "refusing to overwrite it",
     'cat > "$meta" <<EOF',
     "Nothing is committed, and no earlier round is touched",
@@ -1236,9 +1238,9 @@ def _stub_gh(mocker) -> None:
 
 
 def _seed_largest_chain(mode: str) -> None:
-    directory = _review_dir(mode)
-    directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_all_roles(_synthetic_review_document(LARGEST_CHAIN_FINDINGS)))
+    document = pr_state.round_path(_review_dir(mode), 1, 1)
+    document.parent.mkdir(parents=True)
+    document.write_text(_all_roles(_synthetic_review_document(LARGEST_CHAIN_FINDINGS)))
 
 
 def _all_roles(document: str) -> str:
@@ -1299,9 +1301,9 @@ async def test_implement_with_a_large_review_should_fit_the_return_limit(mocker,
     """
     # Arrange
     _stub_gh(mocker)
-    directory = _review_dir("pr")
-    directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_synthetic_review_document(findings))
+    document = pr_state.round_path(_review_dir("pr"), 1, 1)
+    document.parent.mkdir(parents=True)
+    document.write_text(_synthetic_review_document(findings))
 
     # Act
     result = await sdlc_implement(7, review=1, iterate=iterate)
@@ -1326,9 +1328,9 @@ async def test_implement_with_a_small_review_should_carry_the_whole_outline(mock
     """
     # Arrange
     _stub_gh(mocker)
-    directory = _review_dir("pr")
-    directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_synthetic_review_document(50))
+    document = pr_state.round_path(_review_dir("pr"), 1, 1)
+    document.parent.mkdir(parents=True)
+    document.write_text(_synthetic_review_document(50))
 
     # Act
     result = await sdlc_implement(7, review=1)
@@ -1460,10 +1462,10 @@ async def test_a_five_round_iterate_run_should_stay_within_its_payload_budget(mo
         written = re.search(r"^Review document: (.+)$", returns[-1], re.M).group(1)
         Path(written).write_text(_seal(document, token))
         Path(pr_state.metadata_path(written)).write_text(json.dumps({"round_token": token}))
-        documents.append(Path(written).name)
+        documents.append(Path(written).relative_to(_review_dir("pr")).as_posix())
 
     # Assert
-    assert documents == ["review-1.md", "review-1.2.md", "review-1.3.md", "review-1.4.md", "review-1.5.md"]
+    assert documents == [f"review-1/round-{round}.md" for round in range(1, 6)]
     assert total <= FIVE_ROUND_PAYLOAD_BUDGET, (
         f"a five-round iterate run receives {total:,} characters of review "
         f"instructions, {total - FIVE_ROUND_PAYLOAD_BUDGET:,} over budget. {REMEDY}"

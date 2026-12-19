@@ -937,9 +937,9 @@ def test_clean_tree_command_should_agree_with_the_review_and_ignore_the_state(re
     skill = (Path(iterate.__file__).parent / "skills/iterate.md").read_text()
     command = 'git status --porcelain -- ":(exclude,top)$(git rev-parse --show-prefix).sdlc/reviews"'
     assert f"`{command}`" in skill
-    (repo / ".sdlc/reviews/issue-#40").mkdir(parents=True)
-    (repo / ".sdlc/reviews/issue-#40/review-1.md").write_text("# review\n")
-    iterate.save(iterate.state_path(40, repo), _frozen_state(repo))
+    (repo / ".sdlc/reviews/issue-#40/review-1").mkdir(parents=True)
+    (repo / ".sdlc/reviews/issue-#40/review-1/round-1.md").write_text("# review\n")
+    iterate.save(iterate.state_path(40, repo / iterate.STATE_ROOT), _frozen_state(repo))
 
     # Act
     clean = subprocess.run(["bash", "-c", command], cwd=repo, env=_ENV, capture_output=True, text=True)
@@ -1198,12 +1198,12 @@ _LINT_ROUND = (
 
 
 def _lint_state(repo: Path) -> dict:
-    """A run of issue #40 whose one round, review-1.md, issued B1 and rejected A2.
+    """A run of issue #40 whose one round, review-1/round-1.md, issued B1 and rejected A2.
 
     The round document is written untracked into the repository's own
-    ``.sdlc/reviews/issue-#40/``, where the loop writes it.
+    ``.sdlc/reviews/issue-#40/review-1/``, where the loop writes it.
     """
-    document = repo / ".sdlc/reviews/issue-#40/review-1.md"
+    document = repo / ".sdlc/reviews/issue-#40/review-1/round-1.md"
     document.parent.mkdir(parents=True)
     document.write_text(_LINT_ROUND)
     return {"issue": 40, "rounds": [{"document": str(document)}]}
@@ -1230,7 +1230,7 @@ def test_residue_should_locate_a_hit_of_each_kind_in_added_lines_and_messages(re
         {
             "src/app.py": _APP.replace(
                 "    return a + b\n",
-                "    return a + b\n# guard B1\n# now we add the bound\n# see .sdlc/reviews/issue-#40/review-1.md\n",
+                "    return a + b\n# guard B1\n# now we add the bound\n# see .sdlc/reviews/issue-#40/review-1/round-1.md\n",
             )
         },
         "fix: Bound the sum\n\nFixed per review A2.",
@@ -1244,7 +1244,7 @@ def test_residue_should_locate_a_hit_of_each_kind_in_added_lines_and_messages(re
         ("id", "B1", "src/app.py:3"),
         ("phrase", "now we", "src/app.py:4"),
         ("path", ".sdlc/reviews/issue-#40", "src/app.py:5"),
-        ("path", "review-1.md", "src/app.py:5"),
+        ("path", "review-1/", "src/app.py:5"),
         ("id", "A2", f"commit {sha[:7]}"),
         ("phrase", "Fixed per", f"commit {sha[:7]}"),
     ]
@@ -1321,8 +1321,8 @@ def test_residue_should_skip_the_loops_own_artifact_directories(repo):
     _commit(
         repo,
         {
-            ".sdlc/reviews/issue-#40/review-1.md": _LINT_ROUND,
-            ".sdlc/iterate/issue-#40/notes.md": "B1 per review, see .sdlc/reviews/issue-#40/review-1.md\n",
+            ".sdlc/reviews/issue-#40/review-1/round-1.md": _LINT_ROUND,
+            ".sdlc/iterate/issue-#40/notes.md": "B1 per review, see .sdlc/reviews/issue-#40/review-1/round-1.md\n",
         },
         "chore: Track the review",
     )

@@ -12,6 +12,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from sdlc import pr_state
 from skill_text import GIT_ENV
 
 _ENV = {"PATH": "/usr/bin:/bin:/usr/local/bin", **GIT_ENV}
@@ -90,14 +91,13 @@ def write_chain(
     Each round gets a ``.meta.json`` recording ``heads[k]`` when given.
     """
     directory = reviews / f"issue-#{issue}"
-    directory.mkdir(parents=True, exist_ok=True)
+    pr_state.review_dir(directory, review).mkdir(parents=True, exist_ok=True)
     paths = []
     for k, text in enumerate(documents, start=1):
-        name = f"review-{review}.md" if k == 1 else f"review-{review}.{k}.md"
-        path = directory / name
+        path = pr_state.round_path(directory, review, k)
         path.write_text(text)
         if heads is not None:
-            path.with_name(name.replace(".md", ".meta.json")).write_text(json.dumps({"head": heads[k - 1]}))
+            Path(pr_state.metadata_path(path)).write_text(json.dumps({"head": heads[k - 1]}))
         paths.append(path)
     return paths
 

@@ -434,7 +434,7 @@ def test_iterate_skill_should_freeze_the_judge_before_any_remediation():
         "`sdlc_iterate_check` or `sdlc_iterate_round` returns `ESCALATE`",
         "`sdlc_iterate_round` returns `stop: <condition>`;",
         "`sdlc_iterate_record(event=\"stage\")` returns `escalate`",
-        "`Refused (verify-target)`, `Refused (unsealed-round)` or `Refused (not-a-control-round)`: the cause is the round on disk, or a `control=True` the run does not allow",
+        "`Refused (verify-target)`, `Refused (unsealed-round)`, `Refused (not-a-control-round)` or `Refused (flat-layout)`: the cause is the round on disk, a target directory still holding flat-layout reviews (the user runs the migration the refusal names), or a `control=True` the run does not allow",
     ],
 )
 def test_iterate_skill_should_list_each_escalation_trigger(trigger):
@@ -1513,7 +1513,7 @@ def test_iterate_skill_should_retry_a_refused_origin_request_once():
     assert "retry once" in exception
 
 
-@pytest.mark.parametrize("code", ["verify-target", "unsealed-round"])
+@pytest.mark.parametrize("code", ["verify-target", "unsealed-round", "flat-layout"])
 def test_iterate_skill_should_escalate_a_refusal_that_depends_on_the_review_on_disk(code):
     """Test a refusal a corrected call cannot clear is escalated, not retried.
 
@@ -1570,14 +1570,14 @@ def test_iterate_skill_should_read_the_ledger_into_the_summary():
     When:
         It is read.
     Then:
-        It should read iterate-<#>.json for regressions, reverts, the three
+        It should read review-<#>/iterate.json for regressions, reverts, the three
         outcomes and latent findings as recall, not progress.
     """
     # Arrange
     summary = _section(_text(), "### 10. Summary")
 
     # Act & assert
-    assert "`.sdlc/reviews/issue-#<N>/iterate-<#>.json`" in summary
+    assert "`.sdlc/reviews/issue-#<N>/review-<#>/iterate.json`" in summary
     for outcome in ("strategy-right", "strategy-wrong", "execution-poor"):
         assert outcome in summary, outcome
     assert "recall, not progress" in summary

@@ -49,8 +49,8 @@ def write_review_doc(tmp_path, directory, iteration, finding_id="B1", round=1):
         "## Tier 2 — Advisory\n\n"
         "## Cross-cutting decisions\n\nNone.\n"
     )
-    name = f"review-{iteration}.md" if round == 1 else f"review-{iteration}.{round}.md"
-    path = target / name
+    path = target / f"review-{iteration}" / f"round-{round}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(document)
     return path
 
@@ -84,8 +84,8 @@ def write_round(tmp_path, *, round, blocking=True, deferral=False, pending=()):
         return str(path.relative_to(tmp_path))
     directory = tmp_path / ".sdlc/reviews/issue-#40"
     directory.mkdir(parents=True, exist_ok=True)
-    name = "review-1.md" if round == 1 else f"review-1.{round}.md"
-    path = directory / name
+    path = directory / "review-1" / f"round-{round}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
     if deferral or pending:
         finding = (
             "### B1 — Rename foo to bar **(BLOCKING)** — aie (1/1 aie)\n"

@@ -423,7 +423,7 @@ def test_seeded_titles_should_strip_the_marker_and_role_and_truncate(tmp_path):
         role suffix, truncated to 50 characters.
     """
     # Arrange
-    document = tmp_path / "review-1.md"
+    document = tmp_path / "round-1.md"
     document.write_text(fixture.SEEDED)
 
     # Act
@@ -446,7 +446,7 @@ def test_blindness_should_report_a_clean_spawn_prompt_and_where_seeded_text_firs
         (queued), and the second as carrying a title from input 1.
     """
     # Arrange
-    document = tmp_path / "review-1.md"
+    document = tmp_path / "round-1.md"
     document.write_text(fixture.SEEDED)
     write_subagent(
         run, "a2", [user(f"Review; also judge {TITLES['B2']}", "2026-01-01T00:02:00Z")], name="leaky", depth=2, parent="o"
@@ -489,13 +489,13 @@ def test_blindness_should_fail_when_a_seeded_document_has_no_finding_titles(run,
         It should raise ValueError naming the second document.
     """
     # Arrange
-    seeded = tmp_path / "review-1.md"
+    seeded = tmp_path / "round-1.md"
     seeded.write_text(fixture.SEEDED)
-    empty = tmp_path / "review-2.md"
+    empty = tmp_path / "round-2.md"
     empty.write_text("# A round\n\n## Tier 1 — Blocking\n\nNone open.\n")
 
     # Act & assert
-    with pytest.raises(ValueError, match=r"review-2\.md: no finding titles"):
+    with pytest.raises(ValueError, match=r"round-2\.md: no finding titles"):
         transcripts.blindness(run, [seeded, empty])
 
 
@@ -534,7 +534,7 @@ def test_main_should_dispatch_each_subcommand(run, tmp_path, mocker, capsys, com
         only that report prints, and none of the others'.
     """
     # Arrange
-    document = tmp_path / "review-1.md"
+    document = tmp_path / "round-1.md"
     document.write_text(fixture.SEEDED)
     mocker.patch.object(sys, "argv", ["transcripts", command, str(run), "--seeded", str(document), "--marker", "x"])
 

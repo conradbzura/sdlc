@@ -45,7 +45,7 @@ def ledger():
         "rounds": [
             {
                 "round": 1,
-                "document": ".sdlc/reviews/issue-#44/review-1.md",
+                "document": ".sdlc/reviews/issue-#44/review-1/round-1.md",
                 "findings": {"C1": facet("blocking"), "C2": facet("advisory"), "K1": facet("incidental")},
                 "new": [],
                 "outcomes": {},
@@ -54,7 +54,7 @@ def ledger():
             },
             {
                 "round": 2,
-                "document": ".sdlc/reviews/issue-#44/review-1.2.md",
+                "document": ".sdlc/reviews/issue-#44/review-1/round-2.md",
                 "findings": {
                     "K1": facet("incidental"),
                     "N": facet("advisory", inflow="stated", stated_of=["C1"]),
@@ -288,9 +288,9 @@ def test_build_should_name_its_ledger_round_and_graph_commit(built):
     assert header == {
         "version": overlay.OVERLAY_VERSION,
         "kind": "findings-overlay",
-        "ledger": ".sdlc/reviews/issue-#44/iterate-1.json",
+        "ledger": ".sdlc/reviews/issue-#44/review-1/iterate.json",
         "round": 2,
-        "document": ".sdlc/reviews/issue-#44/review-1.2.md",
+        "document": ".sdlc/reviews/issue-#44/review-1/round-2.md",
         "graphCommit": SHA,
     }
     assert built["generatedAt"].endswith("Z")

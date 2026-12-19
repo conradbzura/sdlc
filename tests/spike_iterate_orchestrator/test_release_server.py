@@ -40,16 +40,24 @@ async def test_sdlc_spike_register_should_refuse_a_document_outside_the_reviews_
         It should return the refusal rather than raise.
     """
     # Act
-    reply = await release_server.sdlc_spike_register("notes/review-1.2.md", reviewers(r1=[]))
+    reply = await release_server.sdlc_spike_register("notes/review-1/round-2.md", reviewers(r1=[]))
 
     # Assert
-    assert reply.startswith("Refused (document): notes/review-1.2.md is not under .sdlc/reviews/<review>/")
+    assert reply.startswith(
+        "Refused (document): notes/review-1/round-2.md is not a round document "
+        ".sdlc/reviews/<target>/review-<#>/round-<k>.md"
+    )
 
 
 @pytest.mark.parametrize(
     "document",
-    ["x.sdlc/reviewsfoo/review-1.2.md", "elsewhere/.sdlc/reviews/inventory/review-1.2.md", ".sdlc/reviews/review-1.2.md"],
-    ids=["lookalike", "another-tree", "no-review-directory"],
+    [
+        "x.sdlc/reviewsfoo/review-1/round-2.md",
+        "elsewhere/.sdlc/reviews/inventory/review-1/round-2.md",
+        ".sdlc/reviews/review-1/round-2.md",
+        ".sdlc/reviews/inventory/round-2.md",
+    ],
+    ids=["lookalike", "another-tree", "no-target-directory", "no-review-directory"],
 )
 @pytest.mark.asyncio
 async def test_sdlc_spike_register_should_refuse_a_document_its_token_tools_could_not_find(root, document, tmp_path):
@@ -57,7 +65,8 @@ async def test_sdlc_spike_register_should_refuse_a_document_its_token_tools_coul
 
     Given:
         A path that merely contains `.sdlc/reviews`, a `.sdlc/reviews` of
-        another directory, or a document directly in `.sdlc/reviews`.
+        another directory, a review directory directly in `.sdlc/reviews`,
+        or a round document directly in a target directory.
     When:
         sdlc_spike_register is called.
     Then:

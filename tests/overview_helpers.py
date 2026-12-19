@@ -79,16 +79,17 @@ def document(
 def write_chain(directory: Path, review: int, documents: list[str], heads: list[str] | None = None) -> list[Path]:
     """Write ``documents`` as the rounds of review ``review`` in ``directory``; return their paths.
 
-    Each round gets a ``.meta.json`` recording ``heads[k]`` when given.
+    Each round is ``review-<#>/round-<k>.md`` and gets a ``round-<k>.meta.json``
+    recording ``heads[k]`` when given.
     """
-    directory.mkdir(parents=True, exist_ok=True)
+    folder = directory / f"review-{review}"
+    folder.mkdir(parents=True, exist_ok=True)
     paths = []
     for k, text in enumerate(documents, start=1):
-        name = f"review-{review}.md" if k == 1 else f"review-{review}.{k}.md"
-        path = directory / name
+        path = folder / f"round-{k}.md"
         path.write_text(text)
         if heads is not None:
-            path.with_name(name.replace(".md", ".meta.json")).write_text(json.dumps({"head": heads[k - 1]}))
+            (folder / f"round-{k}.meta.json").write_text(json.dumps({"head": heads[k - 1]}))
         paths.append(path)
     return paths
 

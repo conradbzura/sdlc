@@ -116,14 +116,14 @@ def test_state_path_should_key_the_run_by_issue():
     """Test the state file sits beside the reviews, one directory per issue.
 
     Given:
-        An issue number and a root directory.
+        An issue number and a state directory.
     When:
         state_path is called.
     Then:
-        It should return <root>/.sdlc/iterate/issue-#<N>/state.json.
+        It should return <state directory>/issue-#<N>/state.json.
     """
     # Act
-    path = iterate.state_path(40, Path("/repo"))
+    path = iterate.state_path(40, Path("/repo/.sdlc/iterate"))
 
     # Assert
     assert path == Path("/repo/.sdlc/iterate/issue-#40/state.json")
@@ -141,7 +141,7 @@ def test_save_should_round_trip_through_load(tmp_path):
         state file.
     """
     # Arrange
-    path = iterate.state_path(40, tmp_path)
+    path = iterate.state_path(40, tmp_path / iterate.STATE_ROOT)
     state = _state()
 
     # Act
@@ -227,7 +227,7 @@ def test_save_should_round_trip_any_state(state):
     """
     # Arrange
     with tempfile.TemporaryDirectory() as root:
-        path = iterate.state_path(40, Path(root))
+        path = iterate.state_path(40, Path(root) / iterate.STATE_ROOT)
 
         # Act
         iterate.save(path, state)
@@ -248,7 +248,7 @@ def test_save_should_keep_the_state_directory_ignored(tmp_path):
         `.sdlc/iterate/.gitignore` should exist and ignore everything.
     """
     # Act
-    iterate.save(iterate.state_path(40, tmp_path), _state())
+    iterate.save(iterate.state_path(40, tmp_path / iterate.STATE_ROOT), _state())
 
     # Assert
     assert (tmp_path / ".sdlc/iterate/.gitignore").read_text() == "*\n"
@@ -266,7 +266,7 @@ def test_load_should_raise_when_the_state_is_absent(tmp_path):
     """
     # Act & assert
     with pytest.raises(ValueError, match="sdlc_iterate"):
-        iterate.load(iterate.state_path(40, tmp_path))
+        iterate.load(iterate.state_path(40, tmp_path / iterate.STATE_ROOT))
 
 
 def test_load_should_raise_when_the_state_is_malformed(tmp_path):
@@ -280,7 +280,7 @@ def test_load_should_raise_when_the_state_is_malformed(tmp_path):
         It should raise ValueError saying it is malformed.
     """
     # Arrange
-    path = iterate.state_path(40, tmp_path)
+    path = iterate.state_path(40, tmp_path / iterate.STATE_ROOT)
     path.parent.mkdir(parents=True)
     path.write_text("{ not json")
 
@@ -1901,7 +1901,8 @@ def test_record_round_should_not_count_a_fenced_ledger_sample_as_a_closure(tmp_p
     """
     # Arrange
     state, _ = _round(_state(), _finding("B1"), _finding("B2"))
-    path = tmp_path / "review-1.2.md"
+    path = tmp_path / "review-1/round-2.md"
+    path.parent.mkdir()
     path.write_text(
         "# Round 2\n\n"
         "## Tier 1 — Blocking\n\n"
@@ -2430,7 +2431,7 @@ def test_save_should_write_plain_json(tmp_path):
     """
     # Arrange
     state, _ = _round(_state(), _finding("B1"))
-    path = iterate.state_path(40, tmp_path)
+    path = iterate.state_path(40, tmp_path / iterate.STATE_ROOT)
 
     # Act
     iterate.save(path, state)
@@ -3782,7 +3783,7 @@ def _legacy_round(*, open=None, gating=(), pending=(), verdict="continue", confi
     """A loop round 1 summary as a state file written before schema 3 holds it: no ``deferred``."""
     return {
         "round": 1,
-        "document": ".sdlc/reviews/issue-#40/review-1.md",
+        "document": ".sdlc/reviews/issue-#40/review-1/round-1.md",
         "open": open or {},
         "gating": list(gating),
         "closed": [],
@@ -4086,7 +4087,7 @@ def test_find_control_round_should_return_none_without_a_control_round():
     assert iterate.loop_round(state) == 1
 
 
-_ROUND_2 = ".sdlc/reviews/issue-#40/review-1.2.md"
+_ROUND_2 = ".sdlc/reviews/issue-#40/review-1/round-2.md"
 
 
 def _approved(state):
@@ -4096,7 +4097,8 @@ def _approved(state):
 
 def _round_file(tmp_path, *, head=_HEAD, dirty=False):
     """Return the path of a round document whose metadata records ``head`` and ``dirty`` (omitted when None)."""
-    path = tmp_path / "review-1.2.md"
+    path = tmp_path / "review-1/round-2.md"
+    path.parent.mkdir(exist_ok=True)
     path.write_text("# Review\n")
     metadata = {k: v for k, v in (("head", head), ("worktree_dirty", dirty)) if v is not None}
     Path(pr_state.metadata_path(path)).write_text(json.dumps(metadata))
@@ -5109,7 +5111,8 @@ def test_latent_release_round_should_keep_the_cap_for_a_round_of_another_composi
 
 
 def _composition_file(root, reviewers, roles):
-    path = Path(root) / "review-1.3.md"
+    path = Path(root) / "review-1/round-3.md"
+    path.parent.mkdir(exist_ok=True)
     names = ", ".join(f"`{r}`" for r in roles)
     path.write_text(f"# Review\n\nComposition: `{reviewers}` reviewer(s) per role across role(s) {names}.\n")
     return str(path)
@@ -7251,9 +7254,10 @@ def _modelled(seconds, model):
     return {"type": "assistant", "timestamp": _at(seconds), "message": {"role": "assistant", "model": model}}
 
 
-def _models_document(root, pairs, name="review-1.md"):
-    """Write a round document whose Composition line gives each ``(role, model)``."""
-    path = Path(root) / name
+def _models_document(root, pairs, name="round-1.md"):
+    """Write a round document of review 1 whose Composition line gives each ``(role, model)``."""
+    path = Path(root) / "review-1" / name
+    path.parent.mkdir(exist_ok=True)
     roles = ", ".join(f"`{role}` on {model}" if model else f"`{role}`" for role, model in pairs)
     path.write_text(f"# Review\n\nComposition: `2` reviewer(s) per role across role(s) {roles} (total).\n")
     return str(path)
@@ -7639,7 +7643,7 @@ def test_round_models_should_record_the_remediator_after_a_remediation(tmp_path)
     projects = tmp_path / "projects"
     _main_transcript(projects, tmp_path, [_modelled(60, "claude-sonnet-5-5")])
     state, _ = _round(_session_state(_SESSION), _finding("B1"))
-    document = _models_document(tmp_path, [("general-purpose", "haiku")], name="review-1.2.md")
+    document = _models_document(tmp_path, [("general-purpose", "haiku")], name="round-2.md")
 
     # Act
     models = _round_models(state, document, projects, tmp_path)
@@ -7662,7 +7666,7 @@ def test_round_models_should_record_no_remediator_on_the_control_round(tmp_path)
     projects = tmp_path / "projects"
     _main_transcript(projects, tmp_path, [_modelled(60, "claude-opus-5-5")])
     state, _ = _round(_session_state(_SESSION), _finding("B1"))
-    document = _models_document(tmp_path, [("general-purpose", "opus")], name="review-1.2.md")
+    document = _models_document(tmp_path, [("general-purpose", "opus")], name="round-2.md")
 
     # Act
     models = _round_models(state, document, projects, tmp_path, control=True)
@@ -7686,7 +7690,7 @@ def test_round_models_should_read_only_the_rounds_window(tmp_path):
     projects = tmp_path / "projects"
     _main_transcript(projects, tmp_path, [_modelled(10, "claude-opus-5-5")])
     state, _ = _round(_session_state(_SESSION), _finding("B1"), now=T0 + timedelta(seconds=30))
-    document = _models_document(tmp_path, [("general-purpose", "sonnet")], name="review-1.2.md")
+    document = _models_document(tmp_path, [("general-purpose", "sonnet")], name="round-2.md")
 
     # Act
     models = _round_models(state, document, projects, tmp_path)
@@ -8068,11 +8072,12 @@ None.
 
 
 def _residue_state(tmp_path: Path, *documents: tuple[str, str]) -> dict:
-    """A run state whose rounds are the given ``(file name, text)`` documents of issue #40."""
+    """A run state whose rounds are the given ``(path, text)`` documents of issue #40, each path relative to its review directory."""
     directory = tmp_path / ".sdlc/reviews/issue-#40"
     directory.mkdir(parents=True, exist_ok=True)
     rounds = []
     for name, text in documents:
+        (directory / name).parent.mkdir(exist_ok=True)
         (directory / name).write_text(text)
         rounds.append({"document": str(directory / name)})
     return {"issue": 40, "rounds": rounds}
@@ -8081,7 +8086,7 @@ def _residue_state(tmp_path: Path, *documents: tuple[str, str]) -> dict:
 @pytest.fixture
 def residue_state(tmp_path):
     """A two-round run of review 1 whose chain issued B1, A1, B3, B2 and I4."""
-    return _residue_state(tmp_path, ("review-1.md", _RESIDUE_ROUND_1), ("review-1.2.md", _RESIDUE_ROUND_2))
+    return _residue_state(tmp_path, ("review-1/round-1.md", _RESIDUE_ROUND_1), ("review-1/round-2.md", _RESIDUE_ROUND_2))
 
 
 def test_reviews_of_should_list_each_review_the_rounds_belong_to():
@@ -8095,7 +8100,13 @@ def test_reviews_of_should_list_each_review_the_rounds_belong_to():
         It should return [1, 2].
     """
     # Arrange
-    state = {"rounds": [{"document": "d/review-1.md"}, {"document": "d/review-1.2.md"}, {"document": "d/review-2.md"}]}
+    state = {
+        "rounds": [
+            {"document": "d/review-1/round-1.md"},
+            {"document": "d/review-1/round-2.md"},
+            {"document": "d/review-2/round-1.md"},
+        ]
+    }
 
     # Act
     reviews = iterate.reviews_of(state)
@@ -8162,28 +8173,29 @@ def test_strip_squash_prefixes_should_leave_a_suffix_that_starts_with_no_prefix(
 @pytest.mark.parametrize(
     ("text", "hit"),
     [
-        (".sdlc/reviews/issue-#40/review-1.md", True),
+        (".sdlc/reviews/issue-#40/review-1/round-1.md", True),
         (".sdlc/iterate/issue-#40/state.json", True),
-        ("iterate-1.json", True),
-        ("review-1.md", True),
-        ("review-1.2.md", True),
+        ("review-1/iterate.json", True),
+        ("review-1/round-1.md", True),
+        ("review-1/round-2.md", True),
         (".sdlc/reviews/issue-#<N>/", False),
-        ("review-<iteration>.md", False),
+        ("review-<#>/round-<k>.md", False),
         (".sdlc/reviews/issue-#41/", False),
         (".sdlc/iterate/issue-#400/", False),
-        ("iterate-2.json", False),
+        ("review-2/iterate.json", False),
     ],
 )
 def test_artifact_patterns_should_match_this_runs_literal_paths_only(residue_state, text, hit):
-    """Test the patterns match the run's issue directories, ledger and round names, and no template or other run.
+    """Test the patterns match the run's issue directories and review directory, and no template or other run.
 
     Given:
         A two-round run of review 1 for issue #40.
     When:
         artifact_patterns is called and each pattern searched in a path.
     Then:
-        A pattern should match this run's literal paths, and none a template
-        form, another issue's directory or another review's ledger.
+        A pattern should match this run's literal paths, the review's ledger
+        and round documents included, and none a template form, another
+        issue's directory or another review's ledger.
     """
     # Act
     patterns = iterate.artifact_patterns(residue_state)
@@ -8283,12 +8295,12 @@ def test_chain_ids_should_raise_for_a_round_that_cannot_be_read(tmp_path, missin
     """
     # Arrange
     if missing:
-        state = {"issue": 40, "rounds": [{"document": str(tmp_path / "review-1.md")}]}
+        state = {"issue": 40, "rounds": [{"document": str(tmp_path / "review-1/round-1.md")}]}
     else:
-        state = _residue_state(tmp_path, ("review-1.md", _RESIDUE_ROUND_1.replace("### A1", "### B1")))
+        state = _residue_state(tmp_path, ("review-1/round-1.md", _RESIDUE_ROUND_1.replace("### A1", "### B1")))
 
     # Act & assert
-    with pytest.raises(ValueError, match="review-1.md cannot be read"):
+    with pytest.raises(ValueError, match="review-1/round-1.md cannot be read"):
         iterate.chain_ids(state)
 
 
@@ -8346,16 +8358,17 @@ def test_residue_in_text_should_never_report_an_id_the_chain_did_not_issue(other
     [
         "See .sdlc/reviews/issue-#40/ for the rounds.",
         "State lives in .sdlc/iterate/issue-#40/state.json.",
-        "The ledger iterate-1.json says so.",
-        "Per review-1.md.",
-        "Per review-1.2.md.",
+        "The ledger review-1/iterate.json says so.",
+        "Per review-1/round-1.md.",
+        "Per review-1/round-2.md.",
     ],
 )
 def test_residue_in_text_should_report_a_path_to_this_runs_artifacts(residue_state, text):
     """Test a path to this run's review, state, ledger or round documents is a hit.
 
     Given:
-        A run of issue #40 that recorded rounds review-1.md and review-1.2.md.
+        A run of issue #40 that recorded rounds review-1/round-1.md and
+        review-1/round-2.md.
     When:
         residue_in_text scans a line naming one of its artifacts.
     Then:
@@ -8371,11 +8384,11 @@ def test_residue_in_text_should_report_a_path_to_this_runs_artifacts(residue_sta
 @pytest.mark.parametrize(
     "text",
     [
-        "Rounds are written to .sdlc/reviews/issue-#<N>/review-<iteration>.md.",
-        "Then review-<#>.<k>.md and iterate-<#>.json.",
+        "Rounds are written to .sdlc/reviews/issue-#<N>/review-<#>/round-<k>.md.",
+        "Then review-<#>/round-<k>.md and review-<#>/iterate.json.",
         "Another issue: .sdlc/reviews/issue-#41/ and .sdlc/iterate/issue-#400/.",
-        "Another review's ledger, iterate-2.json, and round review-2.md.",
-        "A longer name: myreview-1.md, xiterate-1.json, review-1.20.md",
+        "Another review's ledger, review-2/iterate.json, and round review-2/round-1.md.",
+        "A longer name: myreview-1/round-1.md, xreview-1/iterate.json, review-10/round-1.md",
     ],
 )
 def test_residue_in_text_should_not_report_a_template_or_another_runs_path(residue_state, text):
@@ -8421,7 +8434,7 @@ def test_residue_in_text_should_find_nothing_in_a_rendered_per_round_block(resid
 
     Given:
         A run of issue #40 whose ledger counted a round after a control
-        round and carries a noise floor measured by review-1.2.md.
+        round and carries a noise floor measured by review-1/round-2.md.
     When:
         render_summary renders {{per_round}} and residue_in_text scans the
         result for ids and paths.
@@ -8431,7 +8444,7 @@ def test_residue_in_text_should_find_nothing_in_a_rendered_per_round_block(resid
     # Arrange
     entry = {
         "rounds": [{"loop_round": 1, "control": True}, {"loop_round": 2}],
-        "noise_floor": {"document": ".sdlc/reviews/issue-#40/review-1.2.md"},
+        "noise_floor": {"document": ".sdlc/reviews/issue-#40/review-1/round-2.md"},
     }
     counts = dict.fromkeys(ledger.SUMMARY_TOKENS, 0) | {"per_round": "\n".join(ledger.round_lines([entry]))}
 

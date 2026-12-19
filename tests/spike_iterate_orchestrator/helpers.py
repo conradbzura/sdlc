@@ -20,8 +20,8 @@ from skill_text import GIT_ENV
 
 from spikes.iterate_orchestrator import fixture
 
-SEEDED_RELATIVE = Path(".sdlc/reviews/inventory/review-1.md")
-NEXT_ROUND = ".sdlc/reviews/inventory/review-1.2.md"
+SEEDED_RELATIVE = Path(".sdlc/reviews/inventory/review-1/round-1.md")
+NEXT_ROUND = ".sdlc/reviews/inventory/review-1/round-2.md"
 
 # The seeded document's finding titles, as `transcripts.seeded_titles` reads them.
 TITLES = {

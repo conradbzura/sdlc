@@ -61,7 +61,7 @@ def repo(tmp_path):
 
 
 def _heads(top):
-    return [json.loads((top / f".sdlc/reviews/issue-#40/{n}").read_text())["head"] for n in ("review-1.meta.json", "review-1.2.meta.json")]
+    return [json.loads((top / f".sdlc/reviews/issue-#40/review-1/{n}").read_text())["head"] for n in ("round-1.meta.json", "round-2.meta.json")]
 
 
 def _write_graph(top, head, extra=()):
@@ -342,7 +342,7 @@ def test_write_should_write_the_overlay_only_beside_a_current_graph(repo):
     When:
         write is called.
     Then:
-        It should write the page and `findings-overlay-1.json`, with no
+        It should write the page and `review-1/findings-overlay.json`, with no
         note, the layer view in the page, and the overlay's ledger `null`
         for a derived chain.
     """
@@ -354,7 +354,7 @@ def test_write_should_write_the_overlay_only_beside_a_current_graph(repo):
     written, _, note, _ = overview.write(directory, issue_number=40, review=1, top=repo)
 
     # Assert
-    assert written == [directory / "overview-1.html", directory / "findings-overlay-1.json"]
+    assert written == [directory / "review-1/overview.html", directory / "review-1/findings-overlay.json"]
     assert note == ""
     built = json.loads(written[1].read_text())
     assert built["ledger"] is None and built["graphCommit"] == _heads(repo)[1]
@@ -381,7 +381,7 @@ def test_write_should_write_no_overlay_beside_a_stale_graph(repo):
     written, _, note, _ = overview.write(directory, issue_number=40, review=1, top=repo)
 
     # Assert
-    assert written == [directory / "overview-1.html"]
+    assert written == [directory / "review-1/overview.html"]
     assert note.startswith("no overlay: the knowledge graph is stale")
 
 
@@ -407,8 +407,8 @@ def test_write_should_remove_the_overlay_of_an_earlier_render_beside_a_stale_gra
     written, _, note, _ = overview.write(directory, issue_number=40, review=1, top=repo)
 
     # Assert
-    assert written == [directory / "overview-1.html"]
-    assert not (directory / "findings-overlay-1.json").exists()
+    assert written == [directory / "review-1/overview.html"]
+    assert not (directory / "review-1/findings-overlay.json").exists()
     assert note.endswith("; removed the overlay of an earlier render")
 
 
@@ -425,13 +425,13 @@ def test_write_should_name_the_ledger_in_the_overlay_of_a_recorded_chain(repo):
     # Arrange
     _write_graph(repo, _heads(repo)[1])
     directory = repo / ".sdlc/reviews/issue-#40"
-    ledger.write(directory / "iterate-1.json", overview.derive(directory, 40, 1, repo))
+    ledger.write(ledger.ledger_file(directory, 1), overview.derive(directory, 40, 1, repo))
 
     # Act
     written, _, _, _ = overview.write(directory, issue_number=40, review=1, top=repo)
 
     # Assert
-    assert json.loads(written[1].read_text())["ledger"] == ".sdlc/reviews/issue-#40/iterate-1.json"
+    assert json.loads(written[1].read_text())["ledger"] == ".sdlc/reviews/issue-#40/review-1/iterate.json"
 
 
 # ---------------------------------------------------------------------------
@@ -449,7 +449,7 @@ async def test_sdlc_review_overview_should_render_a_prs_review_from_the_reposito
     When:
         sdlc_review_overview(pr_number=12) is called.
     Then:
-        It should write `overview-1.html`, reply with its repo-relative
+        It should write `review-1/overview.html`, reply with its repo-relative
         path, the graph's absence and one line per round, and leave the
         round documents unchanged.
     """
@@ -457,20 +457,20 @@ async def test_sdlc_review_overview_should_render_a_prs_review_from_the_reposito
     monkeypatch.chdir(repo)
     mocker.patch.object(pr_state, "closing_issue", lambda pr_number: 40)
     directory = repo / ".sdlc/reviews/issue-#40"
-    before = {p.name: p.read_bytes() for p in directory.glob("review-*")}
+    before = {p.name: p.read_bytes() for p in directory.glob("review-1/round-*")}
 
     # Act
     reply = await sdlc_review_overview(pr_number=12)
 
     # Assert
     assert reply.splitlines() == [
-        "Overview: .sdlc/reviews/issue-#40/overview-1.html",
+        "Overview: .sdlc/reviews/issue-#40/review-1/overview.html",
         "Overlay: no overlay: the knowledge graph is absent (no .understand-anything/knowledge-graph.json)",
         "Rounds:",
         "- round 1: 2 open (1 blocking, 1 advisory), baseline, 0 closed, 0 rejected, 0 carried",
         "- round 2: 1 open (1 advisory), 0 new, 1 closed, 0 rejected, 1 carried",
     ]
-    assert {p.name: p.read_bytes() for p in directory.glob("review-*")} == before
+    assert {p.name: p.read_bytes() for p in directory.glob("review-1/round-*")} == before
 
 
 @pytest.mark.asyncio
@@ -493,4 +493,4 @@ async def test_sdlc_review_overview_should_reply_with_the_overlay_beside_a_curre
     reply = await sdlc_review_overview(pr_number=12)
 
     # Assert
-    assert reply.splitlines()[1] == "Overlay: .sdlc/reviews/issue-#40/findings-overlay-1.json"
+    assert reply.splitlines()[1] == "Overlay: .sdlc/reviews/issue-#40/review-1/findings-overlay.json"
