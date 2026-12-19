@@ -3,8 +3,8 @@ name: implement-feedback
 description: >
   Address the findings recorded in a local review document for an open
   pull request. Invoked by the `sdlc_implement` MCP endpoint when a local
-  `.sdlc/reviews/issue-#<N>/review-<iteration>.md` document is selected —
-  the latest iteration by default, an explicit `--review <int>` iteration,
+  `.sdlc/reviews/issue-#<N>/review-<#>/round-<k>.md` document is selected —
+  the latest review by default, an explicit `--review <int>` review,
   or a document freshly converted from a `--review <pr-url>`. Walks through
   findings sequentially with per-finding evaluation, approval, and
   fixup-commit guidance.
@@ -26,7 +26,7 @@ Walk through the findings in a local review document systematically, one finding
 
 ## Pipeline Context
 
-This skill is part of the development workflow pipeline: `issue` → `implement` → `test` → `commit` → `pr` → `review`. The `sdlc_implement` MCP endpoint dispatches between three sibling prompts based on PR state and the `--review` selector — this skill is returned when a local review document is selected: the latest `.sdlc/reviews/issue-#<N>/review-<iteration>.md` for the closing issue (the default when one exists), an explicit `--review <int>` iteration, or a document just converted from a `--review <pr-url>`. Fresh-start work is routed to the `implement` skill; mid-implementation continuation with no local review document is routed to the `implement-continue` skill.
+This skill is part of the development workflow pipeline: `issue` → `implement` → `test` → `commit` → `pr` → `review`. The `sdlc_implement` MCP endpoint dispatches between three sibling prompts based on PR state and the `--review` selector — this skill is returned when a local review document is selected: the latest round of the latest `.sdlc/reviews/issue-#<N>/review-<#>/` for the closing issue (the default when one exists), an explicit `--review <int>` review, or a document just converted from a `--review <pr-url>`. Fresh-start work is routed to the `implement` skill; mid-implementation continuation with no local review document is routed to the `implement-continue` skill.
 
 ## Implementation Notes
 
@@ -63,7 +63,7 @@ The loop checks every commit and escalates when one edits a test, fixture, helpe
 
 ## Arguments
 
-The MCP endpoint supplies a rendered review-document block appended below this skill prompt. The block carries the source document path (the latest round of the selected review under `.sdlc/reviews/issue-#<N>/`), the issue number, the iteration and round, and the enumerated findings — each with its id, severity, `Reference`, title and touched commit, in the document's own structure, ordered blocking, then advisory, then incidental. When that outline would push the return past 50,000 characters, the block lists each finding on one tab-separated `id`, `severity`, `reference`, `touched commit` line instead, and step 3's fetch supplies the titles. **Each finding's `Issue` text and `Remediation` checklist are elided** behind a marker — the block names every finding but carries no bodies, so a walk pays for a finding when it reaches it rather than for all of them up front. Fetch a body with `sdlc_review_findings(<the document path>, [<ids>])`; a batch too large for one return is cut, and its closing `Not rendered (return limit):` line names the call that fetches the rest. The document was selected by the `--review` argument: the latest iteration by default, an explicit `--review <int>` iteration, or a document just converted from a `--review <pr-url>` (in which case each finding carries a generic pre-selected "address the reviewer's comment" remediation that the user disambiguates per finding). The agent MUST treat the rendered block as a starting point and re-read the named local document (step 3) to confirm completeness before walking through findings. The endpoint also appends a `Target repo: <id>` directive identifying the repository for `gh` commands that reference issues or PRs (the upstream `<owner>/<name>` when the current repo is a fork, otherwise the current repo); consume it in step 1 rather than re-deriving the target repo.
+The MCP endpoint supplies a rendered review-document block appended below this skill prompt. The block carries the source document path (the latest round of the selected review under `.sdlc/reviews/issue-#<N>/`), the issue number, the iteration and round, and the enumerated findings — each with its id, severity, `Reference`, title and touched commit, in the document's own structure, ordered blocking, then advisory, then incidental. When that outline would push the return past 50,000 characters, the block lists each finding on one tab-separated `id`, `severity`, `reference`, `touched commit` line instead, and step 3's fetch supplies the titles. **Each finding's `Issue` text and `Remediation` checklist are elided** behind a marker — the block names every finding but carries no bodies, so a walk pays for a finding when it reaches it rather than for all of them up front. Fetch a body with `sdlc_review_findings(<the document path>, [<ids>])`; a batch too large for one return is cut, and its closing `Not rendered (return limit):` line names the call that fetches the rest. The document was selected by the `--review` argument: the latest review by default, an explicit `--review <int>` review, or a document just converted from a `--review <pr-url>` (in which case each finding carries a generic pre-selected "address the reviewer's comment" remediation that the user disambiguates per finding). The agent MUST treat the rendered block as a starting point and re-read the named local document (step 3) to confirm completeness before walking through findings. The endpoint also appends a `Target repo: <id>` directive identifying the repository for `gh` commands that reference issues or PRs (the upstream `<owner>/<name>` when the current repo is a fork, otherwise the current repo); consume it in step 1 rather than re-deriving the target repo.
 
 ## Subagent Execution (Optional)
 
@@ -77,7 +77,7 @@ This skill MAY be executed in an isolated subagent to preserve parent context. W
   > 3. Follow every step faithfully, especially the Invariants section
   > 4. Return a structured summary: accomplishments, findings addressed, fixup-commit commands emitted, and the next pipeline step prompt from the skill
 
-- Replace the placeholder with the arguments before spawning; for a `--review <pr-url>` call, pass `--review <the iteration the conversion wrote>` instead, so the subagent does not convert the PR's review again.
+- Replace the placeholder with the arguments before spawning; for a `--review <pr-url>` call, pass `--review <the review number the conversion wrote>` instead, so the subagent does not convert the PR's review again.
 - When the subagent returns, reproduce its full output to the user exactly as written — do not summarize, condense, paraphrase, or omit sections. The user needs to review the complete output to give informed approval. Do not repeat work or add your own commentary.
 
 **Other LLM assistants:**
@@ -129,7 +129,7 @@ The server-supplied enumeration is the starting point but MUST be verified again
 
 `sdlc_review_findings("<the Path: line of the appended block>", [])`
 
-Use the `Path:` the block names, verbatim. It is the selected review's **latest round** — `review-<iteration>.md` for round 1, `review-<iteration>.<round>.md` after a re-review — so do not rebuild it from the iteration number.
+Use the `Path:` the block names, verbatim. It is the selected review's **latest round** — `review-<#>/round-1.md` for round 1, `review-<#>/round-<k>.md` after a re-review — so do not rebuild it from the iteration number.
 
 An empty id list returns the enumeration alone — one `id / severity / reference / title` line per finding, no bodies — which is exactly what this step needs. It runs the same parser that produced the injected block, so the two cannot disagree by construction.
 
@@ -227,5 +227,5 @@ DO NOT proceed on your own.
 - **Branch checkout fails (missing remote ref):** Stop and report the situation; the supplied branch name may be stale.
 - **Reviewer's intent is ambiguous:** Ask the user to clarify before proposing solutions; do not guess.
 - **Finding is already addressed by an earlier remediation in this session:** Mark the corresponding todo complete with a note (e.g., "obviated by remediation of finding #1") and move on.
-- **Finding is obviated by a newer review iteration:** If a later `review-<iteration>.md` exists that supersedes the selected one, surface the discrepancy and ask the user which iteration to work from; do not silently merge them.
+- **Finding is obviated by a newer round or review:** If a later round of the selected review (`review-<#>/round-<k>.md`), or a later review (`review-<#>/`), exists that supersedes the selected document, surface the discrepancy and ask the user which review and round to work from; do not silently merge them.
 - **No file owns the touched surface (entirely new code):** A net-new commit is appropriate. Emit `git commit -m "<subject>"` instead of a fixup, with a recommended subject in the conventional-commit style.

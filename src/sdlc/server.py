@@ -70,11 +70,11 @@ class Refusal(ValueError):
         "one-target", "verify-target", "not-frozen", "no-round",
         "invalid-reviewers", "unregistered", "not-consolidated",
         "already-consolidated", "unknown-token", "unsealed-round",
-        "not-a-control-round", "invalid-prose",
+        "not-a-control-round", "invalid-prose", "flat-layout",
     })
     # Codes that depend on the review on disk rather than on the call, so a
     # corrected call cannot clear them: the loop escalates them to the user.
-    ESCALATES = frozenset({"verify-target", "unsealed-round", "not-a-control-round"})
+    ESCALATES = frozenset({"verify-target", "unsealed-round", "not-a-control-round", "flat-layout"})
     RETRY = "Correct the call and retry once; a second refusal is reported, not retried."
     ESCALATE = (
         "Retrying the same call will not clear this refusal: inside sdlc_iterate, "
@@ -95,6 +95,18 @@ class Refusal(ValueError):
         self.governs = governs
         self.next_call = next_call
         super().__init__(self.render())
+
+    @classmethod
+    def flat(cls, exc: "pr_state.FlatLayout") -> "Refusal":
+        """Return the refusal for a target directory still in the flat layout."""
+        return cls(
+            "flat-layout",
+            exc.directory.as_posix(),
+            f"{exc} Nothing reads or writes a flat-layout review: a new round beside "
+            "one would split the target across two layouts.",
+            f"stop and tell the user to run `{pr_state.MIGRATE_COMMAND}` from the "
+            "repository top, then call the same tool again",
+        )
 
     @classmethod
     def unsealed(cls, exc: "dispatch_record.UnsealedRound", subject: str, then: str) -> "Refusal":
@@ -553,7 +565,7 @@ def _paths_slug(paths: list[str]) -> str:
 
     Pure and filesystem-free — the slug is computed from the path/glob STRINGS
     so that successive `paths`-mode reviews of the same target accumulate their
-    `review-1/2/3…` rounds under one `.sdlc/reviews/<slug>/` directory.
+    reviews (`review-<#>/`) under one `.sdlc/reviews/<slug>/` directory.
 
     A single literal file path (one element with no glob metacharacters
     `*?[]`) yields that file's stem (e.g. ``src/sdlc/role-guides/aie.md`` →
@@ -616,10 +628,10 @@ async def sdlc_implement(
     Returns the fresh, continue or feedback workflow, the last from the
     latest local review under `.sdlc/reviews/issue-#<N>/`. `review`: omit
     for the latest review, an int for that review, or a GitHub PR URL whose
-    review comments become a new local review first. `target` bases a fresh
-    branch on another. `iterate` is for `sdlc_iterate`
-    only. Refused as `review-selector` (a review it cannot load) or
-    `unsealed-round`.
+    comments become a new local review. `target` bases a fresh branch
+    on another. `iterate` is for `sdlc_iterate` only. Refused as
+    `review-selector` (an unloadable review), `unsealed-round` or
+    `flat-layout`.
     """
     try:
         repo = pr_state.resolve_repo()
@@ -641,6 +653,8 @@ async def sdlc_implement(
             parts.append(f"\n{_target_branch_directive(target)}")
         parts.append(repo_suffix)
         return "".join(parts)
+    except pr_state.FlatLayout as exc:
+        raise Refusal.flat(exc) from exc
     except dispatch_record.UnsealedRound as exc:
         raise Refusal.unsealed(
             exc,
@@ -767,7 +781,7 @@ def _render_rereview(
     issue-keyed directory in PR mode, a slug directory in paths mode) and
     renders the same directive set a fresh review does, with two differences:
     the write target is the NEXT round of that review —
-    `review-<verify>.<k>.md`, a new file, so no earlier round is ever
+    `review-<verify>/round-<k>.md`, a new file, so no earlier round is ever
     overwritten — and the loaded findings are parsed into the round's
     dispatch record rather than rendered here: this return names only their
     count and the seeded document, and `sdlc_review_register` returns their
@@ -786,7 +800,7 @@ def _render_rereview(
         # The fresh PR path guards this same call and carries on with an
         # `unresolved` directive. A re-review cannot: without the issue
         # number there is no `issue-#<N>/` directory to read
-        # `review-<verify>.md` from. Stopping is right; stopping with a
+        # `review-<verify>/` from. Stopping is right; stopping with a
         # bare GhUnavailable is not, because every other way this target
         # can fail is a `verify-target` refusal, and the caller tells a
         # refusal from an escalation by its first line.
@@ -795,7 +809,7 @@ def _render_rereview(
             f"--verify {verify} for PR #{pr_number}: the closing issue could "
             f"not be resolved: {exc}",
             "Without the closing issue there is no .sdlc/reviews/issue-#<N>/ "
-            f"directory to read review-{verify}.md from.",
+            f"directory to read review-{verify}/ from.",
             "install or authenticate gh, or run the review in paths mode",
         ) from exc
     if directory is None:
@@ -949,16 +963,16 @@ async def sdlc_review(
 ) -> str:
     """Review a PR, or local files, into a document under `.sdlc/reviews/` (phase 1 of 3).
 
-    Call when the user asks to review a PR or files. Pass exactly one of
+    Call when asked to review a PR or files. Pass exactly one of
     `pr_number` or `paths`. Returns the dispatch phase (steps 1-7) and a
-    `Round token:` (none for a PR linking no issue), writing the round's
+    `Round token:` (none for a PR closing no issue), writing the round's
     dispatch record; then call `sdlc_review_register`, `sdlc_review_consolidate`
     and `sdlc_review_finalize` with it, in order. `verify=<#>` continues
     review <#>, seeded with its findings and roles. `roles` (default
     general-purpose) and `subagents` (reviewers per role; 1, or 2 when
-    iterating) set the composition. Posts nothing to GitHub. `iterate` is
-    for `sdlc_iterate` only. Refused as `one-target`, `verify-target` or
-    `unsealed-round`.
+    iterating) set the composition; it posts nothing. `iterate` is for
+    `sdlc_iterate` only. Refused as `one-target`, `verify-target`,
+    `unsealed-round` or `flat-layout`.
     """
     if subagents is None:
         subagents = iterate_state.REVIEWERS_PER_ROLE if iterate else 1
@@ -982,7 +996,8 @@ async def sdlc_review(
         slug = directory.name
         paths_block = "\n".join(paths)
         iteration = pr_state._next_iteration(0, directory=directory)
-        document = f".sdlc/reviews/{slug}/review-{iteration}.md"
+        _require_nested(directory)
+        document = pr_state.round_path(directory, iteration, 1).as_posix()
         parts = [
             f"{skill}\n---\n\n"
             f"Roles: {roles_line}\n"
@@ -1001,10 +1016,9 @@ async def sdlc_review(
         parts.append(f"\n\n{_round_token_directive(token)}")
         return "".join(parts)
     if directory is not None:
+        _require_nested(directory)
         iteration = pr_state._next_iteration(issue_number, directory=directory)
-        document = (
-            f".sdlc/reviews/issue-#{issue_number}/review-{iteration}.md"
-        )
+        document = pr_state.round_path(directory, iteration, 1).as_posix()
         issue_line = (
             f"Resolved issue: #{issue_number}\n"
             f"Review document directory: .sdlc/reviews/issue-#{issue_number}/\n"
@@ -1037,6 +1051,14 @@ async def sdlc_review(
         )
         parts.append(f"\n\n{_round_token_directive(token)}")
     return "".join(parts)
+
+
+def _require_nested(directory: Path | None) -> None:
+    """Refuse as `flat-layout` when ``directory`` still holds a flat-layout review."""
+    try:
+        pr_state.require_nested(directory)
+    except pr_state.FlatLayout as exc:
+        raise Refusal.flat(exc) from exc
 
 
 def _require_one_target(tool: str, pr_number: int | None, paths: list[str] | None) -> None:
@@ -1134,6 +1156,8 @@ def _load_seeded(issue_number: int, verify: int, directory: Path) -> pr_state.Re
     """Load the latest round of review ``verify``, refusing what cannot seed a round."""
     try:
         return pr_state.load_review_findings(issue_number, iteration=verify, directory=directory)
+    except pr_state.FlatLayout as exc:
+        raise Refusal.flat(exc) from exc
     except dispatch_record.UnsealedRound as exc:
         raise Refusal.unsealed(
             exc,
@@ -1170,12 +1194,16 @@ def _seeded_findings(findings: pr_state.ReviewFindings, roles: list[str]) -> lis
 
 
 def _mint_round(document: str, **fields) -> str:
-    """Mint the round token for ``document`` and write its dispatch record beside it."""
+    """Mint the round token for ``document`` and write its dispatch record in its review's directory.
+
+    ``directory`` records the target directory, the `Review document
+    directory:` the later phases repeat, not the review's own ``review-<#>/``.
+    """
     return dispatch_record.mint(
         Path(document).parent,
         at=iterate_state.timestamp(),
         document=document,
-        directory=f"{Path(document).parent.as_posix()}/",
+        directory=f"{Path(document).parent.parent.as_posix()}/",
         metadata=pr_state.metadata_path(document),
         **fields,
     )
@@ -1207,7 +1235,7 @@ def _round_record(token: str) -> tuple[Path, dict]:
             "unknown-token",
             f"round token {token!r}",
             "A round token is minted by sdlc_review and printed on its `Round token:` "
-            "line; its dispatch record lives under .sdlc/reviews/<dir>/dispatch/<token>/.",
+            "line; its dispatch record lives under .sdlc/reviews/<dir>/review-<#>/dispatch/<token>/.",
             "pass the `Round token:` value sdlc_review returned for this round, "
             "or call sdlc_review again to start the round",
         )
@@ -1520,8 +1548,8 @@ async def sdlc_review_overview(
     """Render a review's rounds as a self-contained HTML overview page.
 
     Call after a review round or from the iterate summary. One of `pr_number`
-    or `paths`; `review` defaults to the latest. Writes `overview-<#>.html`
-    (and a graph overlay) beside the rounds; returns paths and round lines.
+    or `paths`; `review` defaults to the latest. Writes `review-<#>/overview.html`
+    (and a graph overlay) by the rounds; returns paths and round lines.
     Refused (`one-target`) unless exactly one target is given; other failures
     answer `Overview not rendered:`. The overlay is written only beside a
     current graph.
@@ -1536,6 +1564,8 @@ async def sdlc_review_overview(
         )
     if directory is None:
         return f"Overview not rendered: PR #{pr_number} closes no issue, so it has no review directory"
+    if pr_state.flat_reviews(directory):
+        return f"Overview not rendered: {pr_state.FlatLayout(directory, pr_state.flat_reviews(directory))}"
     if review is None:
         found = pr_state.iterations(issue_number, directory=directory)
         if not found:
@@ -2218,7 +2248,7 @@ async def sdlc_iterate_round(
             "not-a-round-document",
             review_document,
             "Call after every review round with the document that round wrote: "
-            "review-<#>.md or review-<#>.<k>.md under .sdlc/reviews/issue-#<N>/.",
+            ".sdlc/reviews/issue-#<N>/review-<#>/round-<k>.md.",
             f"sdlc_iterate_round({issue_number}, \"<the round's Review document: path>\")",
         )
     try:

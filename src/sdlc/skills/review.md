@@ -82,7 +82,7 @@ A third, orthogonal axis layers on top of either: **re-review**, marked by a `Re
 Where a step below is marked **(PR mode)** or **(paths mode)** it applies only to that base mode; unmarked steps apply to all.
 A step or clause marked **(re-review)** applies only when the `Re-review` directive is present, layered on whichever base mode is active. On a fresh round, skip any inline **(re-review)** clause that survives.
 
-Every round — fresh or re-review — is its own file: `review-<#>.md` for round 1 and `review-<#>.<k>.md` for each round after it. **No round is ever overwritten and nothing is committed** — this skill runs no `git commit`.
+Every round — fresh or re-review — is its own file in its review's own directory: `review-<#>/round-1.md` for round 1 and `review-<#>/round-<k>.md` for each round after it. **No round is ever overwritten and nothing is committed** — this skill runs no `git commit`.
 
 ## Pipeline Context
 
@@ -102,7 +102,7 @@ The total number of reviewer subagents is **N × (number of roles)**. Each revie
 <!-- phase:end -->
 <!-- phase: register -->
 <!-- rereview:begin -->
-**(re-review)** The same fan-out applies, and every reviewer stays a reviewer, but each is dispatched in two turns. The first carries the ordinary fresh-round brief and no seeded text at all; the reviewer performs its normal lens-driven review of the current files and returns its own findings, settled and recorded. Only then does a second message deliver the seeded `review-<#>.md` findings routed to it — those its role raised last round, and any whose role the record could not read — for which it returns a disposition each — close, reject, or carry — with evidence quoted from the current file. The consolidator folds those dispositions and any new findings into the updated finding set.
+**(re-review)** The same fan-out applies, and every reviewer stays a reviewer, but each is dispatched in two turns. The first carries the ordinary fresh-round brief and no seeded text at all; the reviewer performs its normal lens-driven review of the current files and returns its own findings, settled and recorded. Only then does a second message deliver the seeded round's findings routed to it — those its role raised last round, and any whose role the record could not read — for which it returns a disposition each — close, reject, or carry — with evidence quoted from the current file. The consolidator folds those dispositions and any new findings into the updated finding set.
 
 *Why: `sdlc://review-rationale` §R1 — read it if you are unsure why the two turns cannot be collapsed into one.*
 <!-- rereview:end -->
@@ -132,7 +132,7 @@ Passages below and in the steps cite `sdlc://review-rationale` §`R<n>` for the 
 
   *Why: `sdlc://review-rationale` §R12.1 — read it before running any `gh` command in paths mode.*
 <!-- phase: dispatch, finalize -->
-- When the review proceeds to completion, MUST write exactly one consolidated document **file** per invocation, at the endpoint-injected `Review document:` path, used verbatim. Two PR-mode branches may end without writing one: an unresolved linked issue, and a declined large diff. **(re-review)** The injected path is the NEXT round of the review, `review-<#>.<k>.md`, and it MUST NOT exist yet: a round is written once, to a new file, and the seeded document is never modified.
+- When the review proceeds to completion, MUST write exactly one consolidated document **file** per invocation, at the endpoint-injected `Review document:` path, used verbatim. Two PR-mode branches may end without writing one: an unresolved linked issue, and a declined large diff. **(re-review)** The injected path is the NEXT round of the review, `review-<#>/round-<k>.md`, and it MUST NOT exist yet: a round is written once, to a new file, and the seeded document is never modified.
 
   *Why: `sdlc://review-rationale` §R1 — read it if you are unsure whether a branch should write a document.*
 <!-- phase:end -->
@@ -194,13 +194,13 @@ The MCP endpoint appends the following below this skill prompt. **Exactly one** 
 - `Roles: <role-a>, <role-b>, …` — the role stems to review through (defaults to `general-purpose`). Same meaning in both modes.
 - `Reviewers per role: <N>` — how many independent reviewers to run per role (defaults to 1). Same meaning in both modes.
 - `Resolved issue: #<N>` — *(PR mode only)* the linked issue resolved by the endpoint via the `closingIssuesReferences` relationship (or an `unresolved` notice when the PR has no linked issue). Defines the `.sdlc/reviews/issue-#<N>/` path. Present on fresh rounds and re-reviews alike. Absent in paths mode.
-- `Review document directory: .sdlc/reviews/<dir>/` — the directory holding this target's review rounds: `issue-#<N>/` in PR mode, or a slug derived deterministically from the raw `paths` strings in paths mode. It is used to `mkdir -p` the review directory before writing.
+- `Review document directory: .sdlc/reviews/<dir>/` — the target directory under which each review's `review-<#>/` directory sits: `issue-#<N>/` in PR mode, or a slug derived deterministically from the raw `paths` strings in paths mode.
 
   *Why: `sdlc://review-rationale` §R3 — read it if the directive is absent and you are unsure which branch you are on.*
-- `Review document: <dir>/review-<#>.md` or `<dir>/review-<#>.<k>.md` — the exact, pre-resolved write target for this round, used verbatim: a file that does not exist yet. Round 1 of a review takes the first form and every later round the second. Do NOT glob the directory to recompute it.
+- `Review document: <dir>/review-<#>/round-<k>.md` — the exact, pre-resolved write target for this round, used verbatim: a file that does not exist yet. Round 1 of a review is `round-1.md`. Do NOT glob the directory to recompute it.
 - `Review round: <k>` — which round of the review this run writes: `1` on a fresh review, and on a re-review one more than the round it was seeded from. It is the `<k>` of the template's pass line, the `<k>` in this round's `## Pass <k>` heading, and the `pass` field of the metadata file — one number, supplied here, never derived by reading a pass line and incrementing it.
-- `Review metadata: <dir>/review-<#>[.<k>].meta.json` — where step 2 records the code state this round reviewed, named after the document it sits beside.
-- `Round token: <token>` — minted by the endpoint with this round's dispatch record, written to `<dir>/dispatch/<token>/round.json`. Step 2 records it in the metadata, step 7 registers the reviewers against it, and the two later phases are called with it. Absent only when no `Review document:` was injected.
+- `Review metadata: <dir>/review-<#>/round-<k>.meta.json` — where step 2 records the code state this round reviewed, named after the document it sits beside.
+- `Round token: <token>` — minted by the endpoint with this round's dispatch record, written to `<dir>/review-<#>/dispatch/<token>/round.json`. Step 2 records it in the metadata, step 7 registers the reviewers against it, and the two later phases are called with it. Absent only when no `Review document:` was injected.
 
   *Why: `sdlc://review-rationale` §R3 — read it if you are tempted to recompute the iteration yourself.*
 <!-- rereview:begin -->
@@ -449,10 +449,10 @@ Only the `<…>` placeholders are yours to substitute; every `$` field is filled
 ### 3. Resolve the review-document path
 
 <!-- rereview:begin -->
-**(re-review)** `Review document:` names the NEXT round, `review-<#>.<k>.md`, which does not exist yet; `Seeded document:` names the round it was seeded from, read and never written.
+**(re-review)** `Review document:` names the NEXT round, `review-<#>/round-<k>.md`, which does not exist yet; `Seeded document:` names the round it was seeded from, read and never written.
 <!-- rereview:end -->
 
-**The write target is injected — use it verbatim.** For the review/produce flow the endpoint appends a `Review document:` line that IS the exact path to write this round to. Do NOT create the directory or file yet — that happens in step 10.
+**The write target is injected — use it verbatim.** For the review/produce flow the endpoint appends a `Review document:` line that IS the exact path to write this round to. Do NOT create the document file yet — that happens in step 10.
 
 *Why: `sdlc://review-rationale` §R5 — read it if you are about to compute the iteration yourself.*
 
@@ -464,7 +464,7 @@ Only the `<…>` placeholders are yours to substitute; every `$` field is filled
 
 *Why: `sdlc://review-rationale` §R5 — read it if you are about to re-derive the issue, or to continue after an unresolved one.*
 
-**The review number and the round are resolved for you.** The endpoint has already scanned the review directory and injected the next unused file as the `Review document:` line, with its round as `Review round:`; use both verbatim. Do NOT `ls` the directory to recompute either — the endpoint's resolution is deterministic and never names a file that exists. Do NOT create the directory or file yet — that happens in step 10.
+**The review number and the round are resolved for you.** The endpoint has already scanned the review directory and injected the next unused file as the `Review document:` line, with its round as `Review round:`; use both verbatim. Do NOT `ls` the directory to recompute either — the endpoint's resolution is deterministic and never names a file that exists. Do NOT create the document file yet — that happens in step 10.
 
 ### 4. Read project guides and styles
 
@@ -788,7 +788,7 @@ The document is written autonomously — there is no approval gate on a fresh ro
 Write the consolidated document to the injected `Review document:` path, verbatim, as ONE write:
 
 ```bash
-mkdir -p "<Review document directory>"
+mkdir -p "$(dirname "<Review document>")"
 [ -e "<Review document>" ] && { echo "review: <Review document> already exists — refusing to overwrite it" >&2; exit 1; }
 ```
 
@@ -798,7 +798,7 @@ Before writing, check that the header's `**Round token:**` line carries the `Rou
 
 The path was resolved by the endpoint as unused, so the guard firing means something else wrote it since — another run on the same target, most likely. STOP and tell the user; do not pick another name, and do not overwrite. Re-running `sdlc_review` resolves the next unused path.
 
-**Nothing is committed, and no earlier round is touched.** Do not run `git add`, `git commit` or `git init` for a review document, and do not edit, move or delete any other `review-*.md` — whether and where `.sdlc/reviews/` is tracked is the project's decision, and each round's file is the record of that round.
+**Nothing is committed, and no earlier round is touched.** Do not run `git add`, `git commit` or `git init` for a review document, and do not edit, move or delete any other round document (`review-<#>/round-<k>.md`) or its metadata — whether and where `.sdlc/reviews/` is tracked is the project's decision, and each round's file is the record of that round.
 
 <!-- rereview:begin -->
 **(re-review)** The seeded document stays where it is, unchanged. What this round did to the finding set is stated IN the new document, by three things that MUST agree with one another and with the tiers: the pass line's `<c>` / `<r>` / `<a>` / `<u>` deltas, the **Closed this round** ledger (one entry per `<c>`), and the entries this round appended to **Rejected in earlier passes** (one per `<r>`). Check that before writing — a closed finding with no ledger entry has lost the only record of why it closed.
