@@ -1870,7 +1870,7 @@ def test_iterate_skill_should_offer_the_control_round_at_the_gate():
     assert "part of the budget" in item
     assert "not `max-rounds`" in item
     assert "`control-round` in `Iterate caps`" in item
-    assert "control_round=…, session_id=…)" in step
+    assert 'control_round=…, session_id=…, models={"reviewer": …, "remediator": …}, model=…)` before writing any code' in step
 
 
 def test_iterate_skill_should_run_the_control_round_after_the_freeze_and_before_remediation():
@@ -2081,7 +2081,7 @@ def test_iterate_skill_should_pass_the_shells_session_id_to_the_gate():
     step = _section(_text(), "### 2. Implement, with the up-front gate")
 
     # Act & assert
-    assert "session_id=…)` before writing any code" in step
+    assert 'control_round=…, session_id=…, models={"reviewer": …, "remediator": …}, model=…)` before writing any code' in step
     assert '`echo "$CLAUDE_CODE_SESSION_ID"`' in step
     assert "omit it when empty" in step
 
@@ -2094,9 +2094,10 @@ def test_iterate_skill_should_pass_the_session_id_on_a_resume():
     When:
         It is read.
     Then:
-        Unless the resume passed session_id, it should read the shell's
-        session id and record it through the gate, unconditionally and
-        without asking the user, an id already recorded being ignored.
+        Every resume should record its own model through the gate, adding
+        the shell's session id unless the resume passed session_id, so the
+        gate's fallback names this session's model, without asking the
+        user, an id already recorded being ignored.
     """
     # Arrange
     step = _section(_text(), "### 1. Start or resume")
@@ -2105,9 +2106,10 @@ def test_iterate_skill_should_pass_the_session_id_on_a_resume():
     sentence = _line(step, "On a fresh start")
 
     # Assert
-    assert "unless you passed `session_id`" in sentence
+    assert "On `--resume`, call `sdlc_iterate_gate(<N>, model=…)` with your own model" in sentence
+    assert "adding `session_id=…`" in sentence
     assert '`echo "$CLAUDE_CODE_SESSION_ID"`' in sentence
-    assert "`sdlc_iterate_gate(<N>, session_id=…)`" in sentence
+    assert "unless you passed it to `sdlc_iterate`" in sentence
     assert "no user approval" in sentence
     assert "already recorded is ignored" in sentence
 
@@ -2341,3 +2343,215 @@ def test_agents_md_should_list_the_ledgers_schema_5_budget_fields():
     assert "schema 5, `tokens_source`" in paragraph
     for field in ("`tokens_weighted`", "`tokens_raw`", "`rebuilds`", "`by_role`"):
         assert field in paragraph
+
+
+# ---------------------------------------------------------------------------
+# The reviewer and remediator models (#57)
+# ---------------------------------------------------------------------------
+
+
+def test_iterate_skill_should_offer_the_models_at_the_gate():
+    """Test the up-front gate offers both models and states the remediator's limit.
+
+    Given:
+        The iterate skill's up-front gate step.
+    When:
+        It is read.
+    Then:
+        It should offer `reviewer` and `remediator` with the Agent tool's
+        models and `inherit`, defaulting to the caps; have the agent state
+        its own model; say `remediator` is recorded, not enforced, since
+        remediation runs inline; and ask whether to proceed when it names
+        another model.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+    item = _line(step, "- the **models**")
+
+    # Act & assert
+    assert "`reviewer` and `remediator`, each `opus`, `sonnet`, `haiku`, `fable` or `inherit`" in item
+    assert "(default: `models` in `Iterate caps`)" in item
+    assert "State your own model" in item
+    assert "recorded, not enforced" in item
+    assert "will not take effect" in item
+
+
+def test_iterate_skill_should_pass_the_models_and_its_own_model_to_the_gate():
+    """Test the gate call records the models and the agent's own model.
+
+    Given:
+        The iterate skill's up-front gate step.
+    When:
+        Its gate call is read.
+    Then:
+        It should pass `models` with both keys and `model`, described as the
+        agent's own model that rounds record when no transcript names it.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+
+    # Act & assert
+    assert 'models={"reviewer": …, "remediator": …}, model=…)' in step
+    assert "`model` your own model, which the rounds record when no transcript names it" in step
+
+
+def test_iterate_skill_should_ask_after_the_gate_only_when_its_note_contradicts_the_plan():
+    """Test the gate's remediator note is answered by the plan unless it names another model.
+
+    Given:
+        The iterate skill's up-front gate step.
+    When:
+        The text after its gate call is read.
+    Then:
+        It should ask the user only when the gate's Note: names another
+        session model than the plan stated, recording a change through the
+        gate's models argument.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+
+    # Act
+    after = step.split("before writing any code", 1)[1]
+
+    # Assert
+    assert "If the gate's `Note:` names another session model than the plan stated, ask the user" in after
+    assert "`sdlc_iterate_gate(<N>, models=…)`" in after
+
+
+def test_iterate_skill_should_end_the_run_when_the_user_declines_after_the_gate():
+    """Test a no to the post-gate model question ends the run as ended-by-user.
+
+    Given:
+        The iterate skill's up-front gate step.
+    When:
+        The text after its gate call is read.
+    Then:
+        A no to the question the gate's Note: raises should send the agent
+        to step 9 with condition ended-by-user.
+    """
+    # Arrange
+    step = _section(_text(), "### 2. Implement, with the up-front gate")
+
+    # Act
+    after = step.split("before writing any code", 1)[1]
+
+    # Assert
+    assert 'on a no, go to step 9 and finish with `condition="ended-by-user"`' in after
+
+
+def test_iterate_skill_should_ask_at_a_resume_only_when_the_session_model_changed():
+    """Test a resume's remediator note is answered against the resumed state's session model.
+
+    Given:
+        The iterate skill's start-or-resume step.
+    When:
+        It is read.
+    Then:
+        It should ask the user about the gate's remediator note only when
+        the session model it names differs from the one the resume's Models:
+        line showed.
+    """
+    # Act
+    step = _section(_text(), "### 1. Start or resume")
+
+    # Assert
+    assert "If its `Note:` says the remediator will not take effect, ask the user only when" in step
+    assert "differs from the `session model` the resume's `Models:` line showed" in step
+
+
+def test_iterate_skill_should_record_a_models_change_at_a_resume():
+    """Test a resume records a model change through the gate.
+
+    Given:
+        The iterate skill's start-or-resume step and its directives.
+    When:
+        They are read.
+    Then:
+        The resume should name `models=` among the changes recorded with
+        sdlc_iterate_gate, and the caps directive should name `models` as the
+        gate's default.
+    """
+    # Arrange
+    text = _text()
+    step = _section(text, "### 1. Start or resume")
+    caps = _line(text, "- `Iterate caps: {…}`")
+
+    # Act & assert
+    assert "or the models (`models=`), record it with `sdlc_iterate_gate`" in step
+    assert "`models` the gate's default models (step 2)" in caps
+
+
+def test_iterate_skill_should_report_each_rounds_models_in_the_summary():
+    """Test the summary reads each round's models from the ledger.
+
+    Given:
+        The iterate skill's summary step.
+    When:
+        Its ledger bullet is read.
+    Then:
+        It should name each round's `models` and any note that a reviewer
+        ran on another model.
+    """
+    # Arrange
+    bullet = _line(_section(_text(), "### 10. Summary"), "- reads the ledger")
+
+    # Act & assert
+    assert "each round's `models`, with any note that a reviewer ran on another model" in bullet
+
+
+def test_agents_md_should_describe_the_models_cap():
+    """Test AGENTS.md's Caps describe the models setting and its limits.
+
+    Given:
+        AGENTS.md's `models` caps bullet and its merge semantics.
+    When:
+        They are read.
+    Then:
+        They should name the model choices, the refusal of unknown values,
+        the Reviewer model directive and Composition record, that the
+        remediator is recorded, not enforced, that a resume keeps the gate's
+        models, and that models merge one level down.
+    """
+    # Arrange
+    bullet = _agents_paragraph("- `models` —")
+    merge = _agents_paragraph("- **`iterate`:** key by key")
+
+    # Act & assert
+    assert "`opus`, `sonnet`, `haiku` or `fable`, or `inherit`" in bullet
+    assert "an unknown key or model name is refused" in bullet
+    assert "append a `Reviewer model: <m>` directive" in bullet
+    assert "`pr_state.parse_composition_models`" in bullet
+    assert "`remediator` is **recorded, not enforced**" in bullet
+    assert "a resume keeps them unless the user changes them" in bullet
+    assert "`iterate.models`" in merge
+    assert "one level down" in merge
+
+
+def test_agents_md_should_describe_the_ledgers_models_and_the_comparison():
+    """Test AGENTS.md's ledger sections describe the per-round models and compare_models.
+
+    Given:
+        AGENTS.md's **The ledger**, **Models per round** and **Comparing
+        models** paragraphs.
+    When:
+        They are read.
+    Then:
+        The ledger should name schema 6's round `models` and the top-level
+        `model_settings`; the round paragraph where each model comes from and
+        the transcript check; the comparison its metrics and `unrecorded`.
+    """
+    # Arrange
+    ledger = _agents_paragraph("**The ledger.**")
+    per_round = _agents_paragraph("**Models per round.**")
+    comparing = _agents_paragraph("**Comparing models.**")
+
+    # Act & assert
+    assert "schema 6: `reviewers` by role, `consolidator` and `remediator`" in ledger
+    assert "(`model_settings`:" in ledger
+    assert "`iterate.round_models`" in per_round
+    assert "Composition line" in per_round
+    assert "`message.model`" in per_round
+    assert "`ledger.compare_models(ledgers)`" in comparing
+    for metric in ("`latent`", "`strategy-right`", "`strategy-wrong`", "`execution-poor`", "tokens per round"):
+        assert metric in comparing, metric
+    assert "`unrecorded`" in comparing

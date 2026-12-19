@@ -672,12 +672,51 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
 
     # Assert
     data = json.loads(LEDGER.read_text())
-    assert data["schema"] == 5 and data["producer"].startswith("sdlc ")
+    assert data["schema"] == 6 and data["producer"].startswith("sdlc ")
     assert data["baseline"]["findings"] == ["B1"]
     assert data["baseline"]["reviewers_per_role"] == 2
     assert data["baseline"]["under_powered"] is False
     assert [r["head"] for r in data["rounds"]] == [_git(git_repo, "rev-parse", "HEAD")]
     assert data["resume"]["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_write_the_rounds_models_into_the_ledger(git_repo):
+    """Test the ledger a real round rebuilds carries its models and the gate's.
+
+    Given:
+        A run gated with the reviewer sonnet and the agent's model opus, and
+        a round-1 document in a real repository naming `general-purpose` on
+        sonnet.
+    When:
+        sdlc_iterate_round records it.
+    Then:
+        iterate-1.json should record round 1's reviewers sonnet, the
+        consolidator opus from the gate, no remediator, a note that with no
+        recorded session the reviewers were not checked, and the gate's
+        model settings.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], models={"reviewer": "sonnet"}, model="opus")
+    path = _write_attributed_round(git_repo, 1, ("B1", {"origin": "baseline"}))
+    document = git_repo / path
+    document.write_text(document.read_text().replace("`general-purpose`.", "`general-purpose` on sonnet (2 total)."))
+
+    # Act
+    await sdlc_iterate_round(40, path)
+
+    # Assert
+    data = json.loads(LEDGER.read_text())
+    assert data["model_settings"] == {"reviewer": "sonnet", "remediator": "inherit"}
+    assert data["rounds"][0]["models"] == {
+        "reviewers": {"general-purpose": "sonnet"},
+        "consolidator": "opus",
+        "remediator": None,
+        "source": "gate",
+        "notes": [
+            "reviewer models not checked against the transcripts: no Claude Code session is recorded for the run"
+        ],
+    }
 
 
 @pytest.mark.asyncio

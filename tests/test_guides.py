@@ -2,13 +2,17 @@
 
 import json
 import os
+import tempfile
+from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from sdlc.guides import (
     ITERATE_KEYS,
+    ITERATE_MODEL_KEYS,
+    MODEL_CHOICES,
     discover_guides,
     files_for_role,
     globs_for_role,
@@ -1615,8 +1619,8 @@ def test_load_package_default_should_ship_the_iterate_defaults():
         load_package_default is called.
     Then:
         It should carry the iterate section the issue specifies, plus
-        max-stage-attempts, churn-share, latent-release-from-round and
-        control-round, and validate against the iterate schema.
+        max-stage-attempts, churn-share, latent-release-from-round,
+        control-round and models, and validate against the iterate schema.
     """
     # Act
     section = load_package_default()["iterate"]
@@ -1634,6 +1638,7 @@ def test_load_package_default_should_ship_the_iterate_defaults():
         "max-stage-attempts": 3,
         "latent-release-from-round": 3,
         "control-round": False,
+        "models": {"reviewer": "inherit", "remediator": "inherit"},
         "budget": {"wall-clock": "2h", "tokens": None},
         "push": "never",
     }
@@ -1663,6 +1668,7 @@ def test_load_user_config_should_accept_an_iterate_section(tmp_path, mocker):
         "max-stage-attempts": 2,
         "latent-release-from-round": 2,
         "control-round": True,
+        "models": {"reviewer": "sonnet", "remediator": "opus"},
         "budget": {"wall-clock": "30m", "tokens": 100_000},
         "push": "each-round",
     }
@@ -1700,6 +1706,11 @@ def test_load_user_config_should_accept_an_iterate_section(tmp_path, mocker):
         ({"budget": {"time": "2h"}}, "'iterate.budget' has unknown keys"),
         ({"budget": {"wall-clock": "soon"}}, "iterate.budget.wall-clock"),
         ({"budget": {"tokens": 0}}, "'iterate.budget.tokens' must be a positive integer or null"),
+        ({"models": "sonnet"}, "'iterate.models' must be an object"),
+        ({"models": {"consolidator": "opus"}}, "'iterate.models' has unknown keys: \\['consolidator'\\]"),
+        ({"models": {"reviewer": "gpt-5"}}, "'iterate.models.reviewer' must be one of"),
+        ({"models": {"remediator": "claude-opus-5-5"}}, "'iterate.models.remediator' must be one of"),
+        ({"models": {"reviewer": None}}, "'iterate.models.reviewer' must be one of"),
     ],
 )
 def test_load_user_config_should_raise_on_a_malformed_iterate_section(
@@ -1855,6 +1866,63 @@ def test_merge_configs_should_merge_the_budget_one_level_down():
     assert default["iterate"]["budget"] == {"wall-clock": "2h", "tokens": None}
 
 
+def test_merge_configs_should_merge_the_models_one_level_down():
+    """Test setting one model keeps the other default.
+
+    Given:
+        The package default and a user config setting only
+        iterate.models.reviewer.
+    When:
+        merge_configs is called.
+    Then:
+        It should keep the default remediator beside the user's reviewer,
+        and leave the default config unmutated.
+    """
+    # Arrange
+    default = load_package_default()
+
+    # Act
+    merged = merge_configs(default, {"iterate": {"models": {"reviewer": "sonnet"}}})
+
+    # Assert
+    assert merged["iterate"]["models"] == {"reviewer": "sonnet", "remediator": "inherit"}
+    assert default["iterate"]["models"] == {"reviewer": "inherit", "remediator": "inherit"}
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    key=st.sampled_from(ITERATE_MODEL_KEYS),
+    value=st.sampled_from(MODEL_CHOICES) | st.text(max_size=12),
+)
+def test_load_user_config_should_accept_exactly_the_model_choices(mocker, key, value):
+    """Test the model names a config may give.
+
+    Given:
+        Any iterate.models key the config takes, and as its value either a
+        model choice or any short string.
+    When:
+        load_user_config is called on a config setting it.
+    Then:
+        It should load exactly when the value is one of MODEL_CHOICES, and
+        raise ValueError naming the key otherwise.
+    """
+    # Arrange
+    mocker.patch.dict(os.environ)
+    os.environ.pop("SDLC_CONFIG", None)
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / ".sdlc/config.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"iterate": {"models": {key: value}}}))
+
+        # Act & assert
+        if value in MODEL_CHOICES:
+            config, _ = load_user_config(Path(root))
+            assert config["iterate"]["models"] == {key: value}
+        else:
+            with pytest.raises(ValueError, match=f"'iterate.models.{key}' must be one of"):
+                load_user_config(Path(root))
+
+
 def test_merge_configs_should_merge_the_control_round_keys_key_by_key():
     """Test the control-round keys merge like the other iterate keys.
 
@@ -1887,6 +1955,10 @@ _ITERATE_USER_SECTIONS = st.fixed_dictionaries(
         "latent-release-from-round": st.integers(min_value=1, max_value=50),
         "control-round": st.booleans(),
         "push": st.sampled_from(["never", "each-round"]),
+        "models": st.fixed_dictionaries(
+            {},
+            optional={key: st.sampled_from(MODEL_CHOICES) for key in ITERATE_MODEL_KEYS},
+        ),
         "budget": st.fixed_dictionaries(
             {},
             optional={
@@ -1923,8 +1995,8 @@ def test_merge_configs_should_let_every_user_iterate_key_win(section):
 
     # Assert
     for key, value in default["iterate"].items():
-        if key == "budget":
-            assert merged["budget"] == dict(value, **section.get("budget", {}))
+        if key in ("budget", "models"):
+            assert merged[key] == dict(value, **section.get(key, {}))
         else:
             assert merged[key] == section.get(key, value)
     assert set(merged) == set(default["iterate"]) | set(section)
