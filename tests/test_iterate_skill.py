@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from sdlc import iterate, ledger
+from sdlc import iterate, ledger, server
+from server_helpers import LISTING_BUDGET
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "src/sdlc/skills"
@@ -42,6 +43,28 @@ def _section(text: str, heading: str) -> str:
 def _line(text: str, prefix: str) -> str:
     """Return the single line starting with ``prefix``; Markdown prose here is never hard-wrapped."""
     return next(line for line in text.splitlines() if line.startswith(prefix))
+
+
+_UNITS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def _number_word(n: int) -> str:
+    """Spell a number below one hundred as the README does (``twenty-eight``)."""
+    if n < 20:
+        return _UNITS[n]
+    tens, units = divmod(n, 10)
+    return _TENS[tens] + (f"-{_UNITS[units]}" if units else "")
+
+
+def _tool_list_line(text: str) -> str:
+    """Return the README line that counts the tools `sdlc.server` registers.
+
+    Counted from the server module's `_tool` decorators rather than the live
+    registry, which spikes extend in the same test session.
+    """
+    count = len(re.findall(r"^@_tool\(", Path(server.__file__).read_text(), re.MULTILINE))
+    return _line(text, f"You now have {_number_word(count)} tools available")
 
 
 def _waiver(name: str) -> tuple[str, str]:
@@ -2962,4 +2985,186 @@ def test_readme_should_list_the_lint_and_the_summary(tool):
 
     # Act & assert
     assert re.search(rf"^\| `{tool}` \|", text, re.MULTILINE)
-    assert f"`{tool}`" in _line(text, "You now have twenty-seven tools available")
+    assert f"`{tool}`" in _tool_list_line(text)
+
+
+# ---------------------------------------------------------------------------
+# The findings overview
+# ---------------------------------------------------------------------------
+
+
+def test_summary_step_should_link_the_overview():
+    """Test the iterate summary renders the overview and links it.
+
+    Given:
+        Step 10 of the iterate skill.
+    When:
+        Its overview bullet is read.
+    Then:
+        It should call `sdlc_review_overview`, give each `Overview:` path,
+        and note an `Overview not rendered:` reply without escalating.
+    """
+    # Arrange
+    summary = _section(_text(), "### 10. Summary")
+
+    # Act
+    line = _line(summary, "- links the overview:")
+
+    # Assert
+    assert "`sdlc_review_overview(pr_number=<PR>, review=<review #>)`" in line
+    assert "`Overview:`" in line
+    assert "`Overview not rendered:`" in line and "not escalated" in line
+
+
+def test_summary_step_should_print_the_overview_note_and_rounds_lines_outside_prose():
+    """Test the overview's `Note:` and `Rounds:` lines are printed outside the summary's prose.
+
+    Given:
+        Step 10's overview bullet.
+    When:
+        It is read.
+    Then:
+        It should print the `Overlay:` and `Note:` lines, the `Rounds:`
+        header and every `- ` line under it verbatim, outside `prose`.
+    """
+    # Arrange
+    summary = _section(_text(), "### 10. Summary")
+
+    # Act
+    line = _line(summary, "- links the overview:")
+
+    # Assert
+    assert "`Overlay:`" in line and "`Note:`" in line and "`Rounds:`" in line
+    assert "every `- ` line" in line
+    assert "verbatim" in line and "outside `prose`" in line
+
+
+def test_review_step_should_allow_rendering_the_overview_after_each_verdict():
+    """Test step 6 lets the agent render the overview after a round's verdict.
+
+    Given:
+        Step 6 of the iterate skill, whose verdict list later rounds act on.
+    When:
+        It is read.
+    Then:
+        It should say the agent MAY call `sdlc_review_overview` after a
+        verdict and give its `Overview:` path, noting an `Overview not
+        rendered:` reply without escalating.
+    """
+    # Arrange
+    step = _section(_text(), "### 6. Round 1: review and freeze")
+
+    # Act
+    line = _line(step, "After a verdict")
+
+    # Assert
+    assert "MAY" in line and "`sdlc_review_overview(pr_number=<PR>, review=<review #>)`" in line
+    assert "`Overview:`" in line
+    assert "`Overview not rendered:`" in line and "never escalated" in line
+
+
+def test_readme_should_list_the_overview_tool():
+    """Test the README's tool table and tool count include the overview.
+
+    Given:
+        The README.
+    When:
+        It is read.
+    Then:
+        Its tool table should carry `sdlc_review_overview` and its tool
+        list name it.
+    """
+    # Arrange
+    text = README.read_text()
+
+    # Act & assert
+    assert re.search(r"^\| `sdlc_review_overview` \|", text, re.MULTILINE)
+    assert "`sdlc_review_overview`" in _tool_list_line(text)
+
+
+def test_agents_should_state_the_listing_budget_the_server_test_enforces():
+    """Test AGENTS.md states the `tools/list` cap the server test enforces.
+
+    Given:
+        AGENTS.md and the listing budget the server test asserts against.
+    When:
+        The **Tool listing and refusals** paragraph's figure is read.
+    Then:
+        It should equal the budget.
+    """
+    # Arrange
+    paragraph = _line(AGENTS.read_text(), "The listing is part of every session's context")
+
+    # Act
+    stated = re.search(r"whole `tools/list` at most ([\d,]+) characters", paragraph)
+
+    # Assert
+    assert int(stated.group(1).replace(",", "")) == LISTING_BUDGET
+
+
+def test_agents_should_list_the_overview_tool():
+    """Test AGENTS.md's tool table lists the overview tool.
+
+    Given:
+        AGENTS.md.
+    When:
+        Its tool table is read.
+    Then:
+        It should carry a `sdlc_review_overview` row.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+
+    # Act & assert
+    assert re.search(r"^\| `sdlc_review_overview` \|", text, re.MULTILINE)
+
+
+def test_agents_should_describe_the_current_ledger_schema():
+    """Test AGENTS.md's ledger paragraph names the current schema, its fields and outcomes.
+
+    Given:
+        AGENTS.md.
+    When:
+        Its ledger paragraph is read.
+    Then:
+        It should name `ledger.SCHEMA_VERSION`, every field the overview draws
+        and every round outcome.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+
+    # Act
+    paragraph = _line(text, "**The ledger.**")
+
+    # Assert
+    assert f"schema {ledger.SCHEMA_VERSION}" in paragraph
+    for field in ("`title`", "`reference`", "`residue_of`", "`outcomes`", "`rejected_this_round`", "`tokens_spent`", "`composition`"):
+        assert field in paragraph, field
+    for outcome in ledger.ROUND_OUTCOMES:
+        assert f"`{outcome}`" in paragraph, outcome
+
+
+def test_agents_should_describe_the_findings_overview():
+    """Test AGENTS.md's overview paragraph states the derived chain, the unfinished round and the sanitizing.
+
+    Given:
+        AGENTS.md.
+    When:
+        Its findings-overview paragraph is read.
+    Then:
+        It should state the chain derived from the documents, the unfinished
+        round, the sanitizing, and that the causal graph draws no remediating
+        column.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+
+    # Act
+    paragraph = _line(text, "**The findings overview.**")
+
+    # Assert
+    assert "`overview.derive`" in paragraph and "`--verify` chain renders too" in paragraph
+    assert "unfinished round" in paragraph
+    assert "`overview.sanitize`" in paragraph and "`~`" in paragraph
+    sentence = next(part for part in paragraph.split(". ") if "remediating column appears on" in part)
+    assert "the causal graph shows only recorded rounds" in sentence

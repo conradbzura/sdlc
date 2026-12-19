@@ -4696,10 +4696,15 @@ def _review_documents(draw):
                     ]
                 )
             )
+            # The stated residue relation, a single-line field after the
+            # facets; it must survive the outline like them.
+            residue = draw(
+                st.sampled_from(["", "**Residue of:** A1\n", "**Residue of:** B2, A1, B2\n"])
+            )
             rendered.append(
                 f"### {finding_id} — Title {index}{marker} — aie (1/3)\n"
                 f"**Reference:** `src/mod.py:{index}`\n"
-                f"{basis}{escalated}{subsystem}{nature}{anchor}\n"
+                f"{basis}{escalated}{subsystem}{nature}{anchor}{residue}\n"
                 f"{evidence}"
                 f"**Issue:** {issue}\n\n"
                 f"**Remediation:**\n- [x] Fix it.\n"
@@ -4728,7 +4733,8 @@ def test_render_outline_should_preserve_every_finding_identity(
         Any review document over the shapes that have broken this parser —
         fenced bodies, nested fences, paragraphs opening with a bold span,
         blocking markers on any tier, an absent incidental tier, and present,
-        absent, reserved, off-taxonomy or malformed facet lines.
+        absent, reserved, off-taxonomy or malformed facet lines, and a
+        present or absent Residue line.
     When:
         The document is rendered as an outline and both are parsed.
     Then:
@@ -4762,6 +4768,7 @@ def test_render_outline_should_preserve_every_finding_identity(
                 f.nature,
                 f.anchor,
                 f.anchor_commit,
+                f.residue_of,
             )
             for f in parse_review_document(path, issue_number=1, iteration=1).findings
         ]
@@ -7207,3 +7214,145 @@ def test_render_outline_should_round_trip_the_facets(tmp_path):
         original.anchor,
         original.anchor_commit,
     )
+
+
+# ---------------------------------------------------------------------------
+# The stated residue relation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, ()),
+        ("", ()),
+        ("B1", ("B1",)),
+        ("`A4`, B1 and A4", ("A4", "B1")),
+        ("B1 (the closed one), I12", ("B1", "I12")),
+        ("none", ()),
+        ("AB1, B1x", ()),
+    ],
+)
+def test_parse_residue_of_should_return_the_ids_in_order_once_each(value, expected):
+    """Test a Residue value yields the finding ids it names.
+
+    Given:
+        A Residue value with no id, one id, repeated or backticked ids, a
+        parenthetical, or tokens that only contain an id.
+    When:
+        parse_residue_of is called.
+    Then:
+        It should return the whole-word ids in order, once each.
+    """
+    # Act & assert
+    assert pr_state.parse_residue_of(value) == expected
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    ids=st.lists(st.from_regex(r"[BAI][1-9][0-9]{0,2}", fullmatch=True), max_size=6),
+    separator=st.sampled_from([", ", " and ", "; ", " "]),
+)
+def test_parse_residue_of_should_round_trip_any_id_list(ids, separator):
+    """Test the ids a consolidator writes are the ids the parser reads.
+
+    Given:
+        Any list of finding ids, possibly repeated, joined by any separator.
+    When:
+        parse_residue_of is called on the joined text.
+    Then:
+        It should return the distinct ids in first-seen order.
+    """
+    # Act
+    parsed = pr_state.parse_residue_of(separator.join(ids))
+
+    # Assert
+    assert parsed == tuple(dict.fromkeys(ids))
+
+
+def test_parse_review_document_should_read_the_residue_line_apart_from_the_issue(tmp_path):
+    """Test a Residue line is a field, not part of the finding's text.
+
+    Given:
+        A finding with a Residue line after its facets.
+    When:
+        The document is parsed.
+    Then:
+        The finding should carry the ids, and its issue should not hold the
+        line.
+    """
+    # Act
+    result = _parse_one(tmp_path, _review_document(blocking=_faceted_finding("**Nature:** correctness", "**Residue of:** A1, B3")))
+
+    # Assert
+    (finding,) = result.findings
+    assert finding.residue_of == ("A1", "B3")
+    assert "Residue" not in finding.issue
+
+
+def test_parse_review_document_should_read_the_residue_line_before_a_bare_advisory_paragraph(tmp_path):
+    """Test a Residue line precedes an advisory's paragraph rather than ending it.
+
+    Given:
+        An advisory finding whose bare paragraph follows a Residue line.
+    When:
+        The document is parsed.
+    Then:
+        The finding should carry the residue and the paragraph as its issue.
+    """
+    # Arrange
+    advisory = (
+        "### A2 — Left behind — aie (1/3)\n"
+        "**Reference:** `src/sdlc/server.py:70`\n"
+        "**Residue of:** B1\n\n"
+        "The rename left a stale alias.\n\n"
+        "**Remediation:**\n- [x] Drop it.\n"
+    )
+
+    # Act
+    result = _parse_one(tmp_path, _review_document(advisory=advisory))
+
+    # Assert
+    (finding,) = result.findings
+    assert finding.residue_of == ("B1",)
+    assert finding.issue.strip() == "The rename left a stale alias."
+
+
+def test_render_finding_should_render_one_finding_as_the_findings_tool_does(tmp_path):
+    """Test the overview's body is the findings tool's rendering of the finding.
+
+    Given:
+        A parsed finding with a Residue line.
+    When:
+        render_finding is called.
+    Then:
+        It should equal that finding's block in the document's full
+        rendering, residue line included.
+    """
+    # Arrange
+    result = _parse_one(tmp_path, _review_document(blocking=_faceted_finding("**Residue of:** A1")))
+    (finding,) = result.findings
+
+    # Act
+    rendered = "\n".join(pr_state.render_finding(1, finding))
+
+    # Assert
+    assert "     Residue of: A1" in rendered
+    assert rendered in result.format()
+
+
+def test_format_should_render_no_residue_line_for_a_finding_without_one(tmp_path):
+    """Test the Residue line is rendered only when the finding states one.
+
+    Given:
+        A finding with no Residue line.
+    When:
+        It is rendered.
+    Then:
+        No Residue line should appear.
+    """
+    # Arrange
+    result = _parse_one(tmp_path, _review_document(blocking=_faceted_finding("**Nature:** correctness")))
+
+    # Act & assert
+    assert "Residue of" not in result.format()

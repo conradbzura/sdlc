@@ -4181,3 +4181,79 @@ def test_review_skills_composition_contract_should_admit_the_iterate_model():
 
     # Assert
     assert "but the stems and, in iterate mode, each stem's ` on <m>`" in finalize
+
+
+# ---------------------------------------------------------------------------
+# The stated residue relation
+# ---------------------------------------------------------------------------
+
+
+def test_review_skill_should_state_the_residue_line_only_on_a_re_review():
+    """Test the consolidator is told to record a residue, and only when re-reviewing.
+
+    Given:
+        The review skill assembled for a re-review and for a fresh round.
+    When:
+        Both are read.
+    Then:
+        The re-review assembly should tell the consolidator to write a
+        `**Residue of:** <id>[, <id>]` line where the template places it, only
+        on a new finding whose Issue cites an earlier remediation as the
+        cause, as a stated relation beside any Origin regression; the fresh
+        assembly should not carry the rule.
+    """
+    # Act
+    rereview = review_phase(None, rereview=True)
+    fresh = review_phase(None, rereview=False)
+
+    # Assert
+    rule = _line(rereview, "- **Record a residue**")
+    assert "`**Residue of:** <id>[, <id>]`" in rule and "template" in rule
+    assert "remediation" in rule and "not enough" in rule
+    assert "Origin regression" in rule
+    assert "`Remediates: <id>`" in rule and "not the loop residue" in rule
+    assert "**Record a residue**" not in fresh
+
+
+def test_review_skill_should_ask_for_the_seeded_id_a_remediation_defect_traces_to_only_on_a_re_review():
+    """Test the phase-2 message asks for the cause a residue line is written from.
+
+    Given:
+        The review skill assembled for a re-review and for a fresh round.
+    When:
+        Both are read.
+    Then:
+        The re-review's phase-2 bullet on a remediation-introduced defect
+        should ask for the seeded id it traces to (`residue of <id>`), and
+        the fresh assembly should not carry the bullet.
+    """
+    # Act
+    rereview = review_phase(None, rereview=True)
+    fresh = review_phase(None, rereview=False)
+
+    # Assert
+    bullet = _line(rereview, "> - A defect introduced by the remediation of a seeded finding")
+    assert "`residue of <id>`" in bullet and "`**Residue of:**`" in bullet
+    assert "residue of <id>" not in fresh
+
+
+def test_review_template_should_carry_an_optional_re_review_residue_line():
+    """Test the template a consolidator copies shows where the Residue line goes.
+
+    Given:
+        The bundled review template.
+    When:
+        Its finding block is read.
+    Then:
+        A `**Residue of:**` line should follow the Anchor line, marked
+        re-review only and to be omitted otherwise.
+    """
+    # Arrange
+    text = TEMPLATE.read_text()
+
+    # Act
+    line = _line(text, "**Residue of:**")
+
+    # Assert
+    assert "(re-review)" in line and "Omit the line otherwise" in line
+    assert text.index("**Anchor:**") < text.index("**Residue of:**") < text.index("**Issue:**")

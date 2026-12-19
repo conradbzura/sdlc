@@ -268,7 +268,11 @@ RATIONALE_BUDGET = 43_700
 # named and settled, step 10 printed the finish's Residue block, linted the
 # `never` hand-off's description, and the Escalation section excepted an
 # unrenderable summary — iterate-only text.
-ITERATE_SKILL_BUDGET = 28_800
+# 29,250 (measured 29,238) since step 10 links the findings overview; 29,300
+# (measured 29,298) since step 6 permits rendering it after each verdict and
+# step 10 prints its `Note:` lines; 29,400 (measured 29,392) since step 10
+# names every line of the overview's reply it prints.
+ITERATE_SKILL_BUDGET = 29_400
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for

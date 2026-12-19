@@ -57,6 +57,10 @@ def write_review_doc(tmp_path, directory, iteration, finding_id="B1", round=1):
 
 STATE = Path(".sdlc/iterate/issue-#40/state.json")
 
+# The most characters `tools/list` may take as compact JSON. AGENTS.md states
+# the same figure, and a test holds the two equal.
+LISTING_BUDGET = 24_250
+
 
 def load_state():
     return json.loads(STATE.read_text())

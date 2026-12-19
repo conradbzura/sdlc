@@ -675,7 +675,7 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
 
     # Assert
     data = json.loads(LEDGER.read_text())
-    assert data["schema"] == 7 and data["producer"].startswith("sdlc ")
+    assert data["schema"] == 8 and data["producer"].startswith("sdlc ")
     assert data["baseline"]["findings"] == ["B1"]
     assert data["baseline"]["reviewers_per_role"] == 2
     assert data["baseline"]["under_powered"] is False
@@ -838,14 +838,14 @@ async def test_sdlc_iterate_gate_should_keep_the_state_and_return_a_note_when_th
     """
     # Arrange
     await _frozen_after_round_1(git_repo, ("B1", {}))
-    real_dump = json.dump
+    real_dumps = json.dumps
 
-    def dump(data, handle, **kwargs):
-        if "baseline" in data:
+    def dumps(data, **kwargs):
+        if isinstance(data, dict) and "baseline" in data:
             raise TypeError("Object of type object is not JSON serializable")
-        real_dump(data, handle, **kwargs)
+        return real_dumps(data, **kwargs)
 
-    mocker.patch.object(json, "dump", dump)
+    mocker.patch.object(json, "dumps", dumps)
 
     # Act
     result = await sdlc_iterate_gate(40, push="each-round")

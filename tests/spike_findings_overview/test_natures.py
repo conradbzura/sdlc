@@ -647,3 +647,186 @@ def test_reconciled_should_keep_an_agreed_value_and_unassign_the_rest():
 
     # Assert
     assert agreed == {"1": "alpha", "2": pr_state.NATURE_UNASSIGNED, "3": pr_state.NATURE_UNASSIGNED}
+
+
+def test_grade_should_isolate_the_grader_from_user_configuration_when_asked(mocker, batch, tmp_path):
+    """Test an isolated grader runs with `--bare` and `--strict-mcp-config`.
+
+    Given:
+        subprocess.run replaced by a recorder.
+    When:
+        grade is called with `isolated=True`.
+    Then:
+        The command should carry both flags before the model, so no
+        user-level instructions, memory, hooks or MCP servers reach it.
+    """
+    # Arrange
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="{}", stderr="")
+
+    mocker.patch.object(subprocess, "run", run)
+
+    # Act
+    natures.grade(batch, 7, model="sonnet", cwd=tmp_path, isolated=True)
+
+    # Assert
+    assert calls == [["claude", "-p", "--bare", "--strict-mcp-config", "--model", "sonnet", "--tools", ""]]
+
+
+# ---------------------------------------------------------------------------
+# The cross-model re-measure
+# ---------------------------------------------------------------------------
+
+
+def test_assigned_should_return_only_the_natures_a_consolidator_wrote(tmp_path):
+    """Test the re-measure's first grader is the consolidators' own assignments.
+
+    Given:
+        A chain where B1 carries `**Nature:** correctness` in both rounds,
+        A1 none, and A2 `docs-drift`.
+    When:
+        assigned is called.
+    Then:
+        It should key B1 and A2 by chain and id with their natures, and
+        leave A1 out.
+    """
+    # Arrange
+    write_chain(
+        tmp_path,
+        40,
+        1,
+        [
+            document([finding("B1", nature="correctness"), finding("A1")]),
+            document([finding("B1", nature="correctness"), finding("A2", nature="docs-drift")]),
+        ],
+    )
+
+    # Act
+    found = natures.assigned(chains.discover(tmp_path))
+
+    # Assert
+    assert found == {"40.1.B1": "correctness", "40.1.A2": "docs-drift"}
+
+
+def test_displaced_matches_should_count_new_findings_sharing_a_closed_findings_nature(tmp_path):
+    """Test how often the displaced-problem check's nature test would match.
+
+    Given:
+        A round that closes B1 (`correctness`, `src/a.py:1`) and opens B2
+        (`correctness`, elsewhere), A2 (`style`) and A3 (no nature), and a
+        round 1 whose findings are never new.
+    When:
+        displaced_matches is called.
+    Then:
+        It should count two new findings with a nature, one match, on
+        `correctness`.
+    """
+    # Arrange
+    write_chain(
+        tmp_path,
+        40,
+        1,
+        [
+            document([finding("B1", reference="`src/a.py:1`", nature="correctness")]),
+            document(
+                [
+                    finding("B2", reference="`src/b.py:4`", nature="correctness"),
+                    finding("A2", reference="`src/c.py:1`", nature="style"),
+                    finding("A3", reference="`src/d.py:1`"),
+                ],
+                closed=["- `B1` — A problem (`src/a.py:1`) — closed: fixed"],
+            ),
+        ],
+    )
+
+    # Act
+    found = natures.displaced_matches(chains.discover(tmp_path))
+
+    # Assert
+    assert found == {"new": 2, "matched": 1, "rate": 0.5, "by_nature": {"correctness": 1}}
+
+
+def test_displaced_matches_should_not_count_a_none_nature_the_check_never_matches(tmp_path):
+    """Test a `none` nature is outside the check's test, so it is neither counted nor matched.
+
+    Given:
+        A round that closes B1 (`none`, `src/a.py:1`) and opens B2 (`none`,
+        at another reference).
+    When:
+        displaced_matches is called.
+    Then:
+        It should count no new finding and no match, as
+        `attribution.displaced_problem` never matches a `none` nature.
+    """
+    # Arrange
+    write_chain(
+        tmp_path,
+        40,
+        1,
+        [
+            document([finding("B1", reference="`src/a.py:1`", nature="none — no category fits")]),
+            document(
+                [finding("B2", reference="`src/b.py:4`", nature="none — no category fits")],
+                closed=["- `B1` — A problem (`src/a.py:1`) — closed: fixed"],
+            ),
+        ],
+    )
+
+    # Act
+    found = natures.displaced_matches(chains.discover(tmp_path))
+
+    # Assert
+    assert found == {"new": 0, "matched": 0, "rate": None, "by_nature": {}}
+
+
+def test_displaced_matches_should_not_match_a_new_finding_at_the_closed_findings_reference(tmp_path):
+    """Test a finding raised again at the same reference is not a displaced problem.
+
+    Given:
+        A round that closes B1 and opens B2 of the same nature at B1's
+        reference.
+    When:
+        displaced_matches is called.
+    Then:
+        It should count one new finding and no match.
+    """
+    # Arrange
+    write_chain(
+        tmp_path,
+        40,
+        1,
+        [
+            document([finding("B1", reference="`src/a.py:1`", nature="correctness")]),
+            document(
+                [finding("B2", reference="`src/a.py:1`", nature="correctness")],
+                closed=["- `B1` — A problem (`src/a.py:1`) — closed: fixed"],
+            ),
+        ],
+    )
+
+    # Act
+    found = natures.displaced_matches(chains.discover(tmp_path))
+
+    # Assert
+    assert found["new"] == 1 and found["matched"] == 0
+
+
+def test_displaced_matches_should_return_no_rate_for_an_empty_corpus():
+    """Test an empty corpus has no displaced-match rate.
+
+    Given:
+        No chains.
+    When:
+        displaced_matches is called.
+    Then:
+        It should count no new finding and return no rate.
+    """
+    # Act
+    found = natures.displaced_matches([])
+
+    # Assert
+    assert found["rate"] is None
+    assert found["new"] == 0
