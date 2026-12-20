@@ -780,7 +780,10 @@ def auto_accepted_table(chain: dict) -> str:
         '<table class="grid auto-accepted"><tr><th>After round</th><th>Kind</th><th>Id</th>'
         f"<th>Decision</th><th>Rationale</th></tr>{rows}</table>"
         '<p class="note">Decisions the loop made without the user in hands-off mode; the next '
-        "round's reviewers were asked to check each. <sup>A</sup> marks one on the timeline.</p>"
+        "round's reviewers were asked to check each, except those made in the finalize pass "
+        "(such as residue and autosquash-conflict), which no round follows and which are "
+        "only listed. "
+        "<sup>A</sup> marks one on the timeline.</p>"
     )
 
 
