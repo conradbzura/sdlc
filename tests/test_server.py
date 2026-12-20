@@ -5968,6 +5968,34 @@ async def test_list_tools_should_name_the_flat_layout_refusal_where_a_tool_raise
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "reply"),
+    [
+        ("sdlc_iterate_check", "`AUTO-ACCEPT (scope)`"),
+        ("sdlc_iterate_churn", "`AUTO-ACCEPT (churn)`"),
+        ("sdlc_iterate_round", "`AUTO-ACCEPT (scope)`"),
+        ("sdlc_iterate_round", "`auto-accept-unrecorded`"),
+        ("sdlc_iterate_revert", "`AUTO-ACCEPT (revert-conflict)`"),
+    ],
+)
+async def test_list_tools_should_name_each_hands_off_reply_a_tool_returns(name, reply):
+    """Test each iterate tool with a hands-off reply names it in its description.
+
+    Given:
+        The server's registered tools.
+    When:
+        The description of a tool that answers differently on a hands-off run is read.
+    Then:
+        It should name that hands-off reply.
+    """
+    # Act
+    tools = {t["name"]: t for t in await _listing()}
+
+    # Assert
+    assert reply in tools[name]["description"]
+
+
+@pytest.mark.asyncio
 async def test_list_tools_should_lead_every_description_with_its_purpose():
     """Test each description says what the tool is for, then when to call it.
 
