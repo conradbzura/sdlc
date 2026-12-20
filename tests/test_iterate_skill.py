@@ -2902,6 +2902,26 @@ def test_iterate_skill_should_lint_and_render_the_never_hand_offs_description():
     assert "`sdlc_iterate_summary(<N>, prose=…)`" in after and "no `{{condition}}`" in after
 
 
+def test_iterate_skill_should_list_the_auto_accepted_decisions_in_the_never_hand_offs_description():
+    """Test step 10's `never` hand-off has a hands-off run's description list its decisions.
+
+    Given:
+        The summary step's hand-off bullet.
+    When:
+        The text after the hand-off's `sdlc_pr <N>` is read.
+    Then:
+        It should name `{{auto_accepted}}` for a hands-off run's description.
+    """
+    # Arrange
+    handoff = _line(_section(_text(), "### 10. Summary"), "- names the PR and the head")
+
+    # Act
+    after = handoff[handoff.index("`sdlc_pr <N>`") :]
+
+    # Assert
+    assert "on a hands-off run its decisions as `{{auto_accepted}}`" in after
+
+
 def test_iterate_skill_should_print_the_summarys_counts_from_the_renderer():
     """Test step 10's counts are rendered by sdlc_iterate_summary, never typed, and no round is named by number.
 
