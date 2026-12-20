@@ -945,6 +945,50 @@ def test_apply_overrides_should_return_a_copy_of_the_caps_without_overrides(over
     assert result is not caps
 
 
+@settings(max_examples=100, deadline=None)
+@given(
+    overrides=st.fixed_dictionaries(
+        {},
+        optional={
+            key: (
+                st.floats(min_value=0, max_value=5, allow_nan=False)
+                if key == "regression-budget"
+                else st.floats(min_value=0.01, max_value=1, allow_nan=False)
+                if key == "churn-share"
+                else st.integers(min_value=1, max_value=500)
+            )
+            for key in guides.ITERATE_OVERRIDE_KEYS
+        },
+    )
+)
+def test_apply_overrides_should_let_each_override_win_and_keep_every_other_cap(overrides):
+    """Test any valid set of overrides merges over the caps without touching either input.
+
+    Given:
+        The package-default caps and any subset of the override keys with
+        valid values.
+    When:
+        apply_overrides is called.
+    Then:
+        Each overridden key should take its override and every other key
+        keep its cap, neither input should change, and the result should
+        share no nested object with the caps.
+    """
+    # Arrange
+    caps = _caps()
+    caps_before, overrides_before = _snapshot(caps), _snapshot(overrides)
+
+    # Act
+    result = iterate.apply_overrides(caps, overrides)
+
+    # Assert
+    assert set(result) == set(caps)
+    assert all(result[key] == overrides[key] for key in overrides)
+    assert all(result[key] == caps[key] for key in caps if key not in overrides)
+    assert (_snapshot(caps), _snapshot(overrides)) == (caps_before, overrides_before)
+    assert all(result[key] is not caps[key] for key in caps if isinstance(caps[key], (dict, list)))
+
+
 def test_new_state_should_apply_and_record_the_overrides_and_hands_off_mode():
     """Test the gate records hands-off mode and the overrides, and applies them.
 
