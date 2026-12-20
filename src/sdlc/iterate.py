@@ -145,12 +145,6 @@ RESIDUE_KINDS = ("id", "phrase", "path")
 # The subject prefixes git's autosquash reads (`strip_squash_prefixes`).
 SQUASH_PREFIXES = ("fixup! ", "amend! ", "squash! ")
 
-# The caps the run's state snapshots at the gate and refreshes at a resume.
-# `budget`, `push` and `models` are excluded from the refresh report: the run
-# enforces what the user approved at the gate, recorded under `budget`,
-# `push` and `models`, and only `sdlc_iterate_gate` changes those.
-_GATE_KEYS = ("budget", "push", "models")
-
 # Hands-off mode (`auto_accept`): the conflicts the agent may resolve itself,
 # each with the decisions it may record (`record_auto_accept`). A cap or the
 # frozen judge is not a kind, so neither can be recorded as resolved.
@@ -173,6 +167,12 @@ AUTO_ACCEPT_DECISIONS = MappingProxyType(
 FINALIZE_KINDS = ("residue", "autosquash-conflict")
 # The decisions that undo the change they decide, leaving nothing to review.
 UNDOING_DECISIONS = ("reverted", "dropped")
+
+# The caps the run's state snapshots at the gate and refreshes at a resume.
+# `budget`, `push` and `models` are excluded from the refresh report: the run
+# enforces what the user approved at the gate, recorded under `budget`,
+# `push` and `models`, and only `sdlc_iterate_gate` changes those.
+_GATE_KEYS = ("budget", "push", "models")
 
 # A model the agent names for its own session: a transcript's `message.model`
 # (`claude-opus-5-5`) or an alias (`opus`). Any id of `pr_state.MODEL_NAME`'s
