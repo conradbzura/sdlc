@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from sdlc import iterate, ledger, server
+from sdlc import guides, iterate, ledger, server
 from server_helpers import LISTING_BUDGET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +26,9 @@ README = ROOT / "README.md"
 
 # The stage skills whose approval rules the loop waives.
 WAIVING_SKILLS = ["implement", "implement-feedback", "test", "commit", "pr"]
+
+# The stops hands-off mode never resolves: the caps and the origin-based stops.
+HANDS_OFF_STOPS = ["`max-rounds`", "`budget`", "`stall-rounds`", "`max-attempts-per-finding`", "`max-stage-attempts`", "regression trip", "displaced-problem"]
 
 
 def _text() -> str:
@@ -1000,6 +1003,26 @@ def test_pr_skill_should_keep_the_pr_a_draft_in_iterate_mode():
     assert "Push only when the loop's push policy allows it" in section
 
 
+def test_pr_skill_should_list_auto_accepted_decisions_only_in_its_iterate_span():
+    """Test the pr skill renders a hands-off run's decisions only in iterate mode.
+
+    Given:
+        The pr skill's fenced Iterate mode section and the rest of the skill.
+    When:
+        Both are read.
+    Then:
+        The fenced span should name `{{auto_accepted}}` under `Hands-off: on`,
+        and the rest should not mention auto-accepted decisions.
+    """
+    # Arrange
+    fenced, rest = _waiver("pr")
+
+    # Act & assert
+    assert "{{auto_accepted}}" in fenced
+    assert "Hands-off: on" in fenced
+    assert "auto_accepted" not in rest
+
+
 def test_review_skill_should_fence_the_clean_tree_rule():
     """Test the review's iterate rules are fenced so ordinary reviews never see them.
 
@@ -1085,6 +1108,117 @@ def test_readme_should_describe_sdlc_iterate():
     # Act & assert
     assert re.search(r"^\| `sdlc_iterate` \|", text, re.MULTILINE)
     assert "--resume" in text
+
+
+def _caps_block() -> str:
+    text = AGENTS.read_text()
+    start = text.index("**Caps** — the")
+    end = text.index("\n\n**", start)
+    return text[start:end]
+
+
+def test_agents_md_should_describe_per_run_overrides_under_caps():
+    """Test AGENTS.md's caps list states how a run overrides a cap.
+
+    Given:
+        AGENTS.md's Caps block.
+    When:
+        Its Per-run overrides bullet is read.
+    Then:
+        It should name the `overrides=` argument, the key list and validator,
+        that an override does not trip the frozen judge, and the gate-only
+        keys it refuses.
+    """
+    # Arrange
+    block = _caps_block()
+
+    # Act
+    bullet = _line(block, "- **Per-run overrides**")
+
+    # Assert
+    for token in ("overrides=", "guides.ITERATE_OVERRIDE_KEYS", "guides.validate_overrides", "frozen judge", "`budget`", "`push`", "`models`", "`control-round`"):
+        assert token in bullet, token
+
+
+@pytest.mark.parametrize("key", guides.ITERATE_OVERRIDE_KEYS)
+def test_agents_md_should_document_every_overridable_cap(key):
+    """Test every cap a run may override is documented in the caps block.
+
+    Given:
+        An overridable cap key and AGENTS.md's Caps block.
+    When:
+        The block is read.
+    Then:
+        It should name the key.
+    """
+    # Arrange
+    block = _caps_block()
+
+    # Act & assert
+    assert f"`{key}`" in block
+
+
+@pytest.mark.parametrize("token", ["--auto-accept", "auto_accept=True", "`iterate.AUTO_ACCEPT_DECISIONS`", "`Hands-off: on`", "frozen judge", *HANDS_OFF_STOPS])
+def test_agents_md_should_describe_hands_off_mode(token):
+    """Test AGENTS.md's hands-off paragraph names its entry, its kinds and what stays a stop.
+
+    Given:
+        AGENTS.md's Hands-off mode paragraph.
+    When:
+        It is read.
+    Then:
+        It should contain the token.
+    """
+    # Arrange
+    paragraph = _line(AGENTS.read_text(), "**Hands-off mode.**")
+
+    # Act & assert
+    assert token in paragraph
+
+
+def test_agents_md_should_name_hands_off_mode_in_escalation_the_ledger_and_the_summary():
+    """Test AGENTS.md carries hands-off mode into escalation, the ledger and the summary.
+
+    Given:
+        AGENTS.md's escalation, ledger and summary-counts paragraphs.
+    When:
+        They are read.
+    Then:
+        Escalation should name hands-off mode, the ledger should record its
+        fields at schema 9, and the summary should render `{{auto_accepted}}`.
+    """
+    # Arrange
+    text = AGENTS.read_text()
+
+    # Act
+    escalation = _line(text, "**Escalation ends the run")
+    ledger_line = _line(text, "**The ledger.**")
+    summary = _line(text, "**The summary's counts.**")
+
+    # Assert
+    assert "**Hands-off mode**" in escalation
+    for token in ("schema 9", "`auto_accept`", "`overrides`", "`auto_accepted`"):
+        assert token in ledger_line, token
+    assert "{{auto_accepted}}" in summary
+
+
+def test_readme_should_describe_hands_off_mode_and_per_run_overrides():
+    """Test the README tells a user about hands-off mode and per-run overrides.
+
+    Given:
+        The README.
+    When:
+        It is read.
+    Then:
+        It should name `--auto-accept`, `overrides={`, hands-off mode and the
+        frozen judge.
+    """
+    # Arrange
+    text = README.read_text()
+
+    # Act & assert
+    for token in ("--auto-accept", "overrides={", "hands-off mode", "frozen judge"):
+        assert token in text, token
 
 
 def test_iterate_skill_should_escalate_when_step_2_returns_another_skill():
@@ -1491,6 +1625,25 @@ def test_iterate_skill_should_accept_the_new_tools_success_shapes(shape):
 
     # Act & assert
     assert shape in section
+
+
+def test_implement_feedback_skill_should_name_the_auto_accept_directive_only_in_its_iterate_span():
+    """Test the Auto-accept directive is named only where iterate mode reaches.
+
+    Given:
+        The implement-feedback skill's fenced Iterate mode section and the rest.
+    When:
+        Both are read.
+    Then:
+        The fenced span should name `Auto-accept: on`, and the rest should not
+        mention Auto-accept at all.
+    """
+    # Arrange
+    fenced, rest = _waiver("implement-feedback")
+
+    # Act & assert
+    assert "Auto-accept: on" in fenced
+    assert "Auto-accept" not in rest
 
 
 def test_iterate_skill_should_retry_a_refused_origin_request_once():
@@ -3168,3 +3321,191 @@ def test_agents_should_describe_the_findings_overview():
     assert "`overview.sanitize`" in paragraph and "`~`" in paragraph
     sentence = next(part for part in paragraph.split(". ") if "remediating column appears on" in part)
     assert "the causal graph shows only recorded rounds" in sentence
+
+
+# ---------------------------------------------------------------------------
+# Hands-off mode and per-run overrides
+# ---------------------------------------------------------------------------
+
+
+def _hands_off() -> str:
+    return _section(_text(), "## Hands-off mode")
+
+
+@pytest.mark.parametrize("kind", sorted(iterate.AUTO_ACCEPT_DECISIONS))
+def test_iterate_skill_should_name_each_auto_accept_kind_and_its_decisions(kind):
+    """Test the Hands-off section names every kind the record tool accepts.
+
+    Given:
+        An auto-accept kind and the iterate skill's Hands-off mode section.
+    When:
+        The section is read.
+    Then:
+        It should name the kind and each decision the kind allows.
+    """
+    # Arrange
+    section = _hands_off()
+
+    # Act & assert
+    assert f"`{kind}`" in section
+    for decision in iterate.AUTO_ACCEPT_DECISIONS[kind]:
+        assert f"`{decision}`" in section, decision
+
+
+def test_iterate_skill_should_record_each_hands_off_decision_before_acting():
+    """Test each hands-off decision is recorded through the record tool.
+
+    Given:
+        The iterate skill's Hands-off mode section.
+    When:
+        It is read.
+    Then:
+        It should name the auto-accept record call with its rationale, the
+        `Hands-off: on` state line and the unrecorded-churn escalation.
+    """
+    # Arrange
+    section = _hands_off()
+
+    # Act & assert
+    for token in ("sdlc_iterate_record(", 'event="auto-accept"', "rationale=", "`Hands-off: on`", "`auto-accept-unrecorded`"):
+        assert token in section, token
+
+
+@pytest.mark.parametrize("stop", HANDS_OFF_STOPS)
+def test_iterate_skill_should_keep_the_frozen_judge_and_each_cap_escalating_under_hands_off_mode(stop):
+    """Test hands-off mode never resolves the frozen judge or a cap.
+
+    Given:
+        A stop condition and the Hands-off section's frozen-judge paragraph.
+    When:
+        The paragraph is read.
+    Then:
+        It should name the stop and say it still escalates.
+    """
+    # Arrange
+    section = _hands_off()
+
+    # Act
+    paragraph = next(p for p in section.split("\n\n") if "frozen judge" in p)
+
+    # Assert
+    assert stop in paragraph
+    assert "still escalate" in paragraph
+
+
+def test_iterate_skill_should_hold_a_clean_finish_until_a_later_round_reviews_a_code_changing_decision():
+    """Test a code-changing decision must be reviewed before a clean finish.
+
+    Given:
+        The Hands-off section's paragraph naming the `Auto-accepted:` line.
+    When:
+        It is read.
+    Then:
+        It should require a later round before a `clean` finish.
+    """
+    # Arrange
+    section = _hands_off()
+
+    # Act
+    paragraph = next(p for p in section.split("\n\n") if "`Auto-accepted:`" in p)
+
+    # Assert
+    assert "later round" in paragraph
+    assert "`clean`" in paragraph
+
+
+def test_iterate_skill_should_take_overrides_and_auto_accept_at_the_gate():
+    """Test the arguments and the gate step carry overrides and hands-off mode.
+
+    Given:
+        The iterate skill's Arguments section and its step 2.
+    When:
+        Both are read.
+    Then:
+        Arguments should name the overrides and auto-accept directives, and
+        step 2 should pass `overrides=` and `auto_accept=True` on an explicit yes.
+    """
+    # Arrange
+    text = _text()
+
+    # Act
+    arguments = _section(text, "## Arguments")
+    step = _section(text, "### 2. Implement, with the up-front gate")
+
+    # Assert
+    assert "`Iterate overrides:`" in arguments
+    assert "`Auto-accept: requested`" in arguments
+    for token in ("overrides={…}", "auto_accept=True", "explicit"):
+        assert token in step, token
+
+
+def test_iterate_skill_should_list_the_auto_accepted_decisions_in_the_summary():
+    """Test the summary renders a hands-off run's decisions.
+
+    Given:
+        The iterate skill's step 10.
+    When:
+        It is read.
+    Then:
+        It should name the `{{auto_accepted}}` token.
+    """
+    # Arrange
+    section = _section(_text(), "### 10. Summary")
+
+    # Act & assert
+    assert "{{auto_accepted}}" in section
+
+
+def test_iterate_skill_should_not_resolve_an_escalate_or_stop_reply_under_hands_off_mode():
+    """Test hands-off mode leaves a tool-recorded escalation alone.
+
+    Given:
+        The Escalation section's hands-off line.
+    When:
+        It is read.
+    Then:
+        It should exempt `ESCALATE` and `stop:` replies from resolution.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act
+    line = _line(section, "Under **Hands-off mode**")
+
+    # Assert
+    assert "`ESCALATE`" in line
+    assert "`stop:`" in line
+
+
+def test_iterate_skill_should_accept_auto_accept_as_a_success_shape():
+    """Test an AUTO-ACCEPT reply is not mistaken for an escalation.
+
+    Given:
+        The Escalation section's list of success shapes.
+    When:
+        It is read.
+    Then:
+        It should list `AUTO-ACCEPT (<kind>)`.
+    """
+    # Arrange
+    section = _section(_text(), "## Escalation")
+
+    # Act & assert
+    assert "`AUTO-ACCEPT (<kind>)`" in section
+
+
+def test_review_skill_should_name_the_auto_accepted_directive():
+    """Test the review skill tells its reviewers to check auto-accepted decisions.
+
+    Given:
+        The review skill.
+    When:
+        It is read.
+    Then:
+        It should name the `Auto-accepted:` directive.
+    """
+    # Arrange
+    text = (SKILLS / "review.md").read_text()
+
+    # Act & assert
+    assert "`Auto-accepted:`" in text

@@ -20,7 +20,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from sdlc import ledger
+from sdlc import iterate, ledger
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -425,7 +425,7 @@ def test_build_should_stamp_the_file_and_every_round(built):
 
     # Assert
     assert stamps == [(ledger.SCHEMA_VERSION, ledger.producer())] * 3
-    assert ledger.SCHEMA_VERSION == 8
+    assert ledger.SCHEMA_VERSION == 9
 
 
 def test_build_should_record_the_baseline_and_flag_an_under_powered_one(built):
@@ -1019,7 +1019,7 @@ def test_update_recorded_should_create_a_stamped_ledger_or_replace_the_section(t
     replaced = json.loads(path.read_text())
 
     # Assert
-    assert created["schema"] == 8 and created["producer"] == ledger.producer()
+    assert created["schema"] == 9 and created["producer"] == ledger.producer()
     assert created["recorded"] == _recorded()
     assert replaced["rounds"] == ["kept"] and replaced["recorded"] == ledger.empty_recorded()
 
@@ -1514,6 +1514,88 @@ def test_build_should_record_no_model_settings_for_a_state_without_them(built):
     """
     # Act & assert
     assert built["model_settings"] is None
+
+
+# ---------------------------------------------------------------------------
+# Schema 9: hands-off mode and overrides
+# ---------------------------------------------------------------------------
+
+
+def _auto_decision(kind: str, id: str, decision: str, review: int | None, rationale: str = "Needed.") -> dict:
+    return {"kind": kind, "id": id, "decision": decision, "rationale": rationale, "round": 1, "review": review,
+            "at": "2026-01-01T12:30:00Z"}
+
+
+def test_build_should_record_the_gates_hands_off_mode_and_overrides(tmp_path):
+    """Test the ledger records the gate's hands-off mode and per-run overrides (schema 9).
+
+    Given:
+        A state approved in hands-off mode with a max-remediation-lines
+        override.
+    When:
+        The ledger is built.
+    Then:
+        auto_accept should be True and overrides should equal the state's,
+        as a copy that does not alias the state.
+    """
+    # Arrange
+    state = _state(_write_rounds(tmp_path))
+    state["auto_accept"] = True
+    state["overrides"] = {"max-remediation-lines": 400}
+
+    # Act
+    built = ledger.build(state, issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="state.json")
+
+    # Assert
+    assert built["auto_accept"] is True
+    assert built["overrides"] == {"max-remediation-lines": 400}
+    built["overrides"]["max-rounds"] = 9
+    assert state["overrides"] == {"max-remediation-lines": 400}
+
+
+def test_build_should_record_no_hands_off_mode_overrides_or_decisions_for_a_state_without_them(built):
+    """Test a run gated without hands-off mode records none of its fields' values.
+
+    Given:
+        A state with no auto_accept, overrides or auto_accepted keys.
+    When:
+        The ledger is built.
+    Then:
+        auto_accept should be False, overrides empty and auto_accepted
+        empty.
+    """
+    # Act & assert
+    assert built["auto_accept"] is False
+    assert built["overrides"] == {}
+    assert built["auto_accepted"] == []
+
+
+def test_build_should_record_only_the_decisions_made_on_its_review(tmp_path):
+    """Test a review's ledger records only its own hands-off decisions.
+
+    Given:
+        Decisions made on review 1, on review 2, and before any round
+        (naming no review).
+    When:
+        Review 1's ledger is built.
+    Then:
+        It should hold the review-1 decision and the one naming no review,
+        in the order made, as copies that do not alias the state.
+    """
+    # Arrange
+    state = _state(_write_rounds(tmp_path))
+    first = _auto_decision("scope", "abc1234", "accepted", 1)
+    second = _auto_decision("confirm", "A2", "confirmed", 2)
+    third = _auto_decision("unexpected-skill", "implement", "resolved", None)
+    state["auto_accepted"] = [first, second, third]
+
+    # Act
+    built = ledger.build(state, issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="state.json")
+
+    # Assert
+    assert built["auto_accepted"] == [first, third]
+    built["auto_accepted"][0]["decision"] = "reverted"
+    assert state["auto_accepted"][0]["decision"] == "accepted"
 
 
 def _round_entry(
@@ -2102,6 +2184,7 @@ def test_summary_counts_should_derive_every_token_from_the_ledger_and_state(buil
             "- round 1: 0 regression(s), 0 revert(s), 0 latent; remediations 0 strategy-right, 0 strategy-wrong, 0 execution-poor\n"
             "- round 2: 1 regression(s), 1 revert(s), 1 latent; remediations 1 strategy-right, 0 strategy-wrong, 1 execution-poor"
         ),
+        "auto_accepted": "none",
     }
     assert list(counts) == list(ledger.SUMMARY_TOKENS)
 
@@ -2200,7 +2283,90 @@ def test_summary_counts_should_name_the_ending_else_the_escalation_else_the_stat
     # Assert
     assert (counts["condition"], counts["detail"]) == expected
     assert counts["per_round"] == "none"
-    assert all(counts[t] == 0 for t in ledger.SUMMARY_TOKENS if t not in ("condition", "detail", "per_round"))
+    assert counts["auto_accepted"] == "none"
+    assert all(
+        counts[t] == 0
+        for t in ledger.SUMMARY_TOKENS
+        if t not in ("condition", "detail", "per_round", "auto_accepted")
+    )
+
+
+def _auto_summary(tmp_path: Path) -> tuple[dict, dict]:
+    """A hands-off run's state with two decisions whose rationales name ids and paths, and its review-1 ledger."""
+    paths = _write_rounds(tmp_path)
+    built = ledger.build(
+        _state(paths), issue_number=40, review=1, repo=tmp_path, recorded=_recorded(), state_path="state.json"
+    )
+    state = _summary_state(
+        paths,
+        issue=40,
+        auto_accept=True,
+        auto_accepted=[
+            {"kind": "scope", "id": "abc1234", "decision": "accepted",
+             "rationale": "The fix for B2 needs the caller's new argument.", "round": 2, "review": 1,
+             "at": "2026-01-01T13:30:00Z"},
+            {"kind": "confirm", "id": "A2", "decision": "declined",
+             "rationale": "Notes at .sdlc/reviews/issue-#40/review-1/round-2.md show the name is current.",
+             "round": 2, "review": 2, "at": "2026-01-01T14:30:00Z"},
+        ],
+    )
+    return state, built
+
+
+def test_summary_counts_should_list_each_auto_accepted_decision_without_its_id(tmp_path):
+    """Test the auto_accepted token lists each decision with ids and artifact paths scrubbed.
+
+    Given:
+        A hands-off run with a scope decision whose rationale names B2 and
+        a confirm decision whose rationale names a round document's path.
+    When:
+        summary_counts is called.
+    Then:
+        auto_accepted should hold one "- <kind>, <decision>: " line per
+        decision, with no finding id, commit id or artifact path left, and
+        the rest of each rationale kept.
+    """
+    # Arrange
+    state, built = _auto_summary(tmp_path)
+
+    # Act
+    counts = ledger.summary_counts(state, [built])
+
+    # Assert
+    lines = counts["auto_accepted"].splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("- scope, accepted: ")
+    assert lines[1].startswith("- confirm, declined: ")
+    for line in lines:
+        assert "abc1234" not in line and ".sdlc/" not in line and "review-1/" not in line
+        assert not re.search(r"\bB2\b", line) and not re.search(r"\bA2\b", line)
+    assert "needs the caller's new argument" in lines[0]
+    assert "show the name is current" in lines[1]
+
+
+def test_summary_counts_should_render_decisions_a_pr_body_lint_passes(tmp_path):
+    """Test the default summary's auto-accepted block passes the PR-body lint.
+
+    Given:
+        A hands-off run whose decisions' rationales name a finding id and
+        an artifact path.
+    When:
+        The default summary prose is rendered from summary_counts.
+    Then:
+        The body should hold the Auto-accepted block and residue_in_text
+        should find no id or path in it, though it finds one in the raw
+        rationale.
+    """
+    # Arrange
+    state, built = _auto_summary(tmp_path)
+
+    # Act
+    body = ledger.render_summary(ledger.DEFAULT_SUMMARY_PROSE, ledger.summary_counts(state, [built]))
+
+    # Assert
+    assert iterate.residue_in_text(body, state, kinds=("id", "path")) == []
+    assert "Auto-accepted:\n- scope, accepted: " in body
+    assert iterate.residue_in_text(state["auto_accepted"][1]["rationale"], state, kinds=("id", "path")) != []
 
 
 def test_round_lines_should_give_each_counted_rounds_attribution_noise_and_models():

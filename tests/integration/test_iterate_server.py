@@ -675,7 +675,7 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
 
     # Assert
     data = json.loads(LEDGER.read_text())
-    assert data["schema"] == 8 and data["producer"].startswith("sdlc ")
+    assert data["schema"] == 9 and data["producer"].startswith("sdlc ")
     assert data["baseline"]["findings"] == ["B1"]
     assert data["baseline"]["reviewers_per_role"] == 2
     assert data["baseline"]["under_powered"] is False
@@ -2674,3 +2674,1071 @@ async def test_sdlc_iterate_record_should_refuse_a_clean_finish_when_a_round_doc
     assert result.startswith("Event not recorded: the residue lint could not run")
     assert document.name in result
     assert not load_state().get("ended")
+
+
+# ---------------------------------------------------------------------------
+# Hands-off mode and per-run overrides (#76)
+# ---------------------------------------------------------------------------
+
+
+async def _hands_off(**gate):
+    """Amend the run's gate to hands-off mode."""
+    return await sdlc_iterate_gate(40, auto_accept=True, **gate)
+
+
+def _out_of_scope(root, finding="B1"):
+    """Commit a remediation touching only a file outside the approved set; return its sha."""
+    (root / "docs").mkdir(exist_ok=True)
+    (root / "docs/notes.md").write_text("Notes.\n")
+    _git(root, "add", "docs/notes.md")
+    _git(root, "commit", "-m", f"fixup! Initial\n\nRemediates: {finding}")
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _long_remediation(root, lines=300):
+    """Commit a remediation adding ``lines`` lines with run's signature unchanged; return its sha."""
+    (root / "src/app.py").write_text("def run():\n    return 1\n" + "".join(f"X{i} = {i}\n" for i in range(lines)))
+    _git(root, "commit", "-am", "fixup! Initial\n\nRemediates: B1")
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _commit_frozen_config(root):
+    """Commit an edit of the frozen user config, outside the approved set; return its sha."""
+    (root / ".sdlc/config.json").write_text('{"guide-map": {}}\n')
+    _git(root, "commit", "-am", "fixup! x")
+    return _git(root, "rev-parse", "HEAD")
+
+
+async def _hands_off_awaiting_confirmation(root):
+    """Run a hands-off B1 to a round 2 that awaits its confirmation; return that round's reply."""
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+    await sdlc_iterate_round(40, write_round(root, round=1))
+    await sdlc_iterate_freeze(40)
+    return await sdlc_iterate_round(40, write_round(root, round=2, blocking=False))
+
+
+async def _iterate_verify_round_registered():
+    """Dispatch, register and consolidate PR 45's next iterate re-review; return all three replies."""
+    dispatch = await sdlc_review(pr_number=45, verify=1, iterate=True)
+    token = re.search(r"^Round token: (\w+)$", dispatch, re.M).group(1)
+    roles = re.search(r"^Roles: (.+)$", dispatch, re.M).group(1).split(", ")
+    registered = await sdlc_review_register(token, [{"role": role, "reviewer": f"{role}-1"} for role in roles])
+    return dispatch, registered, await sdlc_review_consolidate(token)
+
+
+async def _churn_flagged(root):
+    """A hands-off run whose staged patch for A1 reverses B1's remediation, flagged; return that sha."""
+    await _frozen_after_round_1(root, ("B1", {}), ("A1", {"basis": "rule — \"x\" (`g`)"}))
+    await _hands_off()
+    sha = _remediate(root, "def run():\n    return 2\n")
+    (root / "src/app.py").write_text("def run():\n    return 1\n")
+    _git(root, "add", "src/app.py")
+    return sha, await sdlc_iterate_churn(40, "A1")
+
+
+async def _revert_conflicted(root):
+    """A hands-off run whose planned revert of B1's remediation conflicted; return its sha."""
+    sha = await _planned_revert(root)
+    await _hands_off()
+    (root / "src/app.py").write_text("def run():\n    return 100\n")
+    _git(root, "commit", "-am", "feat: later")
+    await sdlc_iterate_revert(40)
+    return sha
+
+
+def _resolve_revert_by_hand(root, sha):
+    """Commit the hand-resolved revert of ``sha`` with its trailers."""
+    (root / "src/app.py").write_text("def run():\n    return 1\n")
+    _git(
+        root,
+        "commit",
+        "-am",
+        "fixup! Initial",
+        "-m",
+        f"This reverts commit {sha}.",
+        "-m",
+        "Reverts: B1 — regression B2 (revert-on-regression)",
+    )
+
+
+async def _hands_off_residue_hit(root):
+    """A hands-off run finalized clean, then a commit whose message is a residue hit; return its short sha."""
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+    await sdlc_iterate_round(40, write_round(root, round=1, blocking=False))
+    await sdlc_iterate_record(40, event="finalize", base=_git(root, "rev-parse", "HEAD"))
+    (root / "src/app.py").write_text("def run():\n    return 2\n")
+    _git(root, "commit", "-am", "fix: Return two as fixed per review")
+    return _git(root, "rev-parse", "--short=7", "HEAD")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_write_the_hands_off_gate_and_its_decisions_into_the_ledger(git_repo):
+    """Test the ledger records hands-off mode, the overrides and each decision.
+
+    Given:
+        A hands-off run gated with a max-remediation-lines override and a
+        round 1 holding a gating B1.
+    When:
+        A no-remediation decision is recorded for B1.
+    Then:
+        The ledger should be schema 9 and carry auto_accept, the overrides
+        and the decision.
+    """
+    # Arrange
+    await sdlc_iterate_gate(
+        40, approved_files=["src/**"], auto_accept=True, overrides={"max-remediation-lines": 400}
+    )
+    await sdlc_iterate_round(40, _write_attributed_round(git_repo, 1, ("B1", {})))
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="no-remediation", id="B1", decision="applied", rationale="Return two"
+    )
+
+    # Assert
+    data = json.loads(LEDGER.read_text())
+    assert result.startswith("recorded")
+    assert data["schema"] == 9
+    assert data["auto_accept"] is True
+    assert data["overrides"] == {"max-remediation-lines": 400}
+    assert data["auto_accepted"][0]["kind"] == "no-remediation"
+    assert data["auto_accepted"][0]["id"] == "B1"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_check_should_pass_a_300_line_remediation_under_an_override(git_repo):
+    """Test a per-run override raises the diff limit for that run.
+
+    Given:
+        A frozen run gated with max-remediation-lines overridden to 400, and
+        a remediation adding 300 lines.
+    When:
+        sdlc_iterate_check is called.
+    Then:
+        It should answer PASS and leave the run running.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], overrides={"max-remediation-lines": 400})
+    await sdlc_iterate_freeze(40)
+    _long_remediation(git_repo)
+
+    # Act
+    result = await sdlc_iterate_check(40)
+
+    # Assert
+    assert result.startswith("PASS")
+    assert load_state()["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_check_should_escalate_the_same_remediation_without_the_override(git_repo):
+    """Test the 300-line remediation trips the default diff limit.
+
+    Given:
+        A frozen run gated with no override, and a remediation adding 300
+        lines.
+    When:
+        sdlc_iterate_check is called.
+    Then:
+        It should escalate on the scope check's diff limit of 200.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_freeze(40)
+    _long_remediation(git_repo)
+
+    # Act
+    result = await sdlc_iterate_check(40)
+
+    # Assert
+    assert result.startswith("ESCALATE (scope)")
+    assert "diff-limit" in result
+    assert "300 changed lines exceed max-remediation-lines (200)" in result
+    assert load_state()["status"] == "escalated"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_check_should_hand_a_hands_off_run_a_diff_limit_trip_to_decide(git_repo):
+    """Test a hands-off run is handed a scope-only trip rather than escalated.
+
+    Given:
+        A frozen hands-off run with no override, and a remediation adding
+        300 lines.
+    When:
+        sdlc_iterate_check is called.
+    Then:
+        It should answer AUTO-ACCEPT (scope) naming the record call, leave
+        the run running and unescalated, and leave the commit unchecked.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+    await sdlc_iterate_freeze(40)
+    sha = _long_remediation(git_repo)
+
+    # Act
+    result = await sdlc_iterate_check(40)
+
+    # Assert
+    state = load_state()
+    assert result.startswith(f"AUTO-ACCEPT (scope): {sha[:12]} trips only the scope check")
+    assert "diff-limit" in result
+    assert f'kind="scope", id="{sha[:12]}"' in result
+    assert state["status"] == "running"
+    assert state["escalation"] is None
+    assert sha not in state["checked"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_accept_a_scope_trip_and_mark_it_checked(git_repo):
+    """Test an accepted scope trip is recorded and its commit marked checked.
+
+    Given:
+        A frozen hands-off run and a remediation touching a file outside the
+        approved set.
+    When:
+        A scope decision of accepted is recorded for the commit.
+    Then:
+        It should answer recorded, mark the commit checked, and record the
+        decision, leaving the run running.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    sha = _out_of_scope(git_repo)
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="scope", id=sha[:12], decision="accepted", rationale="the notes document the fix"
+    )
+
+    # Assert
+    state = load_state()
+    assert result.startswith("recorded")
+    assert sha in state["checked"]
+    entry = state["auto_accepted"][-1]
+    assert (entry["kind"], entry["id"], entry["decision"]) == ("scope", sha[:12], "accepted")
+    assert state["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_revert_a_scope_trip_decided_reverted(git_repo):
+    """Test a scope trip decided reverted is reverted as a fixup of the same target.
+
+    Given:
+        A frozen hands-off run and a remediation touching a file outside the
+        approved set.
+    When:
+        A scope decision of reverted is recorded for the commit.
+    Then:
+        It should revert the commit with a fixup subject naming it, remove
+        the file, and mark both the commit and its revert checked.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    sha = _out_of_scope(git_repo)
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="scope", id=sha[:12], decision="reverted", rationale="not needed"
+    )
+
+    # Assert
+    state = load_state()
+    head = _git(git_repo, "rev-parse", "HEAD")
+    message = _git(git_repo, "log", "-1", "--format=%B")
+    assert result.startswith(f"recorded Reverted {sha[:7]} → ")
+    assert "try the next remediation" in result
+    assert not (git_repo / "docs/notes.md").exists()
+    assert f"This reverts commit {sha}." in message
+    assert message.splitlines()[0] == "fixup! Initial"
+    assert sha in state["checked"]
+    assert head in state["checked"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["config", "clean"])
+async def test_sdlc_iterate_record_should_refuse_a_scope_decision_on_a_commit_the_judge_trips(git_repo, case):
+    """Test a scope decision is refused for a commit that is not a scope-only trip.
+
+    Given:
+        A frozen hands-off run and either a commit editing the frozen config
+        (judge and scope trip) or an in-scope remediation (nothing trips).
+    When:
+        A scope decision of accepted is recorded for HEAD.
+    Then:
+        It should answer "Event not recorded:" saying the commit does not
+        trip only the scope check, telling the judge's case to escalate,
+        and record nothing, leaving git untouched.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    if case == "config":
+        sha = _commit_frozen_config(git_repo)
+    else:
+        sha = _remediate(git_repo, "def run():\n    return 2\n")
+    status = _git(git_repo, "status", "--porcelain")
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="scope", id=sha, decision="accepted", rationale="r"
+    )
+
+    # Assert
+    assert result.startswith(f"Event not recorded: {sha} does not trip only the scope check")
+    assert ("(the frozen judge trips: escalate it)" in result) is (case == "config")
+    assert load_state()["auto_accepted"] == []
+    assert _git(git_repo, "rev-parse", "HEAD") == sha
+    assert _git(git_repo, "status", "--porcelain") == status
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_scope_decision_on_a_checked_commit(git_repo):
+    """Test a scope trip is decided only once.
+
+    Given:
+        A frozen hands-off run whose out-of-scope remediation was accepted.
+    When:
+        The same scope decision is recorded again.
+    Then:
+        It should say the commit is already checked and keep one decision.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    sha = _out_of_scope(git_repo)
+    await sdlc_iterate_record(
+        40, event="auto-accept", kind="scope", id=sha[:12], decision="accepted", rationale="r"
+    )
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="scope", id=sha[:12], decision="accepted", rationale="r"
+    )
+
+    # Assert
+    assert "is already checked; there is no scope trip to decide." in result
+    assert len(load_state()["auto_accepted"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_scope_decision_before_the_freeze(git_repo):
+    """Test a scope decision needs the round-1 manifest.
+
+    Given:
+        A hands-off run gated but not frozen, and an out-of-scope commit.
+    When:
+        A scope decision of accepted is recorded.
+    Then:
+        It should refuse as not-frozen and record nothing.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+    sha = _out_of_scope(git_repo)
+
+    # Act
+    with pytest.raises(Refusal) as refused:
+        await sdlc_iterate_record(
+            40, event="auto-accept", kind="scope", id=sha[:12], decision="accepted", rationale="r"
+        )
+
+    # Assert
+    assert refused.value.code == "not-frozen"
+    assert load_state()["auto_accepted"] == []
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_hold_the_round_on_an_undecided_scope_trip_when_hands_off(git_repo):
+    """Test the round tool hands an unchecked scope-only trip back to be decided.
+
+    Given:
+        A frozen hands-off run, an unchecked out-of-scope remediation, and a
+        written round 2.
+    When:
+        sdlc_iterate_round is called.
+    Then:
+        It should answer AUTO-ACCEPT (scope) and say to call the round again,
+        record no round, keep the run running and leave the commit unchecked.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    sha = _out_of_scope(git_repo)
+    path = _write_attributed_round(git_repo, 2, ("B1", {}))
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    state = load_state()
+    assert result.startswith(f"AUTO-ACCEPT (scope): {sha[:12]}")
+    assert "Then call sdlc_iterate_round again." in result
+    assert len(state["rounds"]) == 1
+    assert state["status"] == "running"
+    assert sha not in state["checked"]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_fold_the_round_in_once_the_scope_trip_is_decided(git_repo):
+    """Test the round is recorded once its scope trip has a decision.
+
+    Given:
+        A hands-off run whose round 2 was held on an out-of-scope commit,
+        then that commit accepted.
+    When:
+        sdlc_iterate_round is called again.
+    Then:
+        It should fold round 2 in with a continue verdict.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    sha = _out_of_scope(git_repo)
+    path = _write_attributed_round(git_repo, 2, ("B1", {}))
+    await sdlc_iterate_round(40, path)
+    await sdlc_iterate_record(
+        40, event="auto-accept", kind="scope", id=sha[:12], decision="accepted", rationale="r"
+    )
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    assert result.splitlines()[0].startswith("continue — next:")
+    assert len(load_state()["rounds"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_check_should_still_escalate_a_frozen_judge_commit_when_hands_off(git_repo):
+    """Test hands-off mode never resolves a frozen-judge trip.
+
+    Given:
+        A frozen hands-off run and a remediation adding a noqa suppression.
+    When:
+        sdlc_iterate_check is called on it.
+    Then:
+        It should escalate frozen-judge naming suppression-added, resumable
+        at the check of that commit.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    sha = _remediate(git_repo, "def run():\n    return 1  # noqa\n")
+
+    # Act
+    result = await sdlc_iterate_check(40, sha)
+
+    # Assert
+    state = load_state()
+    assert result.startswith("ESCALATE (frozen-judge)")
+    assert "suppression-added" in result
+    assert state["status"] == "escalated"
+    assert state["escalation"]["resume_step"] == f"remediation-check {sha}"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_check_should_still_escalate_judge_and_scope_together_when_hands_off(git_repo):
+    """Test a commit tripping both the judge and the scope check still escalates.
+
+    Given:
+        A frozen hands-off run and a commit editing the frozen config.
+    When:
+        sdlc_iterate_check is called on it.
+    Then:
+        It should escalate frozen-judge+scope and not offer an auto-accept.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    sha = _commit_frozen_config(git_repo)
+
+    # Act
+    result = await sdlc_iterate_check(40, sha)
+
+    # Assert
+    assert result.startswith("ESCALATE (frozen-judge+scope)")
+    assert "AUTO-ACCEPT" not in result
+    assert load_state()["status"] == "escalated"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_still_escalate_an_unchecked_frozen_judge_commit_when_hands_off(git_repo):
+    """Test the round's sweep still escalates a judge trip on a hands-off run.
+
+    Given:
+        A frozen hands-off run, an unchecked commit editing the frozen
+        config, and a written round 2.
+    When:
+        sdlc_iterate_round is called.
+    Then:
+        It should escalate frozen-judge+scope, resumable at that commit's
+        check, and record no round.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    sha = _commit_frozen_config(git_repo)
+    path = write_round(git_repo, round=2)
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    state = load_state()
+    assert result.startswith("ESCALATE (frozen-judge+scope)")
+    assert state["status"] == "escalated"
+    assert state["escalation"]["resume_step"] == f"remediation-check {sha}"
+    assert len(state["rounds"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_churn_should_answer_auto_accept_for_a_reversing_patch_when_hands_off(git_repo):
+    """Test a hands-off run is handed churn to decide rather than escalated.
+
+    Given:
+        A frozen hands-off run, a remediation of B1, and a staged patch for
+        A1 undoing it.
+    When:
+        sdlc_iterate_churn is called for A1.
+    Then:
+        It should answer AUTO-ACCEPT (churn) naming the record call, keep
+        the run running, and flag A1 unadmitted.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}), ("A1", {"basis": "rule — \"x\" (`g`)"}))
+    await _hands_off()
+    sha = _remediate(git_repo, "def run():\n    return 2\n")
+    (git_repo / "src/app.py").write_text("def run():\n    return 1\n")
+    _git(git_repo, "add", "src/app.py")
+
+    # Act
+    result = await sdlc_iterate_churn(40, "A1")
+
+    # Assert
+    state = load_state()
+    assert result.startswith(f"AUTO-ACCEPT (churn): the staged patch for A1 reverses {sha[:7]}")
+    assert 'kind="churn", id="A1"' in result
+    assert state["status"] == "running"
+    assert state["escalation"] is None
+    assert [(c["finding"], c["admitted"], c["commit"]) for c in state["churn"]] == [("A1", False, sha)]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_escalate_churn_left_undecided_when_hands_off(git_repo):
+    """Test a round recorded over undecided churn escalates.
+
+    Given:
+        A hands-off run whose churn on A1 was flagged with no decision
+        recorded, the staged patch discarded, and a written round 2.
+    When:
+        sdlc_iterate_round is called.
+    Then:
+        It should escalate auto-accept-unrecorded naming A1, resumable at
+        remediation, and record no round.
+    """
+    # Arrange
+    await _churn_flagged(git_repo)
+    _git(git_repo, "reset", "--hard")
+    path = _write_attributed_round(git_repo, 2, ("B1", {}), ("A1", {"basis": "rule — \"x\" (`g`)"}))
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    state = load_state()
+    assert result.startswith("ESCALATE (auto-accept-unrecorded): churn was flagged on A1")
+    assert state["escalation"]["reason"] == "auto-accept-unrecorded"
+    assert state["escalation"]["resume_step"] == "remediate"
+    assert len(state["rounds"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["accepted", "dropped"])
+async def test_sdlc_iterate_round_should_proceed_once_the_churn_is_decided(git_repo, decision):
+    """Test a decided churn lets the next round be recorded.
+
+    Given:
+        A hands-off run whose churn on A1 was flagged, then decided accepted
+        (the patch committed) or dropped (the patch discarded), and a
+        written round 2.
+    When:
+        sdlc_iterate_round is called.
+    Then:
+        The decision should be recorded and the round folded in without an
+        escalation.
+    """
+    # Arrange
+    await _churn_flagged(git_repo)
+    recorded = await sdlc_iterate_record(
+        40, event="auto-accept", kind="churn", id="A1", decision=decision, rationale="r"
+    )
+    if decision == "accepted":
+        _git(git_repo, "commit", "-m", "fixup! Initial\n\nRemediates: A1")
+    else:
+        _git(git_repo, "reset", "--hard")
+    path = _write_attributed_round(git_repo, 2, ("B1", {}), ("A1", {"basis": "rule — \"x\" (`g`)"}))
+
+    # Act
+    result = await sdlc_iterate_round(40, path)
+
+    # Assert
+    assert recorded.startswith("recorded")
+    assert not result.splitlines()[0].startswith("ESCALATE")
+    assert len(load_state()["rounds"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_revert_should_hand_a_conflict_to_a_hands_off_run_to_resolve(git_repo):
+    """Test a conflicting revert on a hands-off run is aborted and handed back, not escalated.
+
+    Given:
+        A hands-off run with a planned revert of B1's remediation, then a
+        later commit rewriting the same line.
+    When:
+        sdlc_iterate_revert is called.
+    Then:
+        It should answer AUTO-ACCEPT (revert-conflict) naming the record
+        call, keep the run running with the revert still planned, and leave
+        HEAD and the tree as they were.
+    """
+    # Arrange
+    sha = await _planned_revert(git_repo)
+    await _hands_off()
+    (git_repo / "src/app.py").write_text("def run():\n    return 100\n")
+    _git(git_repo, "commit", "-am", "feat: later")
+    head = _git(git_repo, "rev-parse", "HEAD")
+
+    # Act
+    result = await sdlc_iterate_revert(40)
+
+    # Assert
+    state = load_state()
+    assert result.startswith(f"AUTO-ACCEPT (revert-conflict): reverting {sha[:7]} conflicted and was aborted")
+    assert f'kind="revert-conflict", id="{sha[:7]}"' in result
+    assert state["status"] == "running"
+    assert [p["commit"] for p in state["pending_reverts"]] == [sha[:7]]
+    assert _git(git_repo, "rev-parse", "HEAD") == head
+    assert _git(git_repo, "status", "--porcelain", "--", "src") == ""
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_record_a_hand_resolved_revert(git_repo):
+    """Test a hand-resolved revert is recorded as the planned revert.
+
+    Given:
+        A hands-off run whose planned revert conflicted, then resolved by
+        hand and checked.
+    When:
+        A revert-conflict decision of resolved is recorded, then
+        sdlc_iterate_revert is called.
+    Then:
+        The revert should be recorded at HEAD, nothing left planned, the
+        decision recorded, and nothing left to revert.
+    """
+    # Arrange
+    sha = await _revert_conflicted(git_repo)
+    _resolve_revert_by_hand(git_repo, sha)
+    head = _git(git_repo, "rev-parse", "HEAD")
+    check = await sdlc_iterate_check(40, "HEAD")
+    assert check.startswith("PASS")
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="revert-conflict", id=sha[:7], decision="resolved", rationale="kept the later return"
+    )
+    again = await sdlc_iterate_revert(40)
+
+    # Assert
+    state = load_state()
+    assert result.startswith("recorded")
+    assert [r["commit"] for r in state["reverts"]] == [sha]
+    assert state["reverts"][0]["revert_commit"] == head
+    assert state["pending_reverts"] == []
+    assert state["auto_accepted"][-1]["kind"] == "revert-conflict"
+    assert again == "Nothing to revert."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["unchecked", "not-a-revert", "unplanned"])
+async def test_sdlc_iterate_record_should_refuse_a_revert_conflict_decision_it_cannot_verify(git_repo, case):
+    """Test a revert-conflict decision is refused unless HEAD is the checked revert of a planned commit.
+
+    Given:
+        A hands-off run whose planned revert conflicted, then either the
+        resolution committed but not checked, an unrelated commit checked,
+        or a decision naming no planned revert.
+    When:
+        The revert-conflict decision is recorded.
+    Then:
+        It should answer "Event not recorded:" naming why, keep the revert
+        planned and record no decision.
+    """
+    # Arrange
+    sha = await _revert_conflicted(git_repo)
+    decision_id = sha[:7]
+    if case == "unchecked":
+        _resolve_revert_by_hand(git_repo, sha)
+        fragment = 'check the resolved revert first: sdlc_iterate_check(40, "HEAD")'
+    elif case == "not-a-revert":
+        (git_repo / "src/app.py").write_text("def run():\n    return 1\n")
+        _git(git_repo, "commit", "-am", "feat: other")
+        await sdlc_iterate_check(40, "HEAD")
+        fragment = f"HEAD is not the revert of {sha[:7]}"
+    else:
+        decision_id = "deadbee"
+        fragment = "deadbee names no planned revert."
+    pending = load_state()["pending_reverts"]
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="revert-conflict", id=decision_id, decision="resolved", rationale="r"
+    )
+
+    # Assert
+    state = load_state()
+    assert result.startswith("Event not recorded:")
+    assert fragment in result
+    assert state["pending_reverts"] == pending
+    assert state["auto_accepted"] == []
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_record_a_resolved_autosquash_conflict(git_repo):
+    """Test a resolved autosquash conflict naming a commit is recorded.
+
+    Given:
+        A frozen hands-off run.
+    When:
+        An autosquash-conflict decision of resolved is recorded for HEAD.
+    Then:
+        It should answer recorded and record the decision.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+
+    # Act
+    result = await sdlc_iterate_record(
+        40,
+        event="auto-accept",
+        kind="autosquash-conflict",
+        id=_git(git_repo, "rev-parse", "HEAD"),
+        decision="resolved",
+        rationale="kept both hunks",
+    )
+
+    # Assert
+    assert result.startswith("recorded")
+    assert load_state()["auto_accepted"][-1]["kind"] == "autosquash-conflict"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_an_autosquash_conflict_naming_no_commit(git_repo):
+    """Test an autosquash-conflict decision must name a commit.
+
+    Given:
+        A frozen hands-off run.
+    When:
+        An autosquash-conflict decision is recorded for an id naming no
+        commit.
+    Then:
+        It should answer "Event not recorded:" and record nothing.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="autosquash-conflict", id="no-such-commit", decision="resolved", rationale="r"
+    )
+
+    # Assert
+    assert result.startswith("Event not recorded:")
+    assert load_state()["auto_accepted"] == []
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_tell_a_hands_off_run_to_answer_the_confirmation_itself(git_repo):
+    """Test a hands-off confirm verdict sends the agent to answer the confirmation itself.
+
+    Given:
+        A hands-off run whose gated B1 vanished in round 2.
+    When:
+        Round 2 is recorded.
+    Then:
+        Its verdict should be confirm with the hands-off step 8 and name B1.
+    """
+    # Act
+    result = await _hands_off_awaiting_confirmation(git_repo)
+
+    # Assert
+    assert result.splitlines()[0].startswith(
+        "confirm — next: step 8 (hands-off): answer each Confirm: line yourself"
+    )
+    assert "Confirm: `B1` — re-tiered (removal)" in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_continue_after_a_hands_off_confirmation(git_repo):
+    """Test a hands-off confirmation always continues to a round that checks it.
+
+    Given:
+        A hands-off run awaiting confirmation of B1, with a confirmed
+        decision recorded for it.
+    When:
+        The confirm event confirms B1.
+    Then:
+        It should answer continue, keep the run running and leave nothing
+        to confirm.
+    """
+    # Arrange
+    await _hands_off_awaiting_confirmation(git_repo)
+    await sdlc_iterate_record(
+        40, event="auto-accept", kind="confirm", id="B1", decision="confirmed", rationale="pinned by test_run"
+    )
+
+    # Act
+    result = await sdlc_iterate_record(40, event="confirm", confirmed=["B1"])
+
+    # Assert
+    state = load_state()
+    assert result.startswith("continue")
+    assert state["status"] == "running"
+    assert state["to_confirm"] == []
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_clean_finish_while_a_decision_awaits_a_round(git_repo):
+    """Test a hands-off decision no round has reviewed blocks a clean finish.
+
+    Given:
+        A hands-off run that answered its own confirmation of B1 and was
+        finalized at HEAD, with no round since.
+    When:
+        A clean finish is recorded.
+    Then:
+        It should refuse naming the confirm decision and leave the run
+        unended.
+    """
+    # Arrange
+    await _hands_off_awaiting_confirmation(git_repo)
+    await sdlc_iterate_record(
+        40, event="auto-accept", kind="confirm", id="B1", decision="confirmed", rationale="r"
+    )
+    await sdlc_iterate_record(40, event="confirm", confirmed=["B1"])
+    await sdlc_iterate_record(40, event="finalize", base=_git(git_repo, "rev-parse", "HEAD"))
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result.startswith(
+        "Event not recorded: The run cannot finish clean while a hands-off decision awaits "
+        "a review round: confirm `B1` (confirmed)"
+    )
+    assert load_state()["ended"] is None
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_finish_clean_once_a_round_reviewed_the_decisions(git_repo):
+    """Test a hands-off run finishes clean once a round follows its decisions.
+
+    Given:
+        A hands-off run that answered its own confirmation of B1, then a
+        clean round 3, finalized at HEAD.
+    When:
+        A clean finish is recorded.
+    Then:
+        It should answer finished and end the run clean.
+    """
+    # Arrange
+    await _hands_off_awaiting_confirmation(git_repo)
+    await sdlc_iterate_record(
+        40, event="auto-accept", kind="confirm", id="B1", decision="confirmed", rationale="r"
+    )
+    await sdlc_iterate_record(40, event="confirm", confirmed=["B1"])
+    verdict = await sdlc_iterate_round(40, write_round(git_repo, round=3, blocking=False))
+    assert verdict.splitlines()[0].startswith("clean")
+    await sdlc_iterate_record(40, event="finalize", base=_git(git_repo, "rev-parse", "HEAD"))
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result.startswith("finished")
+    assert load_state()["ended"]["condition"] == "clean"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_finish_clean_over_an_accepted_residue_hit(git_repo):
+    """Test an accepted residue hit no longer refuses a clean finish and is listed.
+
+    Given:
+        A hands-off run finalized clean, a commit whose message says it was
+        fixed per review, and that hit accepted.
+    When:
+        A clean finish is recorded.
+    Then:
+        It should finish clean and list the hit as accepted under hands-off
+        mode.
+    """
+    # Arrange
+    sha7 = await _hands_off_residue_hit(git_repo)
+    recorded = await sdlc_iterate_record(
+        40,
+        event="auto-accept",
+        kind="residue",
+        id=f"commit {sha7}",
+        decision="accepted",
+        rationale="the phrase is the user's own",
+    )
+    assert recorded.startswith("recorded")
+
+    # Act
+    result = await sdlc_iterate_record(40, event="finish", condition="clean")
+
+    # Assert
+    assert result.startswith("finished\nResidue: 1 hit(s) accepted under hands-off mode:")
+    assert f"commit {sha7}: phrase `fixed per` — fix: Return two as fixed per review" in result.splitlines()
+    assert load_state()["ended"]["condition"] == "clean"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_residue_decision_for_a_location_with_no_hit(git_repo):
+    """Test a residue decision must name a current hit's location.
+
+    Given:
+        A hands-off run finalized clean, then a commit carrying a residue hit.
+    When:
+        A residue decision is recorded for a location with no hit.
+    Then:
+        It should answer that the location is not a current hit.
+    """
+    # Arrange
+    await _hands_off_residue_hit(git_repo)
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", kind="residue", id="src/app.py:9", decision="accepted", rationale="r"
+    )
+
+    # Assert
+    assert result == "Event not recorded: src/app.py:9 is not the location of a current residue hit."
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_register_should_seed_the_hands_off_decisions_into_an_iterate_rereview(git_repo, mocker):
+    """Test the next iterate re-review is seeded with the decisions made since the last round.
+
+    Given:
+        A frozen hands-off run with a no-remediation decision for B1.
+    When:
+        The next iterate re-review is dispatched, registered and
+        consolidated.
+    Then:
+        The register and consolidate returns should each carry an
+        Auto-accepted line naming the decision; the dispatch should not.
+    """
+    # Arrange
+    _fake_gh(mocker)
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    await sdlc_iterate_record(
+        40, event="auto-accept", kind="no-remediation", id="B1", decision="applied", rationale="Return two from run"
+    )
+
+    # Act
+    dispatch, registered, consolidated = await _iterate_verify_round_registered()
+
+    # Assert
+    pattern = r"^Auto-accepted \(decisions the loop made without the user.*$"
+    for reply in (registered, consolidated):
+        line = re.search(pattern, reply, re.M)
+        assert line
+        assert "`no-remediation` B1 applied — Return two from run" in line.group(0)
+    assert not re.search(pattern, dispatch, re.M)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_review_consolidate_should_not_seed_a_finalize_pass_decision(git_repo, mocker):
+    """Test a finalize-pass decision is not seeded into a review round.
+
+    Given:
+        A frozen hands-off run with only an autosquash-conflict decision.
+    When:
+        The next iterate re-review is dispatched, registered and
+        consolidated.
+    Then:
+        Neither the register nor the consolidate return should carry an
+        Auto-accepted line.
+    """
+    # Arrange
+    _fake_gh(mocker)
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    await sdlc_iterate_record(
+        40,
+        event="auto-accept",
+        kind="autosquash-conflict",
+        id=_git(git_repo, "rev-parse", "HEAD"),
+        decision="resolved",
+        rationale="r",
+    )
+
+    # Act
+    _, registered, consolidated = await _iterate_verify_round_registered()
+
+    # Assert
+    assert not re.search(r"^Auto-accepted", registered, re.M)
+    assert not re.search(r"^Auto-accepted", consolidated, re.M)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_direct_a_hands_off_remediator_to_write_its_own_remediation(git_repo, mocker):
+    """Test the remediator of a hands-off run is told to write its own remediation.
+
+    Given:
+        A frozen hands-off run with B1 open.
+    When:
+        sdlc_implement is called for the PR with iterate=True.
+    Then:
+        It should return the feedback skill with an Auto-accept: on
+        directive naming the no-remediation and no-alternative kinds.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    await _hands_off()
+    _fake_gh(mocker)
+
+    # Act
+    result = await sdlc_implement(45, iterate=True)
+
+    # Assert
+    assert "# Implement Feedback Skill" in result
+    assert re.search(r"^Auto-accept: on — the run is hands-off", result, re.M)
+    assert 'kind="no-remediation"|"no-alternative"' in result
+
+
+@pytest.mark.asyncio
+async def test_sdlc_implement_should_carry_no_auto_accept_directive_on_an_attended_run(git_repo, mocker):
+    """Test an attended run's remediator gets no auto-accept directive.
+
+    Given:
+        A frozen run that is not hands-off, with B1 open.
+    When:
+        sdlc_implement is called for the PR with iterate=True.
+    Then:
+        It should carry no Auto-accept: line.
+    """
+    # Arrange
+    await _frozen_after_round_1(git_repo, ("B1", {}))
+    _fake_gh(mocker)
+
+    # Act
+    result = await sdlc_implement(45, iterate=True)
+
+    # Assert
+    assert "# Implement Feedback Skill" in result
+    assert not re.search(r"^Auto-accept:", result, re.M)
