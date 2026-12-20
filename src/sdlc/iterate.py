@@ -2363,14 +2363,18 @@ def record_auto_accept(
 def auto_accepted_since_last_round(state: dict, *, finalize: bool = False) -> list[dict]:
     """Return the hands-off decisions made since the last counted round.
 
-    The `FINALIZE_KINDS` are left out unless ``finalize``: no round follows
-    them, so they are not seeded.
+    The finalize pass's decisions are left out unless ``finalize``: no round
+    follows them, so they are not seeded. Those are the `FINALIZE_KINDS`, and
+    an ``unexpected-skill`` decided after a ``clean`` verdict, since the only
+    stages called after one are the finalize pass's regroup and PR update.
     """
     current = loop_round(state)
+    after_clean = bool(state["rounds"]) and state["rounds"][-1]["verdict"]["verdict"] == "clean"
+    finalize_kinds = (*FINALIZE_KINDS, "unexpected-skill") if after_clean else FINALIZE_KINDS
     return [
         e
         for e in state.get("auto_accepted", [])
-        if e["round"] == current and (finalize or e["kind"] not in FINALIZE_KINDS)
+        if e["round"] == current and (finalize or e["kind"] not in finalize_kinds)
     ]
 
 
