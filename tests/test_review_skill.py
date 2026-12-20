@@ -3422,6 +3422,33 @@ def test_review_phase_should_name_the_reviewer_model_where_an_iterate_re_review_
     assert "`model`" not in plain_spawn
 
 
+def test_review_phase_should_relay_auto_accepted_decisions_in_an_iterate_phase_2_message():
+    """Test the phase-2 message carries register's Auto-accepted: line only in iterate mode.
+
+    Given:
+        The register phase of a re-review, assembled with and without
+        iterate mode.
+    When:
+        The phase-2 message template is read.
+    Then:
+        The iterate assembly should relay the Auto-accepted: line to the
+        reviewer for checking, and the ordinary one should not mention it.
+    """
+    # Arrange
+    iterate = review_phase("register", rereview=True, iterate=True)
+    plain = review_phase("register", rereview=True, iterate=False)
+    start = "The phase-2 message to each reviewer:"
+
+    # Act
+    iterate_message = iterate.split(start, 1)[1].split("Open your reply with a disposition block", 1)[0]
+    plain_message = plain.split(start, 1)[1].split("Open your reply with a disposition block", 1)[0]
+
+    # Assert
+    assert "`sdlc_review_register` returned an `Auto-accepted:` line, verbatim" in iterate_message
+    assert "raise one you judge wrong as a new finding naming it" in iterate_message
+    assert "Auto-accepted" not in plain_message
+
+
 def test_review_phase_should_have_finalize_seal_the_round_with_its_token():
     """Test phase 3 tells the writer to seal the round.
 
