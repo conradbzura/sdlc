@@ -630,8 +630,7 @@ async def sdlc_implement(
     for the latest review, an int for that review, or a GitHub PR URL whose
     comments become a new local review. `target` bases a fresh branch
     on another. `iterate` is for `sdlc_iterate` only. Refused as
-    `review-selector` (an unloadable review), `unsealed-round` or
-    `flat-layout`.
+    `review-selector`, `unsealed-round` or `flat-layout`.
     """
     try:
         repo = pr_state.resolve_repo()
@@ -1514,8 +1513,7 @@ async def sdlc_review_findings(document: str, ids: list[str]) -> str:
     """Return the full text of findings from a review document.
 
     Call before acting on a finding known only from an outline or an
-    enumeration (a disposition, a remediation, a phase-2 message); it is
-    required. `document`: the `Review document:` or `Seeded document:` path;
+    enumeration; it is required. `document`: the `Review document:` or `Seeded document:` path;
     `ids` such as `["B1", "A7"]`, batched. A batch past 50,000 characters is
     cut, its `Not rendered (return limit):` line naming the call for the
     rest. Empty `ids` returns the enumeration: an id / severity / reference /
@@ -2105,10 +2103,10 @@ async def sdlc_iterate_gate(
     `session_id`: what `echo "$CLAUDE_CODE_SESSION_ID"` prints; `model`: yours,
     an alias or a transcript model id (`opus`, `claude-opus-5-5`); `models`:
     `{"reviewer", "remediator"}` → opus, sonnet, haiku, fable or inherit, a key
-    left out keeping the config's on the first call and the run's recorded value
-    at a resume; `remediator` is recorded, not enforced. An
-    unknown key or name is refused as `Gate not recorded`. `auto_accept`
-    only on the user's explicit yes; `overrides`: iterate caps for this run.
+    left out keeping its current value; `remediator` is recorded, not
+    enforced. An unknown key or name is refused as `Gate not recorded`.
+    `auto_accept` only on the user's explicit yes; `overrides`: iterate caps
+    for this run.
     """
     path = iterate_state.state_path(issue_number)
     session = _session(session_id)
@@ -2268,7 +2266,8 @@ async def sdlc_iterate_check(issue_number: int, commit: str = "HEAD") -> str:
     """Check one remediation commit against the frozen judge and approved scope.
 
     Only from the iterate skill, after every remediation commit. Returns
-    `PASS`, or records and returns an escalation.
+    `PASS`, or records and returns an escalation; hands-off, a scope-only
+    trip returns `AUTO-ACCEPT (scope)`.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -2359,10 +2358,11 @@ async def sdlc_iterate_round(
     Only from the iterate skill, after every review round, with its document
     path; `tokens_used` only if reported (else counted from transcripts);
     `control=True` for the control round.
-    The verdict names the next step. Each of the round's models notes (a
-    reviewer on another model than its Composition line names, a role with no
-    model there, transcripts unavailable) is a `Note:`. Refused as `not-a-round-document`,
-    `not-frozen`, `unsealed-round` or `not-a-control-round`.
+    The verdict names the next step; model notes are `Note:` lines.
+    Hands-off, `AUTO-ACCEPT (scope)` holds the round and undecided churn
+    escalates (`auto-accept-unrecorded`).
+    Refused as `not-a-round-document`, `not-frozen`, `unsealed-round` or
+    `not-a-control-round`.
     """
     path = iterate_state.state_path(issue_number)
     iteration = pr_state.iteration_of(review_document)
@@ -2996,7 +2996,8 @@ async def sdlc_iterate_churn(issue_number: int, finding: str) -> str:
     """Check a staged remediation for churn against earlier remediations.
 
     Only from the iterate skill's remediation step, with the patch staged and
-    before its commit. Returns `PASS`, `ADMIT` or `ESCALATE (churn)`.
+    before its commit. Returns `PASS`, `ADMIT` or `ESCALATE (churn)`, or
+    hands-off `AUTO-ACCEPT (churn)`.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -3074,7 +3075,8 @@ async def sdlc_iterate_revert(issue_number: int) -> str:
     """Revert the remediations the last round's verdict planned.
 
     Only from the iterate skill, at the start of step 7, when the round tool
-    printed `Revert:` lines; each is reverted as its own commit.
+    printed `Revert:` lines; each is reverted as its own commit. Hands-off,
+    a conflict returns `AUTO-ACCEPT (revert-conflict)`.
     """
     path = iterate_state.state_path(issue_number)
     try:
