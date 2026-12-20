@@ -273,8 +273,10 @@ RATIONALE_BUDGET = 43_700
 # step 10 prints its `Note:` lines; 29,400 (measured 29,392) since step 10
 # names every line of the overview's reply it prints; 29,550 (measured
 # 29,526) since the Escalation section names the `flat-layout` refusal a
-# target directory still holding flat-layout reviews returns.
-ITERATE_SKILL_BUDGET = 29_550
+# target directory still holding flat-layout reviews returns; 32,750
+# (measured 32,731) since the Hands-off mode section, the gate's overrides
+# and hands-off items, and step 10's `{{auto_accepted}}`.
+ITERATE_SKILL_BUDGET = 32_750
 
 # The share of a full render that the disclosed block may cost. The review
 # document outgrew the skill without anyone measuring it — 108,405 bytes for

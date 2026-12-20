@@ -222,7 +222,7 @@ The MCP endpoint appends the following below this skill prompt. **Exactly one** 
 <!-- phase:end -->
 <!-- phase: dispatch -->
 <!-- iterate:begin -->
-- `Iterate mode: on` and `Iterate push policy: <never|each-round>` — *(iterate only)* the run is a round of the `sdlc_iterate` loop, which reviews committed state (step 2) and reads the document itself (step 11). On a re-review the consolidate return adds `Confirmation answers:` and `Reverted remediations:` (step 8).
+- `Iterate mode: on` and `Iterate push policy: <never|each-round>` — *(iterate only)* the run is a round of the `sdlc_iterate` loop, which reviews committed state (step 2) and reads the document itself (step 11). On a re-review the consolidate return adds `Confirmation answers:`, `Reverted remediations:` and `Auto-accepted:` (step 8).
 <!-- iterate:end -->
 - The review-document template, which defines the exact structure of the document to write, is NOT appended here: it arrives with the finalize return (`sdlc_review_finalize`), where the document is written, and is also available as the `sdlc://review-template` resource.
 
