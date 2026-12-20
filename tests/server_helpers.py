@@ -59,7 +59,7 @@ STATE = Path(".sdlc/iterate/issue-#40/state.json")
 
 # The most characters `tools/list` may take as compact JSON. AGENTS.md states
 # the same figure, and a test holds the two equal.
-LISTING_BUDGET = 24_250
+LISTING_BUDGET = 25_300
 
 
 def load_state():

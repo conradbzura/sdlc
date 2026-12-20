@@ -205,6 +205,14 @@ def boundaries(chain: dict) -> dict[int, list[str]]:
     return dict(found)
 
 
+def auto_accepted_at(chain: dict, record: dict) -> list[dict]:
+    """Return the hands-off decisions made after ``record``'s loop round (`ledger` schema 9)."""
+    at = record.get("loop_round", record.get("round"))
+    if record.get("control") or record.get("unfinished"):
+        return []
+    return [e for e in chain.get("auto_accepted") or [] if e.get("round") == at]
+
+
 def summary_lines(chain: dict) -> list[str]:
     """Return one line per round: open counts by tier, then what the round did."""
     lines = []
@@ -225,6 +233,8 @@ def summary_lines(chain: dict) -> list[str]:
             parts.append(f"{outcomes['vanished']} vanished")
         if record.get("tokens_spent") is not None:
             parts.append(f"{record['tokens_spent']:,} tokens")
+        if decided := auto_accepted_at(chain, record):
+            parts.append(f"{len(decided)} auto-accepted")
         tail = " (unfinished: not yet recorded by the loop)" if record.get("unfinished") else ""
         head = f"round {record['round']}" + (" (control: the same code reviewed again)" if record.get("control") else "")
         lines.append(f"{head}: " + ", ".join(parts) + tail)
@@ -275,6 +285,8 @@ def render(
     ]
     if layers is not None:
         parts += ["<h2>Open findings per knowledge-graph layer</h2>", layer_table(chain, layers, edges)]
+    if chain.get("auto_accepted"):
+        parts += ["<h2>Auto-accepted decisions</h2>", auto_accepted_table(chain)]
     parts += [
         "<h2>Findings timeline</h2>",
         timeline(chain, edges),
@@ -757,6 +769,21 @@ def layer_table(chain: dict, layers: list[dict[str, list[str]]], edges: dict[int
     return f'<table class="grid"><tr><th>Layer</th>{head}</tr>{"".join(rows)}</table>'
 
 
+def auto_accepted_table(chain: dict) -> str:
+    """Return the table of the run's hands-off decisions on this review, in the order made."""
+    rows = "".join(
+        f"<tr><td>{_e(e.get('round'))}</td><td>{_e(e.get('kind'))}</td><td>{_e(e.get('id'))}</td>"
+        f"<td>{_e(e.get('decision'))}</td><td>{_e(e.get('rationale'))}</td></tr>"
+        for e in chain.get("auto_accepted") or []
+    )
+    return (
+        '<table class="grid auto-accepted"><tr><th>After round</th><th>Kind</th><th>Id</th>'
+        f"<th>Decision</th><th>Rationale</th></tr>{rows}</table>"
+        '<p class="note">Decisions the loop made without the user in hands-off mode; the next '
+        "round's reviewers were asked to check each. <sup>A</sup> marks one on the timeline.</p>"
+    )
+
+
 def timeline(chain: dict, edges: dict[int, list[str]] | None = None) -> str:
     """Return the findings timeline: one row per finding, one column per round.
 
@@ -794,6 +821,14 @@ def timeline(chain: dict, edges: dict[int, list[str]] | None = None) -> str:
                 if agreement in AGREEMENT_MARKS:
                     classes.append(f"agree-{agreement}")
                     mark = f"<sup>{AGREEMENT_MARKS[agreement]}</sup>"
+            for decided in auto_accepted_at(chain, record):
+                if decided.get("id") == finding:
+                    classes.append("auto")
+                    tip += (
+                        f"; auto-accepted {decided.get('kind')}: {decided.get('decision')}"
+                        f" — {decided.get('rationale')}"
+                    )
+                    mark += "<sup>A</sup>"
             if finding in record["findings"]:
                 tier = record["findings"][finding]["severity"]
                 classes.append("tier")
