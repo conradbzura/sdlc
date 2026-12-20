@@ -4980,6 +4980,51 @@ def test_check_clean_finish_should_accept_an_undoing_or_finalize_decision_after_
     iterate.check_clean_finish(state)
 
 
+def test_check_clean_finish_should_accept_an_unexpected_skill_decided_in_the_finalize_pass():
+    """Test an unexpected skill resolved after the last clean round does not wait on a round.
+
+    Given:
+        A clean round 1 on a hands-off run, then an unexpected-skill decision
+        for the finalize pass's PR update.
+    When:
+        check_clean_finish is called.
+    Then:
+        It should not raise, and the decision should be listed but not seeded.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state())
+    state = _decide(state, "unexpected-skill", "pr", "resolved")
+
+    # Act
+    iterate.check_clean_finish(state)
+
+    # Assert
+    assert iterate.auto_accepted_since_last_round(state) == []
+    assert iterate.auto_accepted_since_last_round(state, finalize=True) == state["auto_accepted"]
+
+
+def test_unreviewed_auto_accepts_should_wait_on_an_unexpected_skill_decided_mid_loop():
+    """Test an unexpected skill resolved after a continue verdict waits on the next round.
+
+    Given:
+        A round 1 that returned continue on a hands-off run, then an
+        unexpected-skill decision.
+    When:
+        unreviewed_auto_accepts is called.
+    Then:
+        It should hold the decision.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _B1)
+    state = _decide(state, "unexpected-skill", "implement", "resolved")
+
+    # Act
+    unreviewed = iterate.unreviewed_auto_accepts(state)
+
+    # Assert
+    assert unreviewed == state["auto_accepted"]
+
+
 def test_check_clean_finish_should_need_a_round_after_a_hands_off_confirmation():
     """Test the agent's confirmation answers are reviewed by one more round before finishing.
 
