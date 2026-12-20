@@ -1577,6 +1577,30 @@ def test_render_should_list_the_auto_accepted_decisions_only_when_there_are_any(
     assert "abc1234" in second and "reverted" in second
 
 
+def test_auto_accepted_table_should_not_claim_a_finalize_pass_decision_was_checked(chain):
+    """Test the decisions note excepts the finalize pass's decisions from the next round's check.
+
+    Given:
+        A chain whose one decision is an accepted residue hit, made in the
+        finalize pass.
+    When:
+        auto_accepted_table is called.
+    Then:
+        It should list the decision and say the finalize pass's decisions
+        are only listed, no round following them.
+    """
+    # Arrange
+    chain["auto_accepted"] = [_decision("src/a.py:3", 1, kind="residue")]
+
+    # Act
+    table = overview.auto_accepted_table(chain)
+
+    # Assert
+    assert "src/a.py:3" in table and "residue" in table
+    assert "except those made in the finalize pass" in table
+    assert "which no round follows and which are only listed" in table
+
+
 def test_auto_accepted_table_should_escape_every_field(chain):
     """Test a decision's fields cannot inject markup into the decisions table.
 
