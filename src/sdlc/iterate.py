@@ -17,7 +17,12 @@ commit that should trip it.
   weakens an assertion or adds a suppression escalates.
 * **Scope check** — a remediation commit that touches a file outside the
   approved file set, changes a public Python signature, or exceeds
-  ``max-remediation-lines`` escalates.
+  ``max-remediation-lines`` escalates, unless the run is hands-off
+  (``auto_accept``), when the agent decides it and records the decision
+  (`record_auto_accept`); the frozen judge and the caps escalate either way.
+* **Overrides** — a run may override any cap in
+  ``guides.ITERATE_OVERRIDE_KEYS`` at its gate (`apply_overrides`); the
+  override is a gate answer, kept across a resume, never a config edit.
 * **Stop conditions** — after each review round: ``budget``, ``max-rounds``,
   ``regression-trip``, ``displaced-problem``, ``max-attempts-per-finding`` and
   ``stall-rounds``, with ``advisory-gates-for-rounds`` deciding whether
@@ -139,6 +144,29 @@ RESIDUE_TRAILERS = ("Remediates:", "Pin:", "Reverts:")
 RESIDUE_KINDS = ("id", "phrase", "path")
 # The subject prefixes git's autosquash reads (`strip_squash_prefixes`).
 SQUASH_PREFIXES = ("fixup! ", "amend! ", "squash! ")
+
+# Hands-off mode (`auto_accept`): the conflicts the agent may resolve itself,
+# each with the decisions it may record (`record_auto_accept`). A cap or the
+# frozen judge is not a kind, so neither can be recorded as resolved.
+AUTO_ACCEPT_DECISIONS = MappingProxyType(
+    {
+        "scope": ("accepted", "reverted"),
+        "churn": ("accepted", "dropped"),
+        "no-remediation": ("applied",),
+        "no-alternative": ("applied",),
+        "revert-conflict": ("resolved",),
+        "autosquash-conflict": ("resolved",),
+        "unexpected-skill": ("resolved",),
+        "residue": ("accepted",),
+        "confirm": ("confirmed", "declined"),
+    }
+)
+# The kinds decided during the finalize pass, after the last review round:
+# no later round can review them, so they are listed in the summary and the
+# PR description only.
+FINALIZE_KINDS = ("residue", "autosquash-conflict")
+# The decisions that undo the change they decide, leaving nothing to review.
+UNDOING_DECISIONS = ("reverted", "dropped")
 
 # The caps the run's state snapshots at the gate and refreshes at a resume.
 # `budget`, `push` and `models` are excluded from the refresh report: the run
@@ -383,6 +411,8 @@ def new_state(
     control_round: bool = False,
     models: Mapping[str, str] | None = None,
     model: str | None = None,
+    auto_accept: bool = False,
+    overrides: Mapping | None = None,
     root: Path | None = None,
     now: datetime | None = None,
 ) -> dict:
@@ -404,7 +434,10 @@ def new_state(
     what the user approved for ``reviewer`` and ``remediator``, each key
     missing from it taken from ``caps["models"]`` (else ``inherit``); and
     ``model`` the session's model as the agent names it, which the rounds
-    record when no transcript says (`round_models`).
+    record when no transcript says (`round_models`). ``auto_accept`` is
+    hands-off mode, which the user approved with an explicit yes, and
+    ``overrides`` the caps this run overrides, validated as the config is
+    (`guides.validate_overrides`) and applied over ``caps``.
     Raises ``ValueError`` on a budget with no enforceable cap unless
     ``uncapped`` is set — the loop never runs uncapped without an explicit
     yes — and on an empty approved file set, which would make every
@@ -413,6 +446,8 @@ def new_state(
     directory), so approving ``src/sdlc/`` approves the files under it.
     """
     unreadable = None if unreadable is None else list(unreadable)
+    overrides = dict(overrides or {})
+    guides.validate_overrides(overrides)
     sessions = sessions_with([], session)
     transcripts = _transcripts_readable(sessions, unreadable)
     _validate_gate(
@@ -442,7 +477,11 @@ def new_state(
             "transcripts": bool(transcripts),
             "control-round": control_round,
         },
-        "caps": copy.deepcopy(caps),
+        "caps": apply_overrides(caps, overrides),
+        "overrides": overrides,
+        "auto_accept": bool(auto_accept),
+        # Hands-off decisions (`record_auto_accept`), in the order made.
+        "auto_accepted": [],
         "models": approved_models(caps, models),
         "session_model": model,
         "clock": {"elapsed": 0, "since": timestamp(moment)},
@@ -467,8 +506,20 @@ def new_state(
         "graph": None,
         "escalation": None,
         "ended": None,
-        "history": [{"at": timestamp(moment), "event": "gate"}],
+        "history": [
+            {
+                "at": timestamp(moment),
+                "event": "gate",
+                **({"auto_accept": True} if auto_accept else {}),
+                **({"overrides": overrides} if overrides else {}),
+            }
+        ],
     }
+
+
+def apply_overrides(caps: Mapping, overrides: Mapping | None) -> dict:
+    """Return a copy of ``caps`` with one run's ``overrides`` applied over it."""
+    return {**copy.deepcopy(dict(caps)), **copy.deepcopy(dict(overrides or {}))}
 
 
 def amend_gate(
@@ -485,6 +536,9 @@ def amend_gate(
     control_round: bool | None = None,
     models: Mapping[str, str] | None = None,
     model: str | None = None,
+    caps: Mapping | None = None,
+    auto_accept: bool | None = None,
+    overrides: Mapping | None = None,
     root: Path | None = None,
     now: datetime | None = None,
 ) -> dict:
@@ -502,8 +556,15 @@ def amend_gate(
     readable when it names none and a session is recorded, and ``None``
     keeps the recorded answer. ``models`` changes the ``reviewer`` or
     ``remediator`` it names, and ``model`` the session's model.
+    ``auto_accept`` turns hands-off mode on or off. ``overrides`` replaces
+    the run's overrides as a whole (``{}`` clears them): a key it sets is
+    written into the caps, and a key it drops falls back to ``caps``, the
+    config's ``iterate`` section as it is now (else the run's current value).
     """
     unreadable = None if unreadable is None else list(unreadable)
+    if overrides is not None:
+        overrides = dict(overrides)
+        guides.validate_overrides(overrides)
     state = copy.deepcopy(state)
     added = add_session(state, session)
     budget = state["budget"]
@@ -550,6 +611,18 @@ def amend_gate(
     if model is not None and state.get("session_model") != model:
         state["session_model"] = model
         changed["model"] = model
+    if auto_accept is not None and bool(state.get("auto_accept")) != auto_accept:
+        state["auto_accept"] = auto_accept
+        state.setdefault("auto_accepted", [])
+        changed["auto_accept"] = auto_accept
+    if overrides is not None and (state.get("overrides") or {}) != overrides:
+        run_caps = state["caps"]
+        for key in set(state.get("overrides") or {}) - set(overrides):
+            if caps is not None and key in caps:
+                run_caps[key] = copy.deepcopy(caps[key])
+        run_caps.update(copy.deepcopy(overrides))
+        state["overrides"] = overrides
+        changed["overrides"] = overrides
     if control_round is not None and budget.get("control-round", False) != control_round:
         budget["control-round"] = control_round
         changed["control-round"] = control_round
@@ -626,9 +699,12 @@ def refresh_caps(state: dict, caps: dict) -> tuple[dict, dict]:
     attempts and stage failures are kept, so a raised cap grants exactly the
     headroom the user chose. ``changed`` maps each cap that moved to
     ``{"from": old, "to": new}``; the approved budget and push policy are not
-    caps and change only through the gate.
+    caps and change only through the gate. The run's ``overrides`` are
+    applied over ``caps`` first, so an overridden cap keeps its override
+    whatever the config now says and is never reported as changed.
     """
     state = copy.deepcopy(state)
+    caps = apply_overrides(caps, state.get("overrides"))
     old = state["caps"]
     changed = {
         key: {"from": old.get(key), "to": caps.get(key)}
@@ -1005,8 +1081,9 @@ def resume(
     is charged its active time only up to that event: the interval is closed
     at the last history entry and the clock restarts now, so the downtime
     between sessions does not count against the wall-clock budget.
-    ``caps``, when given, replaces the run's caps (`refresh_caps`), and the
-    caps that changed are recorded in the ``resume`` history entry.
+    ``caps``, when given, replaces the run's caps (`refresh_caps`), with the
+    run's overrides kept over it, and the caps that changed are recorded in
+    the ``resume`` history entry.
     ``session``, when given and not yet recorded, is added to the sessions
     that drove the run, and the entry names it: a resumed run spans
     sessions, and `token_spend` reads each one's transcript.
@@ -2026,6 +2103,11 @@ def record_confirmation(
     continues. So does any answered deferral: a confirmed one gates again
     and a declined one is moved to the rejected ledger, and only a round
     can apply either.
+
+    On a hands-off run (``auto_accept``) the agent answers, so every
+    answered id needs a ``confirm`` decision recorded since the last round
+    (`record_auto_accept`) that matches its list, and the run always
+    continues: one more round's reviewers check the agent's answers.
     """
     if state["status"] != "running":
         raise ValueError(
@@ -2052,6 +2134,25 @@ def record_confirmation(
             + ", ".join(f"`{i}`" for i in missing)
             + "."
         )
+    if state.get("auto_accept"):
+        decided = {
+            e["id"]: e["decision"]
+            for e in auto_accepted_since_last_round(state, finalize=True)
+            if e["kind"] == "confirm"
+        }
+        wrong = [
+            i
+            for i, decision in [*((i, "confirmed") for i in confirmed), *((i, "declined") for i in declined)]
+            if decided.get(i) != decision
+        ]
+        if wrong:
+            raise ValueError(
+                "Hands-off mode: record each answer first, with "
+                'sdlc_iterate_record(event="auto-accept", kind="confirm", …), '
+                "and answer as recorded; no matching decision for "
+                + ", ".join(f"`{i}`" for i in wrong)
+                + "."
+            )
     deferred = answered_deferrals(state, confirmed, declined)
     state = copy.deepcopy(state)
     state["to_confirm"] = [c for c in state["to_confirm"] if c["id"] not in answered]
@@ -2059,7 +2160,8 @@ def record_confirmation(
     state["history"].append(
         {"at": timestamp(now), "event": "confirm", "confirmed": confirmed, "declined": declined}
     )
-    return state, "continue" if declined or deferred else "clean"
+    hands_off = bool(state.get("auto_accept"))
+    return state, "continue" if declined or deferred or hands_off else "clean"
 
 
 def answered_deferrals(state: dict, confirmed: list[str], declined: list[str]) -> list[str]:
@@ -2091,7 +2193,17 @@ def check_clean_finish(state: dict) -> None:
     whose verdict was ``clean``, or ``confirm`` followed by a batched
     confirmation that declined nothing. The termination rule is held here
     rather than left to the agent calling the tools in the right order.
+    A hands-off decision that changed code needs a later review round
+    (`unreviewed_auto_accepts`), so no decision ends the run unread.
     """
+    unreviewed = unreviewed_auto_accepts(state)
+    if unreviewed:
+        raise ValueError(
+            "The run cannot finish clean while a hands-off decision awaits a "
+            "review round: "
+            + ", ".join(f"{e['kind']} `{e['id']}` ({e['decision']})" for e in unreviewed)
+            + ". Run one more round, which checks it."
+        )
     waiting = outstanding(state)
     if waiting:
         raise ValueError(
@@ -2179,6 +2291,126 @@ def reverted_since_last_round(state: dict) -> list[dict]:
     return [r for r in state.get("reverts", []) if r["round"] == current]
 
 
+def scope_only(violations: list[Violation]) -> bool:
+    """Return whether ``violations`` are all the scope check's — none the frozen judge's."""
+    return bool(violations) and all(v.kind in SCOPE_KINDS for v in violations)
+
+
+def record_auto_accept(
+    state: dict,
+    *,
+    kind: str,
+    id: str,
+    decision: str,
+    rationale: str,
+    review: int | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """Return ``state`` with one hands-off decision recorded.
+
+    ``kind`` and ``decision`` are a pair of `AUTO_ACCEPT_DECISIONS`; ``id``
+    names what was decided (a finding, a commit, a residue location);
+    ``rationale`` is why, whitespace-normalised; ``review`` the review the
+    run is on. Raises ``ValueError`` unless the run is hands-off and
+    running, on a pair the table does not hold, an empty rationale, and on
+    the checks the state can answer: a ``confirm`` id must await the
+    confirmation of a last round whose verdict was an unanswered
+    ``confirm``; a ``no-remediation`` or ``no-alternative`` id must gate in
+    the last round; a ``churn`` id must carry a churn flag not yet admitted
+    this loop round. The server checks what needs git.
+    """
+    if not state.get("auto_accept"):
+        raise ValueError("This run is not hands-off: the user did not approve auto_accept at the gate.")
+    if state["status"] != "running":
+        raise ValueError(f"The run is {state['status']}; resume it first.")
+    decisions = AUTO_ACCEPT_DECISIONS.get(kind)
+    if decisions is None or decision not in decisions:
+        raise ValueError(f"`{kind}` cannot be recorded as `{decision}`.")
+    rationale = " ".join((rationale or "").split())
+    if not rationale or not id:
+        raise ValueError("An auto-accepted decision needs an id and a rationale.")
+    if kind == "confirm":
+        last = state["rounds"][-1]["verdict"]["verdict"] if state["rounds"] else None
+        if last != "confirm" or confirmation_answers(state) is not None:
+            raise ValueError("There is no confirmation to answer.")
+        if id not in outstanding(state):
+            raise ValueError(f"`{id}` does not await the batched confirmation.")
+    if kind in ("no-remediation", "no-alternative"):
+        gating = state["rounds"][-1].get("gating", []) if state["rounds"] else []
+        if id not in gating:
+            raise ValueError(f"`{id}` does not gate in the last round.")
+    if kind == "churn" and id not in {c["finding"] for c in unresolved_churn(state, recorded=False)}:
+        raise ValueError(f"`{id}` carries no churn flag this round.")
+    state = copy.deepcopy(state)
+    moment = timestamp(now)
+    state.setdefault("auto_accepted", []).append(
+        {
+            "kind": kind,
+            "id": id,
+            "decision": decision,
+            "rationale": rationale,
+            "round": loop_round(state),
+            "review": review,
+            "at": moment,
+        }
+    )
+    state["history"].append(
+        {"at": moment, "event": "auto-accept", "kind": kind, "id": id, "decision": decision}
+    )
+    return state
+
+
+def auto_accepted_since_last_round(state: dict, *, finalize: bool = False) -> list[dict]:
+    """Return the hands-off decisions made since the last counted round.
+
+    The finalize pass's decisions are left out unless ``finalize``: no round
+    follows them, so they are not seeded. Those are the `FINALIZE_KINDS`, and
+    an ``unexpected-skill`` decided after a ``clean`` verdict, since the only
+    stages called after one are the finalize pass's regroup and PR update.
+    """
+    current = loop_round(state)
+    after_clean = bool(state["rounds"]) and state["rounds"][-1]["verdict"]["verdict"] == "clean"
+    finalize_kinds = (*FINALIZE_KINDS, "unexpected-skill") if after_clean else FINALIZE_KINDS
+    return [
+        e
+        for e in state.get("auto_accepted", [])
+        if e["round"] == current and (finalize or e["kind"] not in finalize_kinds)
+    ]
+
+
+def unreviewed_auto_accepts(state: dict) -> list[dict]:
+    """Return the decisions that changed code and that no later round has reviewed.
+
+    A decision is reviewed once a counted round is recorded after it; the
+    `FINALIZE_KINDS` and the `UNDOING_DECISIONS` are never waited on.
+    """
+    return [
+        e
+        for e in auto_accepted_since_last_round(state)
+        if e["decision"] not in UNDOING_DECISIONS
+    ]
+
+
+def unresolved_churn(state: dict, *, recorded: bool = True) -> list[dict]:
+    """Return this loop round's churn flags that were not admitted.
+
+    With ``recorded`` (the default), flags whose finding already has a
+    ``churn`` decision this round are left out: on a hands-off run a round
+    recorded over any that remain escalates.
+    """
+    current = loop_round(state)
+    decided = (
+        {e["id"] for e in auto_accepted_since_last_round(state) if e["kind"] == "churn"}
+        if recorded
+        else set()
+    )
+    return [
+        c
+        for c in state.get("churn", [])
+        if c.get("round") == current and not c.get("admitted") and c["finding"] not in decided
+    ]
+
+
 def record_churn(
     state: dict,
     finding: str,
@@ -2227,16 +2459,20 @@ def unchecked_commits(repo: Path, state: dict) -> list[str]:
 
 
 def check_unchecked(
-    repo: Path, state: dict, *, criteria: str | None = None
+    repo: Path, state: dict, *, criteria: str | None = None, hold_scope: bool = False
 ) -> tuple[dict, str | None, list[Violation]]:
     """Check every unchecked commit in order; return ``(state, sha, violations)``.
 
     Stops at the first commit that trips a check and returns its sha and
     violations; ``sha`` is ``None`` when every commit passed. Each commit
-    checked is recorded, so none is checked twice.
+    checked is recorded, so none is checked twice — except, with
+    ``hold_scope`` (a hands-off run), a commit that trips only the scope
+    check, which stays unchecked until its decision is recorded.
     """
     for sha in unchecked_commits(repo, state):
         violations = check_remediation(repo, state, commit=sha, criteria=criteria)
+        if hold_scope and scope_only(violations):
+            return state, sha, violations
         state = record_check(state, sha)
         if violations:
             return state, sha, violations
@@ -2313,6 +2549,18 @@ def residue_in_text(
         [(f"body:{n}", line) for n, line in enumerate(text.splitlines(), 1)],
         _residue_rules(state, kinds, ids),
     )
+
+
+def scrub_residue(text: str, state: dict, *, ids: list[str] | None = None) -> str:
+    """Return ``text`` with the chain's finding ids and this run's artifact paths replaced by ``…``.
+
+    ``ids`` as for `residue_in_text`. Used on a hands-off decision's
+    rationale before it reaches the summary or a PR description, which the
+    lint reads for ids and paths.
+    """
+    for _, pattern in _residue_rules(state, ("id", "path"), ids):
+        text = pattern.sub("…", text)
+    return text
 
 
 def residue(repo: Path, state: dict, base: str) -> list[ResidueHit]:

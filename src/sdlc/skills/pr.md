@@ -42,7 +42,7 @@ When an `Iterate mode:` directive is present this skill runs inside `sdlc_iterat
 
 - **"MUST NOT create the PR until the user explicitly approves the description"** and step 6's approval: show the draft, then create or update the PR without waiting.
 
-The PR is still a draft and is never marked ready. Push only when the loop's push policy allows it (the `iterate` skill's step 5). Any count the description gives about the loop is taken from `sdlc_iterate_summary(<N>, prose=…)` with the `iterate` skill's step-10 tokens, never typed; the run has not ended yet, so the prose states no `{{condition}}` and is never omitted for the default; before writing the body, pass it to `sdlc_iterate_lint(<N>, body=…)` and remove every hit (a finding id, a path to the run's artifacts). After a second `invalid-prose`, the description states no loop count.
+The PR is still a draft and is never marked ready. Push only when the loop's push policy allows it (the `iterate` skill's step 5). Any count the description gives about the loop is taken from `sdlc_iterate_summary(<N>, prose=…)` with the `iterate` skill's step-10 tokens, never typed; the run has not ended yet, so the prose states no `{{condition}}` and is never omitted for the default; before writing the body, pass it to `sdlc_iterate_lint(<N>, body=…)` and remove every hit (a finding id, a path to the run's artifacts). After a second `invalid-prose`, the description states no loop count. On a hands-off run (`Hands-off: on`), the description lists the loop's auto-accepted decisions with `{{auto_accepted}}`, which renders them without ids.
 <!-- iterate:end -->
 
 ## Arguments

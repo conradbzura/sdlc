@@ -325,6 +325,109 @@ def test_check_unchecked_should_check_a_commit_the_agent_skipped(repo):
     assert iterate.unchecked_commits(repo, state) == []
 
 
+def test_check_unchecked_should_hold_a_scope_only_trip_unchecked_with_hold_scope(repo):
+    """Test a hands-off run's scope trip stays unchecked until it is decided.
+
+    Given:
+        A frozen run and a commit editing README.md, outside the approved set.
+    When:
+        check_unchecked is called with hold_scope.
+    Then:
+        It should return that commit with outside-approved-set and leave it
+        unchecked.
+    """
+    # Arrange
+    state = _frozen_state(repo)
+    sha = _commit(repo, {"README.md": "# App\n\nMore.\n"})
+
+    # Act
+    state, tripped, violations = iterate.check_unchecked(repo, state, hold_scope=True)
+
+    # Assert
+    assert tripped == sha
+    assert _kinds(violations) == [iterate.OUTSIDE_APPROVED_SET]
+    assert sha not in state.get("checked", [])
+    assert iterate.unchecked_commits(repo, state) == [sha]
+
+
+def test_check_unchecked_should_record_a_passing_commit_before_holding_a_scope_trip(repo):
+    """Test the sweep records the passing commits ahead of a held scope trip.
+
+    Given:
+        A frozen run capping remediations at five lines, a small in-scope
+        commit, then a six-line commit under src/.
+    When:
+        check_unchecked is called with hold_scope, the second commit is then
+        recorded as checked, and check_unchecked is called again.
+    Then:
+        The first call should return the second commit with diff-limit and
+        record only the first as checked; the second call should find
+        nothing.
+    """
+    # Arrange
+    state = _frozen_state(repo, **{"max-remediation-lines": 5})
+    first = _commit(repo, {"src/app.py": _APP + "\n# one\n"})
+    second = _commit(repo, {"src/extra.py": "".join(f"x{i} = {i}\n" for i in range(6))})
+
+    # Act
+    state, tripped, violations = iterate.check_unchecked(repo, state, hold_scope=True)
+    held = (tripped, _kinds(violations), list(state["checked"]))
+    state = iterate.record_check(state, second)
+    after = iterate.check_unchecked(repo, state, hold_scope=True)
+
+    # Assert
+    assert held == (second, [iterate.DIFF_LIMIT], [first])
+    assert after == (state, None, [])
+
+
+def test_check_unchecked_should_record_a_frozen_judge_trip_even_with_hold_scope(repo):
+    """Test hold_scope never holds a commit the frozen judge trips.
+
+    Given:
+        A frozen run and a commit editing the frozen .sdlc/config.json.
+    When:
+        check_unchecked is called with hold_scope.
+    Then:
+        It should return that commit with frozen-input among its kinds and
+        record it as checked.
+    """
+    # Arrange
+    state = _frozen_state(repo)
+    sha = _commit(repo, {".sdlc/config.json": '{"guide-map": {"test": {}}}\n'})
+
+    # Act
+    state, tripped, violations = iterate.check_unchecked(repo, state, hold_scope=True)
+
+    # Assert
+    assert tripped == sha
+    assert iterate.FROZEN_INPUT in _kinds(violations)
+    assert sha in state["checked"]
+
+
+def test_check_unchecked_should_record_a_scope_trip_without_hold_scope(repo):
+    """Test a run that is not hands-off records a scope trip as checked.
+
+    Given:
+        A frozen run and a commit editing README.md, outside the approved set.
+    When:
+        check_unchecked is called without hold_scope.
+    Then:
+        It should return that commit with outside-approved-set and record it
+        as checked.
+    """
+    # Arrange
+    state = _frozen_state(repo)
+    sha = _commit(repo, {"README.md": "# App\n\nMore.\n"})
+
+    # Act
+    state, tripped, violations = iterate.check_unchecked(repo, state)
+
+    # Assert
+    assert tripped == sha
+    assert _kinds(violations) == [iterate.OUTSIDE_APPROVED_SET]
+    assert sha in state["checked"]
+
+
 @pytest.mark.parametrize("path", [".sdlc/config.json", ".sdlc/guides/role/house.md"])
 def test_check_remediation_should_flag_a_changed_frozen_input(repo, path):
     """Test a remediation may not edit the judge's guides, roles or config.

@@ -630,8 +630,7 @@ async def sdlc_implement(
     for the latest review, an int for that review, or a GitHub PR URL whose
     comments become a new local review. `target` bases a fresh branch
     on another. `iterate` is for `sdlc_iterate` only. Refused as
-    `review-selector` (an unloadable review), `unsealed-round` or
-    `flat-layout`.
+    `review-selector`, `unsealed-round` or `flat-layout`.
     """
     try:
         repo = pr_state.resolve_repo()
@@ -680,8 +679,9 @@ async def sdlc_implement(
     if isinstance(state, pr_state.ReviewFindings):
         skill = _skill("implement-feedback", iterate=iterate)
         reverted = _implement_reverted_directive(state.issue_number) if iterate else ""
+        auto = _implement_auto_accept_directive(state.issue_number) if iterate else ""
         head = f"{skill}\n---\n\nTarget: #{number}\n"
-        tail = f"{reverted}{repo_suffix}"
+        tail = f"{reverted}{auto}{repo_suffix}"
         block = state.disclose()
         # The skill stays whole, so the outline is what gives: past the limit
         # the walk still names every id and fetches each body as it goes.
@@ -713,6 +713,21 @@ def _implement_reverted_directive(issue_number: int) -> str:
     return "\n\nReverted remediations: " + "; ".join(
         f"`{r['finding']}` — {r['commit'][:7]} \"{r.get('subject', '')}\" ({r['guard']})"
         for r in reverts
+    )
+
+
+def _implement_auto_accept_directive(issue_number: int) -> str:
+    """Render the remediator's `Auto-accept: on` directive on a hands-off run, else ``""``."""
+    state = _iterate_state(issue_number)
+    if state is None or not state.get("auto_accept"):
+        return ""
+    return (
+        "\n\nAuto-accept: on — the run is hands-off. Do not escalate a gating finding "
+        "with no [x], only Other, or no alternative left: write your own remediation, "
+        'record it with sdlc_iterate_record(event="auto-accept", '
+        'kind="no-remediation"|"no-alternative", id=<finding>, decision="applied", '
+        "rationale=<the remediation>), then apply it. A remediation that trips only the "
+        "scope check may be committed: sdlc_iterate_check replies AUTO-ACCEPT (scope)."
     )
 
 
@@ -1127,7 +1142,30 @@ def _review_iterate_directive(issue_number: int | None, *, rereview: bool = Fals
                 for r in reverted
             )
         )
+    if rereview and state and (auto := _auto_accepted_directive(state)):
+        lines.append(auto)
     return "\n".join(lines)
+
+
+def _auto_accepted_directive(state: dict) -> str | None:
+    """Render the `Auto-accepted:` line seeding a hands-off run's decisions into the next round.
+
+    The decisions made since the last counted round, finalize-pass kinds
+    excepted; ``None`` when there are none. The line carries its own
+    instruction, so a review that has none pays nothing for it.
+    """
+    entries = iterate_state.auto_accepted_since_last_round(state)
+    if not entries:
+        return None
+    return (
+        "Auto-accepted (decisions the loop made without the user since the seeded "
+        "round; check each against the current code and raise one you judge wrong as "
+        "a new finding naming it; for no-remediation/no-alternative, the rationale is "
+        "the finding's Other remediation): "
+        + "; ".join(
+            f"`{e['kind']}` {e['id']} {e['decision']} — {e['rationale']}" for e in entries
+        )
+    )
 
 
 def _iterate_state(issue_number: int | None) -> dict | None:
@@ -1306,11 +1344,14 @@ async def sdlc_review_register(token: str, reviewers: list[dict]) -> str:
             f"Next: spawn them (step 7); when every one has returned, sdlc_review_consolidate({token})."
         )
     skill = _record_phase(record, "register")
+    state = _iterate_state(record.get("issue")) if record.get("iterate") else None
+    auto = _auto_accepted_directive(state) if state else None
+    auto = f"{auto}\n\n" if auto else ""
     return (
         f"{skill}\n---\n\n{registered}\n{model}"
         f"{_round_token_directive(token, next_calls=False)}\n"
         f"Seeded document: {record['seeded_document']}\n\n"
-        f"{dispatch_record.render_routing(record)}\n\n"
+        f"{dispatch_record.render_routing(record)}\n\n{auto}"
         f"Next: spawn them in two turns (step 7); when every one has returned, "
         f"sdlc_review_consolidate({token})."
     )
@@ -1472,8 +1513,7 @@ async def sdlc_review_findings(document: str, ids: list[str]) -> str:
     """Return the full text of findings from a review document.
 
     Call before acting on a finding known only from an outline or an
-    enumeration (a disposition, a remediation, a phase-2 message); it is
-    required. `document`: the `Review document:` or `Seeded document:` path;
+    enumeration; it is required. `document`: the `Review document:` or `Seeded document:` path;
     `ids` such as `["B1", "A7"]`, batched. A batch past 50,000 characters is
     cut, its `Not rendered (return limit):` line naming the call for the
     rest. Empty `ids` returns the enumeration: an id / severity / reference /
@@ -1734,11 +1774,21 @@ def _control_round_state(state: dict) -> str:
     return f"{approved}, {'due' if iterate_state.control_due(state) else 'not due'}"
 
 
-def _render_state(state: dict) -> str:
+def _render_overrides(overrides: dict, config: dict | None) -> str:
+    """Render a run's cap overrides beside the config value each replaces."""
+    return ", ".join(
+        f"{key} {json.dumps(value)}"
+        + (f" (config {json.dumps(config.get(key))})" if config is not None else "")
+        for key, value in sorted(overrides.items())
+    )
+
+
+def _render_state(state: dict, config: dict | None = None) -> str:
     """Render the parts of a run's state the loop reads at a resume.
 
     The caps shown are the run's own, from its state — the values the round,
-    stage and check tools enforce — not the config's.
+    stage and check tools enforce — not the config's. ``config``, the
+    config's ``iterate`` section, is what each override is shown beside.
     """
     rounds = state["rounds"]
     last = rounds[-1] if rounds else None
@@ -1761,6 +1811,12 @@ def _render_state(state: dict) -> str:
         f"elapsed {iterate_state.elapsed_seconds(state)}s",
         f"Sessions: {', '.join(sessions) or 'none recorded'}",
         f"Caps: {json.dumps(state['caps'], sort_keys=True)}",
+        *(
+            [f"Overrides (this run): {_render_overrides(state['overrides'], config)}"]
+            if state.get("overrides")
+            else []
+        ),
+        *(["Hands-off: on (auto-accept, approved at the gate)"] if state.get("auto_accept") else []),
         f"Control round: {_control_round_state(state)}",
         f"Models: {_render_models(state)}",
         f"Frozen: {'yes, at ' + state['frozen']['rev'] if state['frozen'] else 'not yet (round 1 freezes)'}",
@@ -1797,6 +1853,22 @@ def _check_report(commit: str, violations: list[iterate_state.Violation]) -> str
         f"ESCALATE ({iterate_state.escalation_reason(violations)}): {commit} trips "
         f"the check. The run is escalated and its state saved; write the summary "
         f"and stop.\n{report}"
+    )
+
+
+def _auto_scope_report(
+    issue_number: int, sha: str, violations: list[iterate_state.Violation]
+) -> str:
+    """Render the hands-off reply to a commit that trips only the scope check."""
+    report = "\n".join(v.render() for v in violations)
+    return (
+        f"AUTO-ACCEPT (scope): {sha[:12]} trips only the scope check, and the run is "
+        "hands-off, so it is not escalated and stays unchecked until you decide: "
+        "accept it if the change is needed for the finding it remediates, else "
+        'decide "reverted" (the tool reverts it) and try the next remediation. '
+        f'Record it with sdlc_iterate_record({issue_number}, event="auto-accept", '
+        f'kind="scope", id="{sha[:12]}", decision="accepted"|"reverted", rationale="…").\n'
+        f"{report}"
     )
 
 
@@ -1907,7 +1979,13 @@ def _record_commits(issue_number: int, state: dict, shas: list[str]) -> str:
 
 
 @_tool("Iterate an issue until clean", gh=True)
-async def sdlc_iterate(issue_number: int, resume: bool = False, session_id: str | None = None) -> str:
+async def sdlc_iterate(
+    issue_number: int,
+    resume: bool = False,
+    session_id: str | None = None,
+    auto_accept: bool = False,
+    overrides: dict | None = None,
+) -> str:
     """Drive an issue through the pipeline, then review rounds until clean or escalated.
 
     Call when the user asks to iterate on #N or loop it until clean. Returns
@@ -1915,7 +1993,8 @@ async def sdlc_iterate(issue_number: int, resume: bool = False, session_id: str 
     pr, then remediation and `sdlc_review --verify` rounds. State lives at
     `.sdlc/iterate/issue-#<N>/state.json`; `resume=True` continues an escalated
     or interrupted run. With `resume=True`, pass `session_id`, what
-    `echo "$CLAUDE_CODE_SESSION_ID"` prints.
+    `echo "$CLAUDE_CODE_SESSION_ID"` prints. `auto_accept`: hands-off mode;
+    `overrides`: iterate caps for this run.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -1951,14 +2030,19 @@ async def sdlc_iterate(issue_number: int, resume: bool = False, session_id: str 
                 + ", ".join(f"{k} {v['from']} → {v['to']}" for k, v in changed.items())
                 + "\n"
             )
-        caps = state["caps"]
+        config_caps, caps = caps, state["caps"]
+        if auto_accept or overrides:
+            parts.append(
+                "Note: auto_accept and overrides are gate answers; at a resume, "
+                "amend them with sdlc_iterate_gate after the user approves.\n"
+            )
         if drift:
             parts.append(
                 "Frozen-input drift: " + ", ".join(drift) + " changed while the "
                 "run was stopped. Say so in the summary, then re-freeze with "
                 "`sdlc_iterate_freeze(refreeze=True)` before the next round.\n"
             )
-        parts.append(f"\n{_render_state(state)}\n")
+        parts.append(f"\n{_render_state(state, config_caps)}\n")
     elif path.is_file():
         try:
             status = iterate_state.load(path)["status"]
@@ -1969,6 +2053,24 @@ async def sdlc_iterate(issue_number: int, resume: bool = False, session_id: str 
             f"(status: {status}). Pass resume=True to continue it, or remove the "
             "file to start a new run."
         )
+    else:
+        try:
+            guides.validate_overrides(overrides or {})
+        except ValueError as exc:
+            return f"Cannot start an iterate run for #{issue_number}: {exc}"
+        config_caps = caps
+        caps = iterate_state.apply_overrides(caps, overrides)
+        if overrides:
+            parts.append(
+                f"Iterate overrides: {_render_overrides(overrides, config_caps)}; state "
+                "them in the plan, then pass overrides={…} to sdlc_iterate_gate\n"
+            )
+        if auto_accept:
+            parts.append(
+                "Auto-accept: requested — state hands-off mode in the plan (the "
+                "iterate skill's Hands-off mode); it needs the user's explicit yes, "
+                "then pass auto_accept=True to sdlc_iterate_gate\n"
+            )
     parts.append(f"Iterate state: {path.as_posix()}\n")
     parts.append(f"Iterate caps: {json.dumps(caps, sort_keys=True)}\n")
     parts.append(f"Reviewers per role: {iterate_state.REVIEWERS_PER_ROLE}\n")
@@ -1991,6 +2093,8 @@ async def sdlc_iterate_gate(
     session_id: str | None = None,
     models: dict[str, str] | None = None,
     model: str | None = None,
+    auto_accept: bool | None = None,
+    overrides: dict | None = None,
 ) -> str:
     """Record the iterate run's up-front gate: approved files, budget, push policy, control round, models.
 
@@ -1999,9 +2103,10 @@ async def sdlc_iterate_gate(
     `session_id`: what `echo "$CLAUDE_CODE_SESSION_ID"` prints; `model`: yours,
     an alias or a transcript model id (`opus`, `claude-opus-5-5`); `models`:
     `{"reviewer", "remediator"}` → opus, sonnet, haiku, fable or inherit, a key
-    left out keeping the config's on the first call and the run's recorded value
-    at a resume; `remediator` is recorded, not enforced. An
-    unknown key or name is refused as `Gate not recorded`.
+    left out keeping its current value; `remediator` is recorded, not
+    enforced. An unknown key or name is refused as `Gate not recorded`.
+    `auto_accept` only on the user's explicit yes; `overrides`: iterate caps
+    for this run.
     """
     path = iterate_state.state_path(issue_number)
     session = _session(session_id)
@@ -2028,6 +2133,9 @@ async def sdlc_iterate_gate(
                 control_round=control_round,
                 models=models,
                 model=model,
+                caps=caps,
+                auto_accept=auto_accept,
+                overrides=overrides,
                 root=Path.cwd(),
             )
         elif approved_files is None:
@@ -2060,6 +2168,8 @@ async def sdlc_iterate_gate(
                 ),
                 models=models,
                 model=model,
+                auto_accept=bool(auto_accept),
+                overrides=overrides,
                 root=Path.cwd(),
             )
     except Refusal:
@@ -2068,7 +2178,7 @@ async def sdlc_iterate_gate(
         return f"Gate not recorded: {exc}"
     note = _save(path, state, issue_number)
     return (
-        f"Gate recorded at {path}.\n{assumed}{_render_state(state)}\n"
+        f"Gate recorded at {path}.\n{assumed}{_render_state(state, caps)}\n"
         f"{_remediator_note(state, projects)}{note}"
     )
 
@@ -2156,7 +2266,8 @@ async def sdlc_iterate_check(issue_number: int, commit: str = "HEAD") -> str:
     """Check one remediation commit against the frozen judge and approved scope.
 
     Only from the iterate skill, after every remediation commit. Returns
-    `PASS`, or records and returns an escalation.
+    `PASS`, or records and returns an escalation; hands-off, a scope-only
+    trip returns `AUTO-ACCEPT (scope)`.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -2182,6 +2293,8 @@ async def sdlc_iterate_check(issue_number: int, commit: str = "HEAD") -> str:
             f"ESCALATE (check-failed): the check could not run on {commit}: {exc}. "
             f"The run is escalated and its state saved; write the summary and stop.{note}"
         )
+    if state.get("auto_accept") and iterate_state.scope_only(violations):
+        return _auto_scope_report(issue_number, sha, violations)
     state = iterate_state.record_check(state, sha)
     if not violations:
         commit_note = _record_commits(issue_number, state, [sha])
@@ -2216,6 +2329,15 @@ _NEXT_STEP = {
         "then sdlc_review(pr_number=<PR>, verify=<review #>, iterate=True) and this tool again"
     ),
 }
+# A hands-off run answers its own batched confirmation (the iterate skill's
+# Hands-off mode).
+_NEXT_STEP_AUTO = {
+    "confirm": (
+        "step 8 (hands-off): answer each Confirm: line yourself, recording each with "
+        'sdlc_iterate_record(event="auto-accept", kind="confirm", …), then '
+        'event="confirm" naming every id'
+    ),
+}
 # Not a verdict: the step a `continue` leads to when the control round is due.
 _CONTROL_DUE_STEP = (
     "step 6: the approved control round — sdlc_review(pr_number=<PR>, verify=<review #>, "
@@ -2236,10 +2358,11 @@ async def sdlc_iterate_round(
     Only from the iterate skill, after every review round, with its document
     path; `tokens_used` only if reported (else counted from transcripts);
     `control=True` for the control round.
-    The verdict names the next step. Each of the round's models notes (a
-    reviewer on another model than its Composition line names, a role with no
-    model there, transcripts unavailable) is a `Note:`. Refused as `not-a-round-document`,
-    `not-frozen`, `unsealed-round` or `not-a-control-round`.
+    The verdict names the next step; model notes are `Note:` lines.
+    Hands-off, `AUTO-ACCEPT (scope)` holds the round and undecided churn
+    escalates (`auto-accept-unrecorded`).
+    Refused as `not-a-round-document`, `not-frozen`, `unsealed-round` or
+    `not-a-control-round`.
     """
     path = iterate_state.state_path(issue_number)
     iteration = pr_state.iteration_of(review_document)
@@ -2291,14 +2414,40 @@ async def sdlc_iterate_round(
             )
         commit_note = ""
         if unchecked := iterate_state.unchecked_commits(Path.cwd(), state):
+            hands_off = bool(state.get("auto_accept"))
             state, sha, violations = iterate_state.check_unchecked(
-                Path.cwd(), state, criteria=_issue_criteria(issue_number)
+                Path.cwd(), state, criteria=_issue_criteria(issue_number), hold_scope=hands_off
             )
             passed = [c for c in unchecked if c in state["checked"] and c != sha]
             commit_note = _record_commits(issue_number, state, passed)
+            if sha is not None and hands_off and iterate_state.scope_only(violations):
+                note = _save(path, state, issue_number)
+                return (
+                    _auto_scope_report(issue_number, sha, violations)
+                    + "\nThen call sdlc_iterate_round again."
+                    + note
+                    + commit_note
+                )
             if sha is not None:
                 note = _save(path, _escalate_check(state, sha, violations), issue_number)
                 return _check_report(sha, violations) + note + commit_note
+        if state.get("auto_accept") and not repeat and (
+            churned := iterate_state.unresolved_churn(state)
+        ):
+            ids = ", ".join(sorted({c["finding"] for c in churned}))
+            state = iterate_state.escalate(
+                state,
+                reason="auto-accept-unrecorded",
+                resume_step="remediate",
+                detail=f"churn flagged on {ids} with no decision recorded",
+            )
+            note = _save(path, state, issue_number)
+            return (
+                f"ESCALATE (auto-accept-unrecorded): churn was flagged on {ids} and no "
+                'sdlc_iterate_record(event="auto-accept", kind="churn", …) decision was '
+                "recorded before this round. The run is escalated and its state saved; "
+                f"write the summary and stop.{note}{commit_note}"
+            )
         spend, unavailable = (None, None) if tokens_used is not None or repeat else _token_spend(state)
         models = None if repeat else iterate_state.round_models(
             state,
@@ -2339,6 +2488,8 @@ async def sdlc_iterate_round(
         )
     else:
         step = _NEXT_STEP[verdict.verdict]
+        if state.get("auto_accept"):
+            step = _NEXT_STEP_AUTO.get(verdict.verdict, step)
         if verdict.verdict == "continue" and iterate_state.control_due(state):
             step = _CONTROL_DUE_STEP
         if verdict.reverts:
@@ -2416,7 +2567,14 @@ def _render_floor(control: dict) -> str:
 async def sdlc_iterate_record(
     issue_number: int,
     event: Literal[
-        "stage", "escalate", "confirm", "finish", "hypothesis", "finalize", "graph-refreshed"
+        "stage",
+        "escalate",
+        "confirm",
+        "finish",
+        "hypothesis",
+        "finalize",
+        "graph-refreshed",
+        "auto-accept",
     ],
     stage: str | None = None,
     passed: bool | None = None,
@@ -2429,13 +2587,18 @@ async def sdlc_iterate_record(
     finding: str | None = None,
     hypothesis: str | None = None,
     base: str | None = None,
+    kind: str | None = None,
+    id: str | None = None,
+    decision: str | None = None,
+    rationale: str | None = None,
 ) -> str:
     """Record an iterate loop event in the run's state.
 
     Only from the iterate skill. Events: `stage`, `escalate`, `confirm`,
-    `finish`, `hypothesis`, `finalize`, `graph-refreshed`; `escalate` and
-    `finish` end the run. `finish` with `condition="clean"` is refused while
-    the residue lint reports a hit or cannot run.
+    `finish`, `hypothesis`, `finalize`, `graph-refreshed`, `auto-accept`;
+    `escalate` and `finish` end the run. `finish` with `condition="clean"` is
+    refused while the residue lint reports a hit or cannot run. `auto-accept`
+    (hands-off runs only) records a decision: `kind`, `id`, `decision`, `rationale`.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -2454,6 +2617,21 @@ async def sdlc_iterate_record(
                 return f"Event not recorded: the graph is {graph.status} ({graph.reason})."
             state["graph"] = {**record, "refresh": "done"}
             return "recorded" + _save(path, state, issue_number)
+        if event == "auto-accept":
+            if not (kind and id and decision and rationale):
+                raise _event_refusal(issue_number, "auto-accept", "kind, id, decision and rationale")
+            if decision not in iterate_state.AUTO_ACCEPT_DECISIONS.get(kind, ()):
+                table = "; ".join(
+                    f"{k}: {' | '.join(v)}" for k, v in iterate_state.AUTO_ACCEPT_DECISIONS.items()
+                )
+                raise Refusal(
+                    "invalid-arguments",
+                    f"kind={kind!r}, decision={decision!r}",
+                    "Hands-off mode resolves only the conflicts its kinds name; the frozen "
+                    "judge and the caps are not kinds, and still escalate.",
+                    f'sdlc_iterate_record({issue_number}, event="auto-accept", …) with one of {table}',
+                )
+            return _record_auto_accept(issue_number, path, state, kind, id, decision, rationale)
         if event in ("hypothesis", "finalize"):
             return _record_ledger_event(
                 issue_number, state, event, finding=finding, hypothesis=hypothesis, base=base
@@ -2502,6 +2680,8 @@ def _finish_residue(state: dict, condition: str) -> str:
     resolves by reading the hits, never toward a missed one. Any other
     condition is recorded whatever the lint finds, and the hits, or why the
     lint did not run, are returned as a ``Residue:`` block for the summary.
+    On a hands-off run a ``clean`` finish drops the hits whose location has
+    an accepted ``residue`` decision, and lists them in a ``Residue:`` block.
     """
     try:
         hits = _lint(state, None)
@@ -2509,8 +2689,20 @@ def _finish_residue(state: dict, condition: str) -> str:
         if condition == "clean":
             raise ValueError(f"the residue lint could not run, so the run cannot finish clean: {exc}") from exc
         return f"\nResidue: not linted: {exc}"
+    accepted_block = ""
+    if condition == "clean" and state.get("auto_accept"):
+        accepted = {
+            e["id"] for e in state.get("auto_accepted", []) if e["kind"] == "residue"
+        }
+        kept = [h for h in hits if h.where in accepted]
+        hits = [h for h in hits if h.where not in accepted]
+        if kept:
+            accepted_block = (
+                f"\nResidue: {len(kept)} hit(s) accepted under hands-off mode:\n"
+                + iterate_state.render_residue(kept)
+            )
     if not hits:
-        return ""
+        return accepted_block
     report = iterate_state.render_residue(hits)
     if condition == "clean":
         raise ValueError(
@@ -2519,6 +2711,112 @@ def _finish_residue(state: dict, condition: str) -> str:
             f"the residue among them; a legitimate hit is the user's to resolve:\n{report}"
         )
     return f"\nResidue: {len(hits)} hit(s), not refused for `{condition}`:\n{report}"
+
+
+def _revert_commit(top: Path, sha: str, trailer: str | None = None) -> tuple[str, str]:
+    """Revert ``sha`` as its own commit; return ``(revert sha, reverted subject)``.
+
+    A revert of a `fixup!` remediation is itself a `fixup!` of the same
+    target, so the finalize autosquash folds the remediation and its revert
+    into one commit and neither survives. On a conflict the revert is
+    aborted and ``ValueError`` raised.
+    """
+    try:
+        attribution.git(top, "revert", "--no-commit", sha)
+        subject = attribution.subject(attribution.message_of(top, sha))
+        title = subject if subject.startswith("fixup! ") else f'Revert "{subject}"'
+        message = ["-m", title, "-m", f"This reverts commit {sha}."]
+        if trailer:
+            message += ["-m", trailer]
+        attribution.git(top, "commit", *message)
+        return attribution.git(top, "rev-parse", "HEAD").strip(), subject
+    except ValueError:
+        try:
+            attribution.git(top, "revert", "--abort")
+        except ValueError:
+            pass
+        raise
+
+
+def _record_auto_accept(
+    issue_number: int, path: Path, state: dict, kind: str, id: str, decision: str, rationale: str
+) -> str:
+    """Check a hands-off decision against git where it needs to, then record it.
+
+    ``scope``: the commit must trip only the scope check; ``accepted``
+    records it as checked, ``reverted`` reverts it first. ``revert-conflict``:
+    HEAD must be the checked, hand-resolved revert of a planned commit,
+    recorded as that revert. ``residue``: ``id`` must be a current lint
+    hit's location. ``autosquash-conflict``: ``id`` must name a commit.
+    Raises ``ValueError`` (``Event not recorded``) when a check fails.
+    """
+    top = Path.cwd()
+    review = ledger.current_review(state)
+    note = ""
+    commit_note = ""
+    # The guards the state answers come first, so nothing is changed in git
+    # for a decision that cannot be recorded.
+    recorded = iterate_state.record_auto_accept(
+        state, kind=kind, id=id, decision=decision, rationale=rationale, review=review
+    )
+    if kind == "scope":
+        if state["frozen"] is None:
+            raise _not_frozen(issue_number, "record the decision again")
+        sha = iterate_state.resolve_commit(top, id)
+        if sha in state.get("checked", []):
+            raise ValueError(f"{id} is already checked; there is no scope trip to decide.")
+        violations = iterate_state.check_remediation(
+            top, state, commit=sha, criteria=_issue_criteria(issue_number)
+        )
+        if not iterate_state.scope_only(violations):
+            raise ValueError(
+                f"{id} does not trip only the scope check"
+                + (" (the frozen judge trips: escalate it)" if violations else "")
+                + "."
+            )
+        state = iterate_state.record_check(recorded, sha)
+        if decision == "accepted":
+            commit_note = _record_commits(issue_number, state, [sha])
+        else:
+            try:
+                revert_sha, _ = _revert_commit(top, sha)
+            except ValueError as exc:
+                raise ValueError(f"reverting {sha[:7]} failed and was aborted: {exc}") from exc
+            state = iterate_state.record_check(state, revert_sha)
+            note = f" Reverted {sha[:7]} → {revert_sha[:7]}; try the next remediation."
+    elif kind == "revert-conflict":
+        plan = next(
+            (p for p in state.get("pending_reverts", []) if p["commit"].startswith(id) or id.startswith(p["commit"])),
+            None,
+        )
+        if plan is None:
+            raise ValueError(f"{id} names no planned revert.")
+        sha = iterate_state.resolve_commit(top, plan["commit"])
+        head = iterate_state.resolve_commit(top, "HEAD")
+        made = attribution.reverts(attribution.message_of(top, head))
+        if made is None or not sha.startswith(made["commit"]):
+            raise ValueError(
+                f"HEAD is not the revert of {sha[:7]}: commit it with "
+                f'"This reverts commit {sha}." and its Reverts: trailer.'
+            )
+        if head not in state.get("checked", []):
+            raise ValueError(
+                f"check the resolved revert first: sdlc_iterate_check({issue_number}, \"HEAD\")"
+            )
+        subject = attribution.subject(attribution.message_of(top, sha))
+        state = iterate_state.record_revert(
+            recorded, plan, revert_commit=head, reverted=sha, subject=subject
+        )
+    elif kind == "residue":
+        if id not in {hit.where for hit in _lint(state, None)}:
+            raise ValueError(f"{id} is not the location of a current residue hit.")
+        state = recorded
+    elif kind == "autosquash-conflict":
+        iterate_state.resolve_commit(top, id)
+        state = recorded
+    else:
+        state = recorded
+    return "recorded" + note + _save(path, state, issue_number) + commit_note
 
 
 def _event_refusal(issue_number: int, event: str, needs: str) -> Refusal:
@@ -2698,7 +2996,8 @@ async def sdlc_iterate_churn(issue_number: int, finding: str) -> str:
     """Check a staged remediation for churn against earlier remediations.
 
     Only from the iterate skill's remediation step, with the patch staged and
-    before its commit. Returns `PASS`, `ADMIT` or `ESCALATE (churn)`.
+    before its commit. Returns `PASS`, `ADMIT` or `ESCALATE (churn)`, or
+    hands-off `AUTO-ACCEPT (churn)`.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -2733,6 +3032,16 @@ async def sdlc_iterate_churn(issue_number: int, finding: str) -> str:
             "artifact, so the earlier remediation was the bug; commit as usual. "
             f"Churn: {report}.{note}"
         )
+    if state.get("auto_accept"):
+        note = _save(path, state, issue_number)
+        return (
+            f"AUTO-ACCEPT (churn): the staged patch for {finding} reverses {report}. "
+            "The run is hands-off: read the hunks (lines are matched by text per file), "
+            f'then sdlc_iterate_record({issue_number}, event="auto-accept", kind="churn", '
+            f'id="{finding}", decision="accepted" (commit it) or "dropped" (discard the '
+            'staged patch and try the next remediation), rationale="…") before the next round.'
+            f"{note}"
+        )
     state = iterate_state.escalate(
         state,
         reason="churn",
@@ -2766,7 +3075,8 @@ async def sdlc_iterate_revert(issue_number: int) -> str:
     """Revert the remediations the last round's verdict planned.
 
     Only from the iterate skill, at the start of step 7, when the round tool
-    printed `Revert:` lines; each is reverted as its own commit.
+    printed `Revert:` lines; each is reverted as its own commit. Hands-off,
+    a conflict returns `AUTO-ACCEPT (revert-conflict)`.
     """
     path = iterate_state.state_path(issue_number)
     try:
@@ -2791,28 +3101,22 @@ async def sdlc_iterate_revert(issue_number: int) -> str:
     for plan, sha in resolved:
         trailer = f"Reverts: {plan['finding']} — regression {', '.join(plan['regressions'])} ({plan['guard']})"
         try:
-            attribution.git(top, "revert", "--no-commit", sha)
-            subject = attribution.subject(attribution.message_of(top, sha))
-            # A revert of a `fixup!` remediation is itself a `fixup!` of the
-            # same target, so the finalize autosquash folds the remediation
-            # and its revert into one commit and neither survives.
-            title = subject if subject.startswith("fixup! ") else f'Revert "{subject}"'
-            attribution.git(
-                top,
-                "commit",
-                "-m",
-                title,
-                "-m",
-                f"This reverts commit {sha}.",
-                "-m",
-                trailer,
-            )
-            revert_commit = attribution.git(top, "rev-parse", "HEAD").strip()
+            revert_commit, subject = _revert_commit(top, sha, trailer)
         except ValueError as exc:
-            try:
-                attribution.git(top, "revert", "--abort")
-            except ValueError:
-                pass
+            if state.get("auto_accept"):
+                note = _save(path, state, issue_number)
+                made = f"Reverted {'; '.join(done)}. " if done else ""
+                return (
+                    f"{made}AUTO-ACCEPT (revert-conflict): reverting {sha[:7]} conflicted and "
+                    f"was aborted: {exc}. Resolve it by hand: git revert --no-commit {sha}, "
+                    "fix the conflicts, then commit with -m \"<its subject, or Revert \"…\">\" "
+                    f'-m "This reverts commit {sha}." -m "{trailer}"; run the suite, '
+                    f'sdlc_iterate_check({issue_number}, "HEAD"), then '
+                    f'sdlc_iterate_record({issue_number}, event="auto-accept", '
+                    f'kind="revert-conflict", id="{sha[:7]}", decision="resolved", '
+                    'rationale="…"), then sdlc_iterate_revert again for the rest.'
+                    f"{note}"
+                )
             state = iterate_state.escalate(
                 state,
                 reason="revert-failed",

@@ -82,7 +82,9 @@ from sdlc import attribution, guides, iterate, pr_state
 # finding open in the round before, `ROUND_OUTCOMES`), the ids it rejected
 # (`rejected_this_round`), its own token spend (`tokens_spent`) and its
 # reviewers' `composition` (roles and reviewers per role).
-SCHEMA_VERSION = 8
+# 9: the gate's `auto_accept` and `overrides`, and the run's `auto_accepted`
+# decisions (hands-off mode) made on this review.
+SCHEMA_VERSION = 9
 
 # What a round does to a finding open in the round before it (`outcomes`): a
 # finding still open is ``carried``; one that left the tiers is ``reverted``
@@ -129,6 +131,7 @@ SUMMARY_TOKENS = (
     "condition",
     "detail",
     "per_round",
+    "auto_accepted",
 )
 # The words a typed count sits next to, each form as matched; the prose writes
 # the token instead. `_COUNT_WORD` is built from it.
@@ -158,7 +161,8 @@ DEFAULT_SUMMARY_PROSE = (
     "advisory debt, {{incidental}} incidental. Attribution: {{regressions}} "
     "regressions, {{reverts}} reverts, {{latent}} latent; remediations "
     "{{strategy_right}} strategy-right, {{strategy_wrong}} strategy-wrong, "
-    "{{execution_poor}} execution-poor.\nPer round:\n{{per_round}}"
+    "{{execution_poor}} execution-poor.\nAuto-accepted:\n{{auto_accepted}}"
+    "\nPer round:\n{{per_round}}"
 )
 
 # A `{{token}}` in the summary's prose (`prose_problems`, `render_summary`),
@@ -429,6 +433,9 @@ def build(
         **({"noise_floor": noise_floor} if noise_floor is not None else {}),
         "rounds": rounds,
         "churn": [c for c in state.get("churn", [])],
+        "auto_accept": bool(state.get("auto_accept")),
+        "overrides": dict(state.get("overrides") or {}),
+        "auto_accepted": _auto_accepted_of(state, review),
         "model_settings": dict(state["models"]) if state.get("models") else None,
         "graph": _graph_record(state.get("graph")),
         "recorded": recorded,
@@ -441,6 +448,20 @@ def build(
             "ended": state.get("ended"),
         },
     }
+
+
+def _auto_accepted_of(state: dict, review: int) -> list[dict]:
+    """Return the run's hands-off decisions made on review ``review``.
+
+    A decision made before any round was recorded names no review and
+    belongs to the run's first.
+    """
+    entries = state.get("auto_accepted") or []
+    if not entries:
+        return []
+    reviews = iterate.reviews_of(state) if state.get("rounds") else []
+    first = reviews[0] if reviews else None
+    return [dict(e) for e in entries if (e.get("review") if e.get("review") is not None else first) == review]
 
 
 def round_outcomes(
@@ -670,6 +691,11 @@ def summary_counts(state: dict, ledgers: list[dict]) -> dict[str, int | str]:
     ``condition`` — the ending's condition, else the escalation's reason,
     else the run's status — and ``detail``, the escalation's detail, else
     ``none``. ``per_round`` is one line per counted round (`round_lines`).
+    ``auto_accepted`` lists the hands-off decisions, one
+    ``- <kind>, <decision>: <rationale>`` line each, with the chain's
+    finding ids and the run's artifact paths scrubbed from the rationale
+    (`iterate.scrub_residue`), so a PR description may carry it; ``none``
+    when there are none.
     """
     counts: dict[str, int | str] = dict.fromkeys(SUMMARY_TOKENS, 0)
     outcomes = {STRATEGY_RIGHT: "strategy_right", STRATEGY_WRONG: "strategy_wrong", EXECUTION_POOR: "execution_poor"}
@@ -711,6 +737,15 @@ def summary_counts(state: dict, ledgers: list[dict]) -> dict[str, int | str]:
     detail = "" if state.get("ended") else (state.get("escalation") or {}).get("detail", "")
     counts["detail"] = detail or "none"
     counts["per_round"] = "\n".join(round_lines(ledgers)) or "none"
+    entries = state.get("auto_accepted") or []
+    if entries:
+        ids = iterate.chain_ids(state)
+        counts["auto_accepted"] = "\n".join(
+            f"- {e['kind']}, {e['decision']}: {iterate.scrub_residue(e['rationale'], state, ids=ids)}"
+            for e in entries
+        )
+    else:
+        counts["auto_accepted"] = "none"
     return counts
 
 

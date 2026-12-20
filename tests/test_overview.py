@@ -63,6 +63,11 @@ def _marks(page: str) -> list[str]:
     return [i for ids in re.findall(r'data-ids="([^"]*)"', page) for i in ids.split()]
 
 
+def _decision(id, round, kind="churn", decision="accepted", rationale="The hunk is needed."):
+    return {"kind": kind, "id": id, "decision": decision, "rationale": rationale,
+            "round": round, "review": 1, "at": "2026-01-01T12:00:00Z"}
+
+
 # ---------------------------------------------------------------------------
 # derive and load
 # ---------------------------------------------------------------------------
@@ -83,7 +88,7 @@ def test_derive_should_return_the_ledger_an_iterate_run_would_build_from_the_doc
     derived = overview.derive(reviews, 40, 1, tmp_path)
 
     # Assert
-    assert derived["schema"] == ledger.SCHEMA_VERSION == 8
+    assert derived["schema"] == ledger.SCHEMA_VERSION == 9
     assert [r["round"] for r in derived["rounds"]] == [1, 2, 3]
     assert [Path(r["document"]).name for r in derived["rounds"]] == ["round-1.md", "round-2.md", "round-3.md"]
 
@@ -655,6 +660,81 @@ def test_summary_lines_should_name_a_control_round(chain):
     assert lines[2].startswith("round 3 (control: the same code reviewed again): ")
 
 
+def test_auto_accepted_at_should_return_the_decisions_made_after_a_records_loop_round(chain):
+    """Test a round's hands-off decisions are those made after its loop round.
+
+    Given:
+        Decisions made after loop rounds 1, 2 and 2.
+    When:
+        auto_accepted_at is called with round 2's record and with a record
+        naming only its round.
+    Then:
+        Both should return the two round-2 decisions, in the order made.
+    """
+    # Arrange
+    chain["auto_accepted"] = [_decision("A1", 1), _decision("B2", 2), _decision("A1", 2)]
+
+    # Act
+    from_record = overview.auto_accepted_at(chain, chain["rounds"][1])
+    from_round = overview.auto_accepted_at(chain, {"round": 2})
+
+    # Assert
+    assert from_record == chain["auto_accepted"][1:]
+    assert from_round == chain["auto_accepted"][1:]
+
+
+@pytest.mark.parametrize("flag", [("control", True), ("unfinished", "unrecorded")])
+def test_auto_accepted_at_should_return_none_for_a_control_or_unfinished_round(chain, flag):
+    """Test a control or unfinished round carries no hands-off decision.
+
+    Given:
+        Decisions made after loop rounds 1 and 2, and round 2 marked a
+        control round or unfinished.
+    When:
+        auto_accepted_at is called with round 2's record.
+    Then:
+        It should return no decision.
+    """
+    # Arrange
+    chain["auto_accepted"] = [_decision("A1", 1), _decision("B2", 2), _decision("A1", 2)]
+    key, value = flag
+    chain["rounds"][1][key] = value
+
+    # Act
+    decided = overview.auto_accepted_at(chain, chain["rounds"][1])
+
+    # Assert
+    assert decided == []
+
+
+def test_summary_lines_should_count_each_rounds_auto_accepted_decisions(chain):
+    """Test a round's summary line counts the hands-off decisions made after it.
+
+    Given:
+        One decision made after round 1 and two after round 2.
+    When:
+        summary_lines is called, then again with round 2 unfinished.
+    Then:
+        Rounds 1 and 2 should end with their counts and round 3 name none;
+        the unfinished round 2 should name no count and end with its
+        unfinished tail.
+    """
+    # Arrange
+    chain["auto_accepted"] = [_decision("A1", 1), _decision("B2", 2), _decision("A1", 2)]
+
+    # Act
+    lines = overview.summary_lines(chain)
+    chain["rounds"][1]["unfinished"] = "unrecorded"
+    unfinished = overview.summary_lines(chain)
+
+    # Assert
+    assert lines[0].endswith(", 1 auto-accepted")
+    assert lines[1].endswith(", 2 auto-accepted")
+    assert "auto-accepted" not in lines[2]
+    assert "auto-accepted" not in unfinished[1]
+    assert unfinished[1].endswith(" (unfinished: not yet recorded by the loop)")
+
+
 def test_summary_lines_should_return_lines_the_prose_check_refuses():
     """Test a `summary_lines` line cannot be typed into the summary's prose.
 
@@ -1200,6 +1280,103 @@ def test_timeline_should_label_a_control_round_column(chain):
     assert re.search(r'<th class="boundary" title="Round 3: [^"]*control round[^"]*">R3 ctl</th>', table)
 
 
+def test_timeline_should_mark_a_cell_a_decision_was_made_on(chain):
+    """Test the cell of a finding a hands-off decision was made on is marked.
+
+    Given:
+        A churn decision on A1 made after round 1.
+    When:
+        timeline is called.
+    Then:
+        A1's round-1 cell should carry the auto class, the decision and its
+        rationale in its title and the <sup>A</sup> mark, and no other cell
+        the mark.
+    """
+    # Arrange
+    chain["auto_accepted"] = [_decision("A1", 1, rationale="Needed for the fix.")]
+
+    # Act
+    table = overview.timeline(chain)
+
+    # Assert
+    assert re.search(
+        r'<td class="[^"]*\bauto\b[^"]*"[^>]*data-ids="A1" title="Round 1: advisory[^"]*'
+        r'auto-accepted churn: accepted — Needed for the fix\.[^"]*">A<sup>A</sup></td>',
+        table,
+    )
+    assert table.count("<sup>A</sup>") == 1
+
+
+def test_timeline_should_mark_an_outcome_cell_after_any_agreement_mark(chain):
+    """Test the hands-off mark follows a cell's disagreement mark.
+
+    Given:
+        A confirm decision on B1, which round 2 closed on a split, made
+        after round 2.
+    When:
+        timeline is called.
+    Then:
+        B1's round-2 cell should read closed, the split mark, then the
+        hands-off mark, and its title name the decision.
+    """
+    # Arrange
+    chain["auto_accepted"] = [_decision("B1", 2, kind="confirm", decision="confirmed")]
+
+    # Act
+    table = overview.timeline(chain)
+
+    # Assert
+    cell = re.search(r'<td [^>]*data-ids="B1" title="Round 2: ([^"]*)">([^<]*(?:<sup>[^<]*</sup>)*)</td>', table)
+    assert cell is not None
+    assert cell.group(2) == "closed<sup>?</sup><sup>A</sup>"
+    assert "auto-accepted confirm: confirmed" in cell.group(1)
+
+
+@pytest.mark.parametrize("decisions", [None, [_decision("abc1234", 1, kind="scope")]])
+def test_timeline_should_draw_no_auto_accept_mark_without_a_decision(chain, decisions):
+    """Test the timeline marks nothing when no decision names a finding.
+
+    Given:
+        A chain without decisions, or one whose only decision names a
+        commit rather than a finding.
+    When:
+        timeline is called.
+    Then:
+        No cell should carry the hands-off mark or the auto class.
+    """
+    # Arrange
+    if decisions is not None:
+        chain["auto_accepted"] = decisions
+
+    # Act
+    table = overview.timeline(chain)
+
+    # Assert
+    assert "<sup>A</sup>" not in table
+    assert not any(re.search(r"\bauto\b", c) for c in re.findall(r'<td class="([^"]*)"', table))
+
+
+def test_timeline_should_escape_a_decisions_rationale_in_its_tooltip(chain):
+    """Test a decision's rationale cannot inject markup through a cell's title.
+
+    Given:
+        A decision on A1 whose rationale is an HTML tag with an attribute.
+    When:
+        timeline is called.
+    Then:
+        The raw tag should be absent and its escaped form present.
+    """
+    # Arrange
+    chain["auto_accepted"] = [_decision("A1", 1, rationale='<b onmouseover="x">')]
+
+    # Act
+    table = overview.timeline(chain)
+
+    # Assert
+    assert "<b onmouseover" not in table
+    assert "&lt;b onmouseover=&quot;x&quot;&gt;" in table
+
+
 def test_layer_table_should_count_open_findings_per_layer_and_round(chain):
     """Test the layer view counts each round's open findings by layer.
 
@@ -1369,6 +1546,106 @@ def test_render_should_draw_the_layer_view_only_when_layers_are_given(chain):
     # Assert
     assert "knowledge-graph layer" not in without
     assert "knowledge-graph layer" in with_layers
+
+
+def test_render_should_list_the_auto_accepted_decisions_only_when_there_are_any(chain):
+    """Test the page lists the hands-off decisions before the timeline, and only when there are some.
+
+    Given:
+        The chain without decisions, then with a churn decision after round
+        1 and a reverted scope decision after round 2.
+    When:
+        render is called on each, and auto_accepted_table on the second.
+    Then:
+        The first page should have no decisions section; the second should
+        place it before the findings timeline, with a row per decision, the
+        second naming the commit and its decision.
+    """
+    # Arrange
+    decided = dict(chain, auto_accepted=[_decision("A1", 1), _decision("abc1234", 2, kind="scope", decision="reverted")])
+
+    # Act
+    without = overview.render(chain)
+    with_decisions = overview.render(decided)
+    table = overview.auto_accepted_table(decided)
+
+    # Assert
+    assert "Auto-accepted decisions" not in without
+    assert with_decisions.index("<h2>Auto-accepted decisions</h2>") < with_decisions.index("<h2>Findings timeline</h2>")
+    assert table.count("<tr><td>") == 2
+    second = table.split("<tr><td>")[2]
+    assert "abc1234" in second and "reverted" in second
+
+
+def test_auto_accepted_table_should_not_claim_a_finalize_pass_decision_was_checked(chain):
+    """Test the decisions note excepts the finalize pass's decisions from the next round's check.
+
+    Given:
+        A chain whose one decision is an accepted residue hit, made in the
+        finalize pass.
+    When:
+        auto_accepted_table is called.
+    Then:
+        It should list the decision and say the finalize pass's decisions
+        are only listed, no round following them.
+    """
+    # Arrange
+    chain["auto_accepted"] = [_decision("src/a.py:3", 1, kind="residue")]
+
+    # Act
+    table = overview.auto_accepted_table(chain)
+
+    # Assert
+    assert "src/a.py:3" in table and "residue" in table
+    assert "except those made in the finalize pass" in table
+    assert "which no round follows and which are only listed" in table
+
+
+def test_auto_accepted_table_should_escape_every_field(chain):
+    """Test a decision's fields cannot inject markup into the decisions table.
+
+    Given:
+        A decision whose id and rationale are a script tag.
+    When:
+        auto_accepted_table is called.
+    Then:
+        No raw script tag should appear, and its escaped form should.
+    """
+    # Arrange
+    chain["auto_accepted"] = [
+        _decision("<script>alert(1)</script>", 1, rationale="<script>alert(1)</script>")
+    ]
+
+    # Act
+    table = overview.auto_accepted_table(chain)
+
+    # Assert
+    assert "<script>" not in table
+    assert "&lt;script&gt;" in table
+
+
+def test_load_should_carry_the_ledgers_auto_accepted_decisions_into_the_page(reviews, tmp_path):
+    """Test a ledger's hands-off decisions reach the chain and the page.
+
+    Given:
+        A ledger on disk recording a decision on A1 after round 1.
+    When:
+        load is called and the chain rendered.
+    Then:
+        The chain should carry the decision, the page the decisions
+        section, and the timeline the hands-off mark.
+    """
+    # Arrange
+    _ledger_on_disk(reviews, tmp_path, auto_accepted=[_decision("A1", 1)])
+
+    # Act
+    chain = overview.load(reviews, 40, 1, tmp_path)
+    page = overview.render(chain)
+
+    # Assert
+    assert chain["auto_accepted"] == [_decision("A1", 1)]
+    assert "<h2>Auto-accepted decisions</h2>" in page
+    assert "<sup>A</sup>" in overview.timeline(chain)
 
 
 def test_render_should_name_the_boundaries_and_the_source(chain):

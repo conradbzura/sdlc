@@ -222,7 +222,7 @@ The MCP endpoint appends the following below this skill prompt. **Exactly one** 
 <!-- phase:end -->
 <!-- phase: dispatch -->
 <!-- iterate:begin -->
-- `Iterate mode: on` and `Iterate push policy: <never|each-round>` — *(iterate only)* the run is a round of the `sdlc_iterate` loop, which reviews committed state (step 2) and reads the document itself (step 11). On a re-review the consolidate return adds `Confirmation answers:` and `Reverted remediations:` (step 8).
+- `Iterate mode: on` and `Iterate push policy: <never|each-round>` — *(iterate only)* a round of the `sdlc_iterate` loop, which reviews committed state (step 2) and reads the document itself (step 11). On a re-review register adds `Auto-accepted:` (phase 2); consolidate adds it, `Confirmation answers:` and `Reverted remediations:` (step 8).
 <!-- iterate:end -->
 - The review-document template, which defines the exact structure of the document to write, is NOT appended here: it arrives with the finalize return (`sdlc_review_finalize`), where the document is written, and is also available as the `sdlc://review-template` resource.
 
@@ -605,6 +605,9 @@ The phase-2 message to each reviewer:
 > - Where one of your phase-1 findings describes the same defect as a seeded finding, say so and **carry the seeded one** — do NOT raise both. The seeded finding keeps its id, which earlier rounds and the implement loop cite. Where no seeded finding matches, your phase-1 finding stands on its own as new.
 > - A defect introduced by the remediation of a seeded finding is a **new finding**, not a disposition; raise it normally, and name in its Issue the seeded id(s) whose remediation introduced it (`residue of <id>`), so the consolidator can record `**Residue of:**`.
 > - Findings rejected in earlier passes, with the reasoning that rejected them: `<the Rejected in earlier passes ledger, read from the Seeded document file>`. This is given to you and NOT to your phase-1 self, deliberately. If one of your phase-1 findings restates a ledger entry, say so: either accept the recorded reasoning, or **re-open** it explicitly and say what the earlier rejection missed. Do not silently raise it again under a new id.
+<!-- iterate:begin -->
+> - **(iterate)** Decisions the loop made without the user, when `sdlc_review_register` returned an `Auto-accepted:` line, verbatim: `<the Auto-accepted: line>`. Check each against the current file; raise one you judge wrong as a new finding naming it.
+<!-- iterate:end -->
 > - Open your reply with a disposition block — one line per seeded finding, every finding you were given getting exactly one line — then the evidence for each below it:
 >
 >   ```

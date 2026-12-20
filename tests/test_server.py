@@ -5012,7 +5012,7 @@ def test_sdlc_iterate_record_should_document_every_event_in_its_description():
     missing = [event for event in events if f"`{event}`" not in doc]
 
     # Assert
-    assert len(events) == 7
+    assert len(events) == 8
     assert missing == []
 
 
@@ -5928,7 +5928,7 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
         tools/list is dumped as compact JSON.
     Then:
         Every description should be at most 1,200 characters, averaging at
-        most 400, and the whole listing at most 24,250 characters.
+        most 400, and the whole listing at most 25,300 characters.
     """
     # Act
     tools = await _listing()
@@ -5942,7 +5942,9 @@ async def test_list_tools_should_keep_descriptions_and_the_listing_within_budget
     # the default prose and each reply; 23,250 (measured 23,236) since
     # `sdlc_iterate_record`'s names the clean finish's residue refusal;
     # 24,100 (measured 24,083) since `sdlc_review_overview`; 24,250 (measured
-    # 24,244) since its docstring states its refusal and failure reply.
+    # 24,244) since its docstring states its refusal and failure reply;
+    # 25,300 (measured 25,288) since hands-off mode and per-run overrides
+    # (`auto_accept`, `overrides`, and the `auto-accept` event's arguments).
     assert len(json.dumps(tools, separators=(",", ":"))) <= LISTING_BUDGET
 
 
@@ -5963,6 +5965,34 @@ async def test_list_tools_should_name_the_flat_layout_refusal_where_a_tool_raise
 
     # Assert
     assert "`flat-layout`" in tools[name]["description"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "reply"),
+    [
+        ("sdlc_iterate_check", "`AUTO-ACCEPT (scope)`"),
+        ("sdlc_iterate_churn", "`AUTO-ACCEPT (churn)`"),
+        ("sdlc_iterate_round", "`AUTO-ACCEPT (scope)`"),
+        ("sdlc_iterate_round", "`auto-accept-unrecorded`"),
+        ("sdlc_iterate_revert", "`AUTO-ACCEPT (revert-conflict)`"),
+    ],
+)
+async def test_list_tools_should_name_each_hands_off_reply_a_tool_returns(name, reply):
+    """Test each iterate tool with a hands-off reply names it in its description.
+
+    Given:
+        The server's registered tools.
+    When:
+        The description of a tool that answers differently on a hands-off run is read.
+    Then:
+        It should name that hands-off reply.
+    """
+    # Act
+    tools = {t["name"]: t for t in await _listing()}
+
+    # Assert
+    assert reply in tools[name]["description"]
 
 
 @pytest.mark.asyncio
@@ -7957,6 +7987,563 @@ async def test_sdlc_iterate_round_should_record_the_rounds_models_and_note_a_mis
         "Note: a general-purpose reviewer ran on claude-opus-5-5, not sonnet: the Agent call's model did not take effect"
         in result.splitlines()
     )
+
+
+# ---------------------------------------------------------------------------
+# Hands-off mode and per-run overrides (#76)
+# ---------------------------------------------------------------------------
+
+CFG = guides.load_package_default()["iterate"]["max-remediation-lines"]
+
+_AUTO_ACCEPT_ARGS = dict(kind="unexpected-skill", id="test", decision="resolved", rationale="r")
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_show_the_overrides_beside_the_config_on_a_fresh_start():
+    """Test a fresh start applies the overrides and shows each beside the config.
+
+    Given:
+        No iterate state for the issue.
+    When:
+        sdlc_iterate is called with a max-remediation-lines override of 400.
+    Then:
+        It should name the override beside the config value, inject caps
+        carrying 400 and the config's other values, and write no state.
+    """
+    # Act
+    result = await sdlc_iterate(40, overrides={"max-remediation-lines": 400})
+
+    # Assert
+    expected = (
+        f"Iterate overrides: max-remediation-lines 400 (config {CFG}); state them in the "
+        "plan, then pass overrides={…} to sdlc_iterate_gate"
+    )
+    assert expected in result.splitlines()
+    caps = json.loads(re.search(r"^Iterate caps: (.*)$", result, re.MULTILINE).group(1))
+    assert caps == {**guides.load_package_default()["iterate"], "max-remediation-lines": 400}
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_ask_for_the_hands_off_yes_on_a_fresh_start():
+    """Test a fresh start asks for the explicit yes hands-off mode needs.
+
+    Given:
+        No iterate state for the issue.
+    When:
+        sdlc_iterate is called with auto_accept=True.
+    Then:
+        It should carry an `Auto-accept: requested` line naming the gate
+        argument, no overrides line, and write no state.
+    """
+    # Act
+    result = await sdlc_iterate(40, auto_accept=True)
+
+    # Assert
+    line = re.search(r"^Auto-accept: requested —.*$", result, re.MULTILINE)
+    assert line is not None
+    assert "auto_accept=True to sdlc_iterate_gate" in line.group(0)
+    assert not re.search(r"^Iterate overrides:", result, re.MULTILINE)
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides, fragment",
+    [
+        ({"push": "never"}, "pass push to sdlc_iterate_gate"),
+        ({"nope": 1}, "unknown keys: ['nope']"),
+    ],
+)
+async def test_sdlc_iterate_should_refuse_to_start_on_an_invalid_override(overrides, fragment):
+    """Test a fresh start refuses an override the config would refuse.
+
+    Given:
+        No iterate state, and an override that is a gate answer or unknown.
+    When:
+        sdlc_iterate is called with it.
+    Then:
+        It should refuse to start, naming the problem, and write no state.
+    """
+    # Act
+    result = await sdlc_iterate(40, overrides=overrides)
+
+    # Assert
+    assert result.startswith("Cannot start an iterate run for #40: overrides:")
+    assert fragment in result
+    assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_note_that_gate_answers_are_amended_through_the_gate_on_resume():
+    """Test a resume does not take auto_accept or overrides itself.
+
+    Given:
+        A gated run escalated on max-rounds.
+    When:
+        sdlc_iterate is called with resume=True, auto_accept=True and a
+        max-rounds override.
+    Then:
+        It should note that both are amended through the gate, and leave
+        the state's hands-off flag, overrides and max-rounds cap unchanged.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    await sdlc_iterate_record(40, event="escalate", reason="max-rounds", resume_step="remediate")
+    before = load_state()["caps"]["max-rounds"]
+
+    # Act
+    result = await sdlc_iterate(40, resume=True, auto_accept=True, overrides={"max-rounds": 9})
+
+    # Assert
+    assert (
+        "Note: auto_accept and overrides are gate answers; at a resume, amend them with sdlc_iterate_gate"
+        in result
+    )
+    state = load_state()
+    assert not state.get("auto_accept")
+    assert state.get("overrides", {}) == {}
+    assert state["caps"]["max-rounds"] == before
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_record_hands_off_mode_on_an_explicit_yes():
+    """Test the gate records hands-off mode when the user said yes.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate_gate is called with auto_accept=True.
+    Then:
+        It should record the gate, show the `Hands-off: on` line, and save
+        the flag, an empty decision list and the flag in the gate's
+        history entry.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+
+    # Assert
+    assert result.startswith("Gate recorded")
+    assert re.search(r"^Hands-off: on \(auto-accept, approved at the gate\)$", result, re.MULTILINE)
+    state = load_state()
+    assert state["auto_accept"] is True
+    assert state["auto_accepted"] == []
+    assert state["history"][0]["event"] == "gate"
+    assert state["history"][0]["auto_accept"] is True
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_show_neither_hands_off_nor_overrides_by_default():
+    """Test an ordinary gate carries no hands-off or override trace.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate_gate is called without auto_accept or overrides.
+    Then:
+        Neither the `Hands-off:` nor the `Overrides (this run):` line should
+        appear, and the state and its gate entry should record neither.
+    """
+    # Act
+    result = await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Assert
+    assert not re.search(r"^Hands-off:", result, re.MULTILINE)
+    assert not re.search(r"^Overrides \(this run\):", result, re.MULTILINE)
+    state = load_state()
+    assert not state["auto_accept"]
+    assert state["overrides"] == {}
+    assert "auto_accept" not in state["history"][0]
+    assert "overrides" not in state["history"][0]
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_record_the_overrides_and_show_each_beside_the_config():
+    """Test the gate applies, records and shows a run's overrides.
+
+    Given:
+        No iterate state.
+    When:
+        sdlc_iterate_gate is called with a max-remediation-lines override of
+        400.
+    Then:
+        It should show the override beside the config value, and the state
+        should record it, carry it in its caps beside the config's other
+        caps, and record it in the gate's history entry.
+    """
+    # Act
+    result = await sdlc_iterate_gate(
+        40, approved_files=["src/**"], overrides={"max-remediation-lines": 400}
+    )
+
+    # Assert
+    assert re.search(
+        rf"^Overrides \(this run\): max-remediation-lines 400 \(config {CFG}\)$", result, re.MULTILINE
+    )
+    state = load_state()
+    config = guides.load_package_default()["iterate"]
+    assert state["overrides"] == {"max-remediation-lines": 400}
+    assert state["caps"]["max-remediation-lines"] == 400
+    for key, value in state["caps"].items():
+        if key != "max-remediation-lines" and key in config:
+            assert value == config[key], key
+    assert state["history"][0]["overrides"] == {"max-remediation-lines": 400}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("bad", [{"push": "never"}, {"max-rounds": 0}])
+async def test_sdlc_iterate_gate_should_refuse_an_invalid_override(existing, bad):
+    """Test the gate refuses an invalid override and changes nothing.
+
+    Given:
+        Either no state or a recorded gate, and an override that is a gate
+        answer or out of range.
+    When:
+        sdlc_iterate_gate is called with it.
+    Then:
+        It should answer `Gate not recorded: overrides:`, writing no state
+        on a first call and leaving an existing state byte for byte.
+    """
+    # Arrange
+    before = None
+    if existing:
+        await sdlc_iterate_gate(40, approved_files=["src/**"])
+        before = STATE.read_text()
+
+    # Act
+    result = await sdlc_iterate_gate(
+        40, approved_files=None if existing else ["src/**"], overrides=bad
+    )
+
+    # Assert
+    assert result.startswith("Gate not recorded: overrides:")
+    if existing:
+        assert STATE.read_text() == before
+    else:
+        assert not STATE.exists()
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_amend_hands_off_mode_at_a_resume():
+    """Test a later gate call turns hands-off mode on as an amendment.
+
+    Given:
+        A run gated without auto_accept.
+    When:
+        sdlc_iterate_gate is called with only auto_accept=True.
+    Then:
+        The state should be hands-off, record an amend event and keep the
+        approved files, and the reply should show the `Hands-off: on` line.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+
+    # Act
+    result = await sdlc_iterate_gate(40, auto_accept=True)
+
+    # Assert
+    state = load_state()
+    assert state["auto_accept"] is True
+    assert state["history"][-1]["event"] == "amend"
+    assert state["approved_files"] == ["src/**"]
+    assert re.search(r"^Hands-off: on \(auto-accept, approved at the gate\)$", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_replace_the_overrides_at_an_amendment():
+    """Test an amendment replaces the run's overrides.
+
+    Given:
+        A run gated with a max-remediation-lines override of 400.
+    When:
+        sdlc_iterate_gate is called with an override of 300.
+    Then:
+        The cap and the recorded overrides should be 300, recorded as an
+        amend event.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], overrides={"max-remediation-lines": 400})
+
+    # Act
+    await sdlc_iterate_gate(40, overrides={"max-remediation-lines": 300})
+
+    # Assert
+    state = load_state()
+    assert state["caps"]["max-remediation-lines"] == 300
+    assert state["overrides"] == {"max-remediation-lines": 300}
+    assert state["history"][-1]["event"] == "amend"
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_gate_should_fall_back_to_the_config_when_an_override_is_cleared():
+    """Test clearing the overrides restores the config's cap.
+
+    Given:
+        A run gated with a max-remediation-lines override of 400.
+    When:
+        sdlc_iterate_gate is called with overrides={}.
+    Then:
+        The state should record no overrides, its cap should be the
+        config's, and the reply should show no overrides line.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], overrides={"max-remediation-lines": 400})
+
+    # Act
+    result = await sdlc_iterate_gate(40, overrides={})
+
+    # Assert
+    state = load_state()
+    assert state["overrides"] == {}
+    assert state["caps"]["max-remediation-lines"] == CFG
+    assert not re.search(r"^Overrides \(this run\):", result, re.MULTILINE)
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_should_keep_an_override_across_a_resume_and_not_report_it_changed():
+    """Test a config edit does not displace a run's override at a resume.
+
+    Given:
+        A run gated with a max-remediation-lines override of 400 and
+        escalated, after which the config sets that cap to 250.
+    When:
+        sdlc_iterate is called with resume=True.
+    Then:
+        It should not report the cap changed, inject and save 400, and show
+        the override beside the config's new value.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], overrides={"max-remediation-lines": 400})
+    await sdlc_iterate_record(40, event="escalate", reason="max-rounds", resume_step="remediate")
+    _with_iterate_config(**{"max-remediation-lines": 250})
+
+    # Act
+    result = await sdlc_iterate(40, resume=True)
+
+    # Assert
+    changed = re.search(r"^Caps changed at this resume:.*$", result, re.MULTILINE)
+    assert changed is None or "max-remediation-lines" not in changed.group(0)
+    caps = json.loads(re.search(r"^Iterate caps: (.*)$", result, re.MULTILINE).group(1))
+    assert caps["max-remediation-lines"] == 400
+    assert re.search(
+        r"^Overrides \(this run\): max-remediation-lines 400 \(config 250\)$", result, re.MULTILINE
+    )
+    assert load_state()["caps"]["max-remediation-lines"] == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["kind", "id", "decision", "rationale"])
+async def test_sdlc_iterate_record_should_name_every_auto_accept_argument_when_one_is_missing(missing):
+    """Test an auto-accept event missing any argument is refused, naming all four.
+
+    Given:
+        A hands-off run, and the auto-accept arguments with one left out.
+    When:
+        sdlc_iterate_record is called with event="auto-accept".
+    Then:
+        It should refuse as missing-arguments naming kind, id, decision and
+        rationale, and leave the state unchanged.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+    before = STATE.read_bytes()
+    kwargs = {k: v for k, v in _AUTO_ACCEPT_ARGS.items() if k != missing}
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_record(40, event="auto-accept", **kwargs)
+
+    # Assert
+    assert refused.value.code == "missing-arguments"
+    assert refused.value.subject == "An auto-accept event needs kind, id, decision and rationale."
+    assert STATE.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind, decision",
+    [("frozen-judge", "accepted"), ("max-rounds", "accepted"), ("scope", "applied")],
+)
+async def test_sdlc_iterate_record_should_refuse_a_cap_or_the_frozen_judge_as_an_auto_accept_kind(
+    kind, decision
+):
+    """Test hands-off mode resolves only its own kinds and decisions.
+
+    Given:
+        A hands-off run.
+    When:
+        sdlc_iterate_record records an auto-accept whose kind is the frozen
+        judge or a cap, or whose decision its kind does not take.
+    Then:
+        It should refuse as invalid-arguments saying the frozen judge and
+        the caps are not kinds, and record no decision.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+
+    # Act
+    with pytest.raises(server.Refusal) as refused:
+        await sdlc_iterate_record(
+            40, event="auto-accept", kind=kind, id="x", decision=decision, rationale="r"
+        )
+
+    # Assert
+    assert refused.value.code == "invalid-arguments"
+    assert "the frozen judge and the caps are not kinds" in str(refused.value)
+    assert load_state()["auto_accepted"] == []
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_an_auto_accept_on_a_run_that_is_not_hands_off():
+    """Test a run gated without auto_accept records no hands-off decision.
+
+    Given:
+        A run gated without auto_accept.
+    When:
+        sdlc_iterate_record records an unexpected-skill decision.
+    Then:
+        It should answer `Event not recorded: This run is not hands-off` and
+        leave the state unchanged.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"])
+    before = STATE.read_bytes()
+
+    # Act
+    result = await sdlc_iterate_record(40, event="auto-accept", **_AUTO_ACCEPT_ARGS)
+
+    # Assert
+    assert result.startswith("Event not recorded: This run is not hands-off")
+    assert STATE.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_refuse_a_blank_rationale():
+    """Test a decision with only whitespace for a rationale is refused.
+
+    Given:
+        A hands-off run.
+    When:
+        sdlc_iterate_record records a decision whose rationale is blank.
+    Then:
+        It should answer that a decision needs an id and a rationale.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+
+    # Act
+    result = await sdlc_iterate_record(
+        40, event="auto-accept", **{**_AUTO_ACCEPT_ARGS, "rationale": "   "}
+    )
+
+    # Assert
+    assert result.startswith(
+        "Event not recorded: An auto-accepted decision needs an id and a rationale."
+    )
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_record_should_record_an_unexpected_skill_decision():
+    """Test a hands-off run records how it resolved an unexpected skill.
+
+    Given:
+        A hands-off run.
+    When:
+        sdlc_iterate_record records an unexpected-skill decision whose
+        rationale has runs of whitespace.
+    Then:
+        It should record the decision with its normalised rationale, round 0
+        and a timestamp, add an auto-accept history entry, and keep the run
+        running.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+
+    # Act
+    result = await sdlc_iterate_record(
+        40,
+        event="auto-accept",
+        kind="unexpected-skill",
+        id="test",
+        decision="resolved",
+        rationale="ran  sdlc_test   instead",
+    )
+
+    # Assert
+    assert result.startswith("recorded")
+    state = load_state()
+    entry = state["auto_accepted"][0]
+    assert (entry["kind"], entry["id"], entry["decision"]) == ("unexpected-skill", "test", "resolved")
+    assert entry["rationale"] == "ran sdlc_test instead"
+    assert entry["round"] == 0
+    assert entry["at"]
+    last = state["history"][-1]
+    assert last["event"] == "auto-accept"
+    assert (last["kind"], last["id"], last["decision"]) == ("unexpected-skill", "test", "resolved")
+    assert state["status"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["no-remediation", "no-alternative"])
+async def test_sdlc_iterate_record_should_record_a_written_remediation_for_a_gating_finding(tmp_path, kind):
+    """Test a hands-off run records its own remediation for a gating finding.
+
+    Given:
+        A hands-off run whose round 1 left B1 gating.
+    When:
+        sdlc_iterate_record records a no-remediation or no-alternative
+        decision applying a written remediation to B1.
+    Then:
+        It should record the decision under round 1.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+    await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Act
+    result = await sdlc_iterate_record(
+        40,
+        event="auto-accept",
+        kind=kind,
+        id="B1",
+        decision="applied",
+        rationale="Rename foo to bar via alias",
+    )
+
+    # Assert
+    assert result.startswith("recorded")
+    entry = load_state()["auto_accepted"][-1]
+    assert entry["kind"] == kind
+    assert entry["round"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sdlc_iterate_round_should_still_stop_on_max_rounds_when_hands_off(tmp_path):
+    """Test hands-off mode does not lift the max-rounds cap.
+
+    Given:
+        A hands-off run whose max-rounds is 1, and a round-1 document with a
+        blocking finding.
+    When:
+        sdlc_iterate_round is called.
+    Then:
+        It should answer stop: max-rounds rather than an auto-accept, and
+        save the run escalated on max-rounds.
+    """
+    # Arrange
+    await sdlc_iterate_gate(40, approved_files=["src/**"], auto_accept=True)
+    edit_state(caps={**load_state()["caps"], "max-rounds": 1})
+
+    # Act
+    result = await sdlc_iterate_round(40, write_round(tmp_path, round=1))
+
+    # Assert
+    assert result.startswith("stop: max-rounds")
+    assert not result.startswith("AUTO-ACCEPT")
+    state = load_state()
+    assert state["status"] == "escalated"
+    assert state["escalation"]["reason"] == "max-rounds"
 
 
 # ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -10,8 +11,10 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from sdlc.guides import (
+    ITERATE_GATE_PARAMETERS,
     ITERATE_KEYS,
     ITERATE_MODEL_KEYS,
+    ITERATE_OVERRIDE_KEYS,
     MODEL_CHOICES,
     discover_guides,
     files_for_role,
@@ -27,6 +30,7 @@ from sdlc.guides import (
     resolve_guides,
     user_config_path,
     user_guides_dir,
+    validate_overrides,
 )
 
 
@@ -2040,6 +2044,188 @@ def test_load_state_should_merge_a_user_iterate_section(tmp_path, mocker):
     # Assert
     assert state.config["iterate"]["stall-rounds"] == 4
     assert state.config["iterate"]["max-rounds"] == 5
+
+
+# ---------------------------------------------------------------------------
+# Per-run cap overrides
+# ---------------------------------------------------------------------------
+
+
+_VALID_OVERRIDES = {
+    **{key: 1 for key in ITERATE_OVERRIDE_KEYS},
+    "regression-budget": 0,
+    "churn-share": 1,
+}
+
+
+def _override_value(key: str) -> st.SearchStrategy:
+    if key == "regression-budget":
+        return st.floats(min_value=0, max_value=5, allow_nan=False)
+    if key == "churn-share":
+        return st.floats(min_value=0.01, max_value=1, allow_nan=False)
+    return st.integers(min_value=1, max_value=500)
+
+
+def test_ITERATE_OVERRIDE_KEYS_should_partition_the_iterate_keys_with_the_gate_parameters():
+    """Test every iterate key is either an override or a gate answer, never both.
+
+    Given:
+        The override keys and the gate parameters.
+    When:
+        They are compared as sets.
+    Then:
+        Their union should be the iterate keys and they should be disjoint.
+    """
+    # Act
+    overrides = set(ITERATE_OVERRIDE_KEYS)
+    gate = set(ITERATE_GATE_PARAMETERS)
+
+    # Assert
+    assert overrides | gate == ITERATE_KEYS
+    assert not overrides & gate
+
+
+@pytest.mark.parametrize("overrides", [_VALID_OVERRIDES, {}], ids=["every-cap", "empty"])
+def test_validate_overrides_should_accept_every_overridable_cap(overrides):
+    """Test a valid value for every overridable cap is accepted.
+
+    Given:
+        Overrides setting every cap to a valid value, or no overrides.
+    When:
+        validate_overrides is called.
+    Then:
+        It should return None.
+    """
+    # Act
+    result = validate_overrides(overrides)
+
+    # Assert
+    assert result is None
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    overrides=st.fixed_dictionaries(
+        {}, optional={key: _override_value(key) for key in ITERATE_OVERRIDE_KEYS}
+    )
+)
+def test_validate_overrides_should_accept_any_valid_subset_of_caps(overrides):
+    """Test any subset of caps with valid values is accepted.
+
+    Given:
+        Any subset of the overridable caps, each with a valid value.
+    When:
+        validate_overrides is called.
+    Then:
+        It should not raise.
+    """
+    # Act
+    result = validate_overrides(overrides)
+
+    # Assert
+    assert result is None
+
+
+@pytest.mark.parametrize("overrides", [[], None, "max-rounds=3", 3])
+def test_validate_overrides_should_refuse_a_value_that_is_not_an_object(overrides):
+    """Test overrides that are not a mapping are refused.
+
+    Given:
+        Overrides that are a list, None, a string or a number.
+    When:
+        validate_overrides is called.
+    Then:
+        It should raise ValueError saying they must be an object of caps.
+    """
+    # Act / Assert
+    with pytest.raises(ValueError, match="overrides: must be an object of iterate caps"):
+        validate_overrides(overrides)
+
+
+_GATE_VALUES = {
+    "budget": {"wall-clock": "1h"},
+    "push": "never",
+    "models": {},
+    "control-round": True,
+}
+
+
+@pytest.mark.parametrize(("key", "param"), list(ITERATE_GATE_PARAMETERS.items()))
+def test_validate_overrides_should_name_the_gate_parameter_for_a_gate_answer(key, param):
+    """Test a gate answer passed as an override names its own gate parameter.
+
+    Given:
+        An override setting a key that is a gate answer.
+    When:
+        validate_overrides is called.
+    Then:
+        It should raise ValueError calling it a gate answer and naming the
+        sdlc_iterate_gate parameter that sets it.
+    """
+    # Act / Assert
+    with pytest.raises(ValueError, match=re.escape(f"pass {param} to sdlc_iterate_gate")) as exc:
+        validate_overrides({key: _GATE_VALUES[key]})
+    assert "is a gate answer, not a cap" in str(exc.value)
+
+
+def test_validate_overrides_should_refuse_an_unknown_key():
+    """Test a key that is neither a cap nor a gate answer is refused as unknown.
+
+    Given:
+        An override with a misspelled key.
+    When:
+        validate_overrides is called.
+    Then:
+        It should raise ValueError listing the unknown key.
+    """
+    # Act / Assert
+    with pytest.raises(ValueError, match=r"overrides: unknown keys: \['max-round'\]"):
+        validate_overrides({"max-round": 3})
+
+
+def test_validate_overrides_should_name_the_gate_parameter_before_an_unknown_key():
+    """Test a gate answer is reported ahead of an unknown key.
+
+    Given:
+        Overrides holding a gate answer and an unknown key.
+    When:
+        validate_overrides is called.
+    Then:
+        It should raise naming the push parameter, not the unknown key.
+    """
+    # Act / Assert
+    with pytest.raises(ValueError, match="pass push to sdlc_iterate_gate") as exc:
+        validate_overrides({"push": "never", "bogus": 1})
+    assert "unknown keys" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"max-rounds": 0},
+        {"stall-rounds": True},
+        {"max-remediation-lines": 1.5},
+        {"regression-budget": -0.5},
+        {"churn-share": 0},
+        {"churn-share": 1.5},
+    ],
+)
+def test_validate_overrides_should_refuse_a_malformed_cap_as_the_config_does(overrides):
+    """Test a malformed cap value is refused with the config's message.
+
+    Given:
+        An override whose value the config's iterate section would refuse.
+    When:
+        validate_overrides is called.
+    Then:
+        It should raise ValueError naming the cap under overrides.
+    """
+    # Arrange
+    (key,) = overrides
+
+    # Act / Assert
+    with pytest.raises(ValueError, match=re.escape(f"overrides: 'iterate.{key}' must be")):
+        validate_overrides(overrides)
 
 
 # ---------------------------------------------------------------------------

@@ -60,6 +60,16 @@ ITERATE_KEYS = set(ITERATE_INT_KEYS) | {
     "models",
 }
 ITERATE_BUDGET_KEYS = {"wall-clock", "tokens"}
+# The caps one run may override at the gate, `sdlc_iterate_gate(overrides=…)`.
+# The other `iterate` keys are gate answers with parameters of their own,
+# named here so a refusal can point at the right one.
+ITERATE_OVERRIDE_KEYS = (*ITERATE_INT_KEYS, "regression-budget", "churn-share")
+ITERATE_GATE_PARAMETERS = {
+    "budget": "wall_clock / tokens",
+    "push": "push",
+    "models": "models",
+    "control-round": "control_round",
+}
 PUSH_POLICIES = ("never", "each-round")
 # `iterate.models`: who each model setting applies to, and the values the
 # Agent tool's `model` takes, plus `inherit` — no `model`, so the agent runs
@@ -449,7 +459,31 @@ def _positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _validate_iterate(section: object, path: Path) -> None:
+def validate_overrides(overrides: object) -> None:
+    """Validate one run's cap overrides exactly as the config's ``iterate`` section is.
+
+    Only `ITERATE_OVERRIDE_KEYS` may be overridden; a key that is a gate
+    answer of its own is refused with the gate parameter that sets it, and
+    any other key is refused as unknown. Raises ``ValueError``.
+    """
+    if not isinstance(overrides, dict):
+        raise ValueError("overrides: must be an object of iterate caps")
+    for key in overrides:
+        if key in ITERATE_GATE_PARAMETERS:
+            raise ValueError(
+                f"overrides: {key!r} is a gate answer, not a cap: pass "
+                f"{ITERATE_GATE_PARAMETERS[key]} to sdlc_iterate_gate instead"
+            )
+    unknown = set(overrides) - set(ITERATE_OVERRIDE_KEYS)
+    if unknown:
+        raise ValueError(
+            f"overrides: unknown keys: {sorted(unknown)} "
+            f"(allowed: {sorted(ITERATE_OVERRIDE_KEYS)})"
+        )
+    _validate_iterate(overrides, "overrides")
+
+
+def _validate_iterate(section: object, path: Path | str) -> None:
     """Validate the ``iterate`` section, rejecting unknown keys as the top level does.
 
     The config loads at import, so a section this function lets through with

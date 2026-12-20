@@ -867,6 +867,411 @@ def test_refresh_caps_should_not_report_the_gate_defaults_as_caps():
     assert (refreshed["push"], refreshed["budget"]) == (state["push"], state["budget"])
 
 
+# ---------------------------------------------------------------------------
+# Per-run overrides
+# ---------------------------------------------------------------------------
+
+
+def _hands_off_state(*, caps=None, wall_clock=None, tokens=1_000_000, overrides=None, now=T0):
+    return iterate.new_state(
+        40,
+        caps=caps or _caps(),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock=wall_clock,
+        tokens=tokens,
+        token_counts=True,
+        auto_accept=True,
+        overrides=overrides,
+        now=now,
+    )
+
+
+def _decide(state, kind, id, decision="accepted", rationale="Needed for the finding."):
+    return iterate.record_auto_accept(
+        state, kind=kind, id=id, decision=decision, rationale=rationale, review=1, now=T0
+    )
+
+
+def _snapshot(value):
+    return json.loads(json.dumps(value))
+
+
+def test_apply_overrides_should_return_the_caps_with_each_override_winning():
+    """Test an override replaces its cap in a copy, leaving both inputs alone.
+
+    Given:
+        The package-default caps and an override of max-remediation-lines.
+    When:
+        apply_overrides is called.
+    Then:
+        It should return the caps with 400 lines, leave both inputs unchanged,
+        and share no nested object with the caps.
+    """
+    # Arrange
+    caps = _caps()
+    overrides = {"max-remediation-lines": 400}
+    caps_before, overrides_before = _snapshot(caps), _snapshot(overrides)
+
+    # Act
+    result = iterate.apply_overrides(caps, overrides)
+
+    # Assert
+    assert result == {**_caps(), "max-remediation-lines": 400}
+    assert (caps, overrides) == (caps_before, overrides_before)
+    result["models"]["reviewer"] = "changed"
+    assert caps["models"] == caps_before["models"]
+
+
+@pytest.mark.parametrize("overrides", [None, {}], ids=["none", "empty"])
+def test_apply_overrides_should_return_a_copy_of_the_caps_without_overrides(overrides):
+    """Test no override returns the caps unchanged, as a new object.
+
+    Given:
+        The package-default caps and no overrides (None or empty).
+    When:
+        apply_overrides is called.
+    Then:
+        It should return an equal dict that is not the input.
+    """
+    # Arrange
+    caps = _caps()
+
+    # Act
+    result = iterate.apply_overrides(caps, overrides)
+
+    # Assert
+    assert result == _caps()
+    assert result is not caps
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    overrides=st.fixed_dictionaries(
+        {},
+        optional={
+            key: (
+                st.floats(min_value=0, max_value=5, allow_nan=False)
+                if key == "regression-budget"
+                else st.floats(min_value=0.01, max_value=1, allow_nan=False)
+                if key == "churn-share"
+                else st.integers(min_value=1, max_value=500)
+            )
+            for key in guides.ITERATE_OVERRIDE_KEYS
+        },
+    )
+)
+def test_apply_overrides_should_let_each_override_win_and_keep_every_other_cap(overrides):
+    """Test any valid set of overrides merges over the caps without touching either input.
+
+    Given:
+        The package-default caps and any subset of the override keys with
+        valid values.
+    When:
+        apply_overrides is called.
+    Then:
+        Each overridden key should take its override and every other key
+        keep its cap, neither input should change, and the result should
+        share no nested object with the caps.
+    """
+    # Arrange
+    caps = _caps()
+    caps_before, overrides_before = _snapshot(caps), _snapshot(overrides)
+
+    # Act
+    result = iterate.apply_overrides(caps, overrides)
+
+    # Assert
+    assert set(result) == set(caps)
+    assert all(result[key] == overrides[key] for key in overrides)
+    assert all(result[key] == caps[key] for key in caps if key not in overrides)
+    assert (_snapshot(caps), _snapshot(overrides)) == (caps_before, overrides_before)
+    assert all(result[key] is not caps[key] for key in caps if isinstance(caps[key], (dict, list)))
+
+
+def test_new_state_should_apply_and_record_the_overrides_and_hands_off_mode():
+    """Test the gate records hands-off mode and the overrides, and applies them.
+
+    Given:
+        The package-default caps, hands-off mode and an override of
+        max-remediation-lines.
+    When:
+        new_state is called.
+    Then:
+        The caps should carry the override, the state should record both
+        answers and an empty decision list, and the gate entry should name them.
+    """
+    # Act
+    state = iterate.new_state(
+        40,
+        caps=_caps(),
+        approved_files=["src/**"],
+        push="never",
+        wall_clock=None,
+        tokens=1_000_000,
+        token_counts=True,
+        auto_accept=True,
+        overrides={"max-remediation-lines": 400},
+        now=T0,
+    )
+
+    # Assert
+    assert state["caps"]["max-remediation-lines"] == 400
+    assert state["overrides"] == {"max-remediation-lines": 400}
+    assert state["auto_accept"] is True
+    assert state["auto_accepted"] == []
+    assert state["history"] == [
+        {
+            "at": "2026-01-01T12:00:00Z",
+            "event": "gate",
+            "auto_accept": True,
+            "overrides": {"max-remediation-lines": 400},
+        }
+    ]
+
+
+def test_new_state_should_record_a_plain_gate_without_overrides_or_hands_off_mode():
+    """Test an ordinary gate records neither answer.
+
+    Given:
+        A run gated without hands-off mode or overrides.
+    When:
+        Its state is read.
+    Then:
+        It should have no overrides, hands-off mode off, no decisions, the
+        config's caps, and a gate entry with only its time and event.
+    """
+    # Act
+    state = _state()
+
+    # Assert
+    assert state["overrides"] == {}
+    assert state["auto_accept"] is False
+    assert state["auto_accepted"] == []
+    assert state["caps"] == _caps()
+    assert set(state["history"][0]) == {"at", "event"}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"max-rounds": 0}, "positive integer"),
+        ({"push": "never"}, "gate answer"),
+        ({"max-round": 3}, "unknown keys"),
+    ],
+    ids=["invalid-value", "gate-answer", "unknown-key"],
+)
+def test_new_state_should_raise_on_an_invalid_override(overrides, match):
+    """Test an override is validated as the config is.
+
+    Given:
+        An override with an invalid value, a gate answer's key, or an unknown key.
+    When:
+        new_state is called with it.
+    Then:
+        It should raise ValueError naming the problem.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match=match):
+        iterate.new_state(
+            40,
+            caps=_caps(),
+            approved_files=["src/**"],
+            push="never",
+            wall_clock=None,
+            tokens=1_000_000,
+            token_counts=True,
+            overrides=overrides,
+            now=T0,
+        )
+
+
+def test_amend_gate_should_turn_hands_off_mode_on_and_record_the_change():
+    """Test hands-off mode can be turned on at a resume.
+
+    Given:
+        An ordinary run.
+    When:
+        amend_gate is called with auto_accept=True.
+    Then:
+        The new state should be hands-off with no decisions, the amend entry
+        should record the change, and the input should be unchanged.
+    """
+    # Arrange
+    state = _state()
+    before = _snapshot(state)
+
+    # Act
+    amended = iterate.amend_gate(state, auto_accept=True, now=T0)
+
+    # Assert
+    assert amended["auto_accept"] is True
+    assert amended["auto_accepted"] == []
+    assert amended["history"][-1]["changed"] == {"auto_accept": True}
+    assert state == before
+
+
+def test_amend_gate_should_add_the_decision_list_to_a_state_written_before_hands_off_mode():
+    """Test a state with no hands-off keys gains the decision list when turned on.
+
+    Given:
+        A run state written before hands-off mode existed.
+    When:
+        amend_gate turns hands-off mode on.
+    Then:
+        The state should be hands-off with an empty decision list.
+    """
+    # Arrange
+    state = _state()
+    for key in ("auto_accept", "auto_accepted", "overrides"):
+        del state[key]
+
+    # Act
+    amended = iterate.amend_gate(state, auto_accept=True, now=T0)
+
+    # Assert
+    assert amended["auto_accepted"] == []
+    assert amended["auto_accept"] is True
+
+
+def test_amend_gate_should_record_no_change_for_the_same_hands_off_answer_or_overrides():
+    """Test repeating the recorded answers changes nothing.
+
+    Given:
+        A hands-off run overriding max-rounds to 9.
+    When:
+        amend_gate is called with the same hands-off answer and overrides.
+    Then:
+        The amend entry should record no change.
+    """
+    # Arrange
+    state = _hands_off_state(overrides={"max-rounds": 9})
+
+    # Act
+    amended = iterate.amend_gate(state, auto_accept=True, overrides={"max-rounds": 9}, now=T0)
+
+    # Assert
+    assert amended["history"][-1]["changed"] == {}
+
+
+def test_amend_gate_should_write_new_overrides_into_the_caps():
+    """Test overrides given at a resume are written into the run's caps.
+
+    Given:
+        An ordinary run.
+    When:
+        amend_gate is called with two overrides.
+    Then:
+        The caps should carry both, the state should record them, and the
+        amend entry should name them.
+    """
+    # Arrange
+    overrides = {"max-remediation-lines": 400, "stall-rounds": 4}
+
+    # Act
+    amended = iterate.amend_gate(_state(), overrides=overrides, now=T0)
+
+    # Assert
+    assert amended["caps"]["max-remediation-lines"] == 400
+    assert amended["caps"]["stall-rounds"] == 4
+    assert amended["overrides"] == overrides
+    assert amended["history"][-1]["changed"] == {"overrides": overrides}
+
+
+def test_amend_gate_should_raise_on_an_invalid_override_and_leave_the_state():
+    """Test an invalid override at a resume is refused before anything changes.
+
+    Given:
+        An ordinary run.
+    When:
+        amend_gate is called with an override of the budget, a gate answer.
+    Then:
+        It should raise naming the gate answer and leave the state unchanged.
+    """
+    # Arrange
+    state = _state()
+    before = _snapshot(state)
+
+    # Act & assert
+    with pytest.raises(ValueError, match="gate answer"):
+        iterate.amend_gate(state, overrides={"budget": {"tokens": 1}})
+    assert state == before
+
+
+def test_refresh_caps_should_keep_an_override_whatever_the_config_now_says():
+    """Test a resume's config refresh keeps an overridden cap and reports only the others.
+
+    Given:
+        A hands-off run overriding max-rounds to 9, and a config now setting
+        max-rounds 7 and stall-rounds 4.
+    When:
+        refresh_caps is called.
+    Then:
+        max-rounds should stay 9, stall-rounds become 4, and only stall-rounds
+        be reported as changed.
+    """
+    # Arrange
+    state = _hands_off_state(overrides={"max-rounds": 9})
+
+    # Act
+    refreshed, changed = iterate.refresh_caps(state, _caps(**{"max-rounds": 7, "stall-rounds": 4}))
+
+    # Assert
+    assert refreshed["caps"]["max-rounds"] == 9
+    assert refreshed["caps"]["stall-rounds"] == 4
+    assert changed == {"stall-rounds": {"from": _caps()["stall-rounds"], "to": 4}}
+
+
+def test_refresh_caps_should_refresh_a_state_written_before_overrides_existed():
+    """Test a state with no overrides key refreshes as before.
+
+    Given:
+        A run state written before overrides existed, and a config raising max-rounds to 7.
+    When:
+        refresh_caps is called.
+    Then:
+        It should report max-rounds as changed.
+    """
+    # Arrange
+    state = _state()
+    del state["overrides"]
+
+    # Act
+    _, changed = iterate.refresh_caps(state, _caps(**{"max-rounds": 7}))
+
+    # Assert
+    assert changed == {"max-rounds": {"from": _caps()["max-rounds"], "to": 7}}
+
+
+def test_resume_should_keep_hands_off_mode_and_the_overrides():
+    """Test a resume keeps both gate answers and reports only the config's change.
+
+    Given:
+        A hands-off run overriding max-remediation-lines to 400, escalated on
+        max-rounds, and a config now raising max-rounds to 7.
+    When:
+        It is resumed with that config.
+    Then:
+        It should stay hands-off with its override, and the resume entry
+        should record only max-rounds as changed.
+    """
+    # Arrange
+    escalated = iterate.escalate(
+        _hands_off_state(overrides={"max-remediation-lines": 400}),
+        reason="max-rounds",
+        resume_step="remediate",
+    )
+
+    # Act
+    state = iterate.resume(escalated, caps=_caps(**{"max-rounds": 7}), now=T0)
+
+    # Assert
+    assert state["auto_accept"] is True
+    assert state["overrides"] == {"max-remediation-lines": 400}
+    assert state["caps"]["max-remediation-lines"] == 400
+    assert state["history"][-1]["caps"] == {"max-rounds": {"from": _caps()["max-rounds"], "to": 7}}
+
+
 def test_last_escalation_should_survive_a_repeated_resume():
     """Test a second resume before the loop acted reports the original step.
 
@@ -1508,6 +1913,53 @@ def test_FROZEN_JUDGE_KINDS_should_be_disjoint_from_SCOPE_KINDS():
     # Assert
     assert not frozen & scope
     assert len(frozen | scope) == 9
+
+
+@pytest.mark.parametrize(
+    ("kinds", "expected"),
+    [
+        ([], False),
+        ([iterate.DIFF_LIMIT], True),
+        ([iterate.OUTSIDE_APPROVED_SET, iterate.PUBLIC_CONTRACT], True),
+        ([iterate.DIFF_LIMIT, iterate.SUPPRESSION_ADDED], False),
+        ([iterate.FROZEN_INPUT], False),
+    ],
+    ids=["none", "diff-limit", "scope-pair", "scope-and-judge", "judge"],
+)
+def test_scope_only_should_hold_only_for_scope_violations(kinds, expected):
+    """Test a commit is held for a hands-off decision only when the scope check alone tripped.
+
+    Given:
+        No violations, scope violations, frozen-judge violations, or a mix.
+    When:
+        scope_only is called.
+    Then:
+        It should hold only for a non-empty list of scope violations.
+    """
+    # Arrange
+    violations = [iterate.Violation(kind, "", "") for kind in kinds]
+
+    # Act & assert
+    assert iterate.scope_only(violations) is expected
+
+
+@settings(deadline=None)
+@given(st.lists(st.sampled_from(iterate.SCOPE_KINDS + iterate.FROZEN_JUDGE_KINDS), max_size=6))
+def test_scope_only_should_hold_exactly_when_no_frozen_judge_kind_is_present(kinds):
+    """Test scope_only never lets a frozen-judge violation through.
+
+    Given:
+        Any list of violation kinds from both checks.
+    When:
+        scope_only is called.
+    Then:
+        It should hold exactly when the list is non-empty and holds no frozen-judge kind.
+    """
+    # Act
+    held = iterate.scope_only([iterate.Violation(kind, "", "") for kind in kinds])
+
+    # Assert
+    assert held == (bool(kinds) and not set(kinds) & set(iterate.FROZEN_JUDGE_KINDS))
 
 
 # ---------------------------------------------------------------------------
@@ -3923,6 +4375,861 @@ def test_record_round_should_never_report_clean_while_a_deferral_is_open(deferra
     assert verdict.gating == []
     assert verdict.deferred == ids
     assert {c["id"] for c in verdict.confirm} == set(ids)
+
+
+# ---------------------------------------------------------------------------
+# Hands-off mode (auto-accept): decisions, confirmation, finish, and the stops it keeps
+# ---------------------------------------------------------------------------
+
+
+def _confirm_round():
+    state, verdict = _round(_hands_off_state(), pending=[("B3", "close")])
+    assert verdict.verdict == "confirm"
+    return state
+
+
+def test_record_auto_accept_should_record_the_decision_with_its_round_and_review():
+    """Test a decision is recorded with its normalised rationale, round and review.
+
+    Given:
+        A hands-off run after round 1.
+    When:
+        A scope decision is recorded with a rationale carrying extra whitespace.
+    Then:
+        The new state should hold one entry with the normalised rationale,
+        round 1 and review 1, the history should name it, and the input
+        should be unchanged.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _finding("B1"))
+
+    # Act
+    decided = iterate.record_auto_accept(
+        state,
+        kind="scope",
+        id="abc1234",
+        decision="accepted",
+        rationale="  needed\n for  B1 ",
+        review=1,
+        now=T0,
+    )
+
+    # Assert
+    assert decided["auto_accepted"] == [
+        {
+            "kind": "scope",
+            "id": "abc1234",
+            "decision": "accepted",
+            "rationale": "needed for B1",
+            "round": 1,
+            "review": 1,
+            "at": "2026-01-01T12:00:00Z",
+        }
+    ]
+    assert decided["history"][-1] == {
+        "at": "2026-01-01T12:00:00Z",
+        "event": "auto-accept",
+        "kind": "scope",
+        "id": "abc1234",
+        "decision": "accepted",
+    }
+    assert state["auto_accepted"] == []
+
+
+def test_record_auto_accept_should_record_a_decision_made_before_round_1_at_round_0():
+    """Test a decision made before any review round is recorded at round 0.
+
+    Given:
+        A hands-off run with no round recorded.
+    When:
+        An unexpected-skill decision is recorded.
+    Then:
+        Its entry should carry round 0.
+    """
+    # Act
+    state = _decide(_hands_off_state(), "unexpected-skill", "implement", "resolved")
+
+    # Assert
+    assert state["auto_accepted"][0]["round"] == 0
+
+
+def test_record_auto_accept_should_refuse_a_run_that_is_not_hands_off():
+    """Test a decision needs the user's hands-off yes.
+
+    Given:
+        An ordinary run.
+    When:
+        A scope decision is recorded.
+    Then:
+        It should raise saying the run is not hands-off.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="not hands-off"):
+        _decide(_state(), "scope", "abc1234")
+
+
+@pytest.mark.parametrize(
+    ("build", "match"),
+    [
+        (
+            lambda: iterate.escalate(_hands_off_state(), reason="scope", resume_step="remediate"),
+            "The run is escalated; resume it first",
+        ),
+        (lambda: iterate.finish(_hands_off_state(), condition="clean"), "The run is finished"),
+    ],
+    ids=["escalated", "finished"],
+)
+def test_record_auto_accept_should_refuse_a_run_that_is_not_running(build, match):
+    """Test a decision is refused on an escalated or finished run.
+
+    Given:
+        A hands-off run that escalated or finished.
+    When:
+        A scope decision is recorded.
+    Then:
+        It should raise naming the run's status.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match=match):
+        _decide(build(), "scope", "abc1234")
+
+
+@pytest.mark.parametrize(
+    ("kind", "decision"),
+    [
+        ("scope", "resolved"),
+        ("churn", "applied"),
+        ("confirm", "accepted"),
+        ("residue", "declined"),
+        ("revert-conflict", "accepted"),
+    ],
+)
+def test_record_auto_accept_should_refuse_a_decision_its_kind_does_not_take(kind, decision):
+    """Test each kind takes only its own decisions.
+
+    Given:
+        A hands-off run after round 1 and a kind with a decision it does not take.
+    When:
+        The decision is recorded.
+    Then:
+        It should raise naming the pair.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _finding("B1"))
+
+    # Act & assert
+    with pytest.raises(ValueError, match=re.escape(f"`{kind}` cannot be recorded as `{decision}`")):
+        _decide(state, kind, "B1", decision)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "budget",
+        "max-rounds",
+        "stall-rounds",
+        "max-attempts-per-finding",
+        "max-stage-attempts",
+        "stage-attempts",
+        "regression-trip",
+        "displaced-problem",
+        "frozen-judge",
+        *iterate.FROZEN_JUDGE_KINDS,
+    ],
+)
+def test_record_auto_accept_should_refuse_a_cap_or_frozen_judge_kind(kind):
+    """Test no cap and no frozen-judge trip can be recorded as an auto-accepted decision.
+
+    Given:
+        A hands-off run and a cap, stop condition or frozen-judge kind.
+    When:
+        It is recorded as accepted.
+    Then:
+        It should raise and leave the state unchanged.
+    """
+    # Arrange
+    state = _hands_off_state()
+    before = _snapshot(state)
+
+    # Act & assert
+    with pytest.raises(ValueError, match="cannot be recorded"):
+        _decide(state, kind, "x", "accepted")
+    assert state == before
+
+
+@pytest.mark.parametrize(("id", "rationale"), [("", "ok"), ("x", ""), ("x", "  \n ")])
+def test_record_auto_accept_should_refuse_a_missing_id_or_rationale(id, rationale):
+    """Test a decision needs both an id and a rationale.
+
+    Given:
+        A hands-off run and an empty id, an empty rationale, or a blank one.
+    When:
+        A scope decision is recorded.
+    Then:
+        It should raise saying both are needed.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="needs an id and a rationale"):
+        _decide(_hands_off_state(), "scope", id, "accepted", rationale)
+
+
+def test_record_auto_accept_should_accept_a_confirm_for_an_id_awaiting_the_confirmation():
+    """Test the agent may answer a removal awaiting the batched confirmation.
+
+    Given:
+        A hands-off run whose last round returned confirm with B3 pending.
+    When:
+        A confirm decision declining B3 is recorded.
+    Then:
+        One entry should be recorded with decision declined.
+    """
+    # Act
+    state = _decide(_confirm_round(), "confirm", "B3", "declined")
+
+    # Assert
+    assert [e["decision"] for e in state["auto_accepted"]] == ["declined"]
+
+
+def _no_round():
+    return _hands_off_state()
+
+
+def _continue_round():
+    state, _ = _round(_hands_off_state(), _finding("B1"))
+    return state
+
+
+def _answered_confirm_round():
+    state = _decide(_confirm_round(), "confirm", "B3", "confirmed")
+    state, _ = iterate.record_confirmation(state, confirmed=["B3"], declined=[])
+    return state
+
+
+@pytest.mark.parametrize(
+    "build", [_no_round, _continue_round, _answered_confirm_round], ids=["no-round", "continue", "answered"]
+)
+def test_record_auto_accept_should_refuse_a_confirm_when_no_confirmation_awaits(build):
+    """Test a confirm decision needs an unanswered confirmation.
+
+    Given:
+        A hands-off run with no round, a last round that returned continue,
+        or a confirmation already answered.
+    When:
+        A confirm decision is recorded.
+    Then:
+        It should raise saying there is no confirmation to answer.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="There is no confirmation to answer"):
+        _decide(build(), "confirm", "B3", "confirmed")
+
+
+def test_record_auto_accept_should_refuse_a_confirm_for_an_id_not_awaiting_it():
+    """Test a confirm decision must name an id the confirmation asks about.
+
+    Given:
+        A hands-off run whose confirmation asks about B3.
+    When:
+        A confirm decision for B9 is recorded.
+    Then:
+        It should raise naming B9.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match=re.escape("`B9` does not await")):
+        _decide(_confirm_round(), "confirm", "B9", "confirmed")
+
+
+@pytest.mark.parametrize("kind", ["no-remediation", "no-alternative"])
+def test_record_auto_accept_should_accept_a_missing_remediation_only_for_a_gating_id(kind):
+    """Test a written remediation is recorded only for a finding that gates.
+
+    Given:
+        A hands-off run whose last round gates on B1.
+    When:
+        The decision is recorded for B1, then for B9.
+    Then:
+        The first should be recorded and the second refused naming B9.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _finding("B1"))
+
+    # Act
+    decided = _decide(state, kind, "B1", "applied")
+
+    # Assert
+    assert [e["id"] for e in decided["auto_accepted"]] == ["B1"]
+    with pytest.raises(ValueError, match=re.escape("`B9` does not gate in the last round")):
+        _decide(decided, kind, "B9", "applied")
+
+
+def test_record_auto_accept_should_refuse_a_missing_remediation_before_any_round():
+    """Test a written remediation needs a round that gates on the finding.
+
+    Given:
+        A hands-off run with no round recorded.
+    When:
+        A no-remediation decision for B1 is recorded.
+    Then:
+        It should raise saying B1 does not gate.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match="does not gate"):
+        _decide(_hands_off_state(), "no-remediation", "B1", "applied")
+
+
+def _churned(state, finding="B1", admitted=False):
+    return iterate.record_churn(
+        state, finding, [{"commit": "1" * 40, "share": 0.75}], admitted=admitted, now=T0
+    )
+
+
+def test_record_auto_accept_should_accept_churn_only_for_an_unadmitted_flag_this_round():
+    """Test a churn decision is recorded for a flag this round left unadmitted.
+
+    Given:
+        A hands-off run after round 1 with an unadmitted churn flag on B1.
+    When:
+        A churn decision dropping B1's patch is recorded.
+    Then:
+        It should be recorded.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _B1)
+    state = _churned(state)
+
+    # Act
+    decided = _decide(state, "churn", "B1", "dropped")
+
+    # Assert
+    assert [(e["kind"], e["id"], e["decision"]) for e in decided["auto_accepted"]] == [
+        ("churn", "B1", "dropped")
+    ]
+
+
+def _without_churn():
+    state, _ = _round(_hands_off_state(), _B1)
+    return state
+
+
+def _admitted_churn():
+    return _churned(_without_churn(), admitted=True)
+
+
+def _earlier_rounds_churn():
+    state, _ = _round(_churned(_without_churn()), _B1)
+    return state
+
+
+@pytest.mark.parametrize(
+    "build", [_without_churn, _admitted_churn, _earlier_rounds_churn], ids=["none", "admitted", "earlier-round"]
+)
+def test_record_auto_accept_should_refuse_churn_with_no_open_flag(build):
+    """Test a churn decision needs an unadmitted flag from this round.
+
+    Given:
+        A hands-off run with no churn flag, an admitted one, or one from an
+        earlier round.
+    When:
+        A churn decision for B1 is recorded.
+    Then:
+        It should raise saying B1 carries no churn flag this round.
+    """
+    # Act & assert
+    with pytest.raises(ValueError, match=re.escape("`B1` carries no churn flag this round")):
+        _decide(build(), "churn", "B1", "accepted")
+
+
+def test_auto_accepted_since_last_round_should_return_only_this_rounds_decisions():
+    """Test a decision belongs to the loop round it was made in.
+
+    Given:
+        A scope decision after round 1, then round 2 and another scope decision.
+    When:
+        auto_accepted_since_last_round is called.
+    Then:
+        It should return only the second decision.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _finding("B1"))
+    state = _decide(state, "scope", "aaa")
+    state, _ = _round(state, _finding("B1"))
+    state = _decide(state, "scope", "bbb")
+
+    # Act
+    decisions = iterate.auto_accepted_since_last_round(state)
+
+    # Assert
+    assert [e["id"] for e in decisions] == ["bbb"]
+
+
+def test_auto_accepted_since_last_round_should_leave_out_the_finalize_kinds_unless_asked():
+    """Test the finalize pass's decisions are not seeded into a round.
+
+    Given:
+        After round 1, a residue, an autosquash-conflict and a scope decision.
+    When:
+        auto_accepted_since_last_round is called without and with finalize.
+    Then:
+        Without, only the scope decision; with, all three in order.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state())
+    state = _decide(state, "residue", "src/a.py:3", "accepted")
+    state = _decide(state, "autosquash-conflict", "abc", "resolved")
+    state = _decide(state, "scope", "def", "accepted")
+
+    # Act
+    seeded = iterate.auto_accepted_since_last_round(state)
+    everything = iterate.auto_accepted_since_last_round(state, finalize=True)
+
+    # Assert
+    assert [e["kind"] for e in seeded] == ["scope"]
+    assert [e["kind"] for e in everything] == ["residue", "autosquash-conflict", "scope"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "decision", "waited"),
+    [
+        ("scope", "accepted", True),
+        ("scope", "reverted", False),
+        ("churn", "accepted", True),
+        ("churn", "dropped", False),
+        ("revert-conflict", "resolved", True),
+        ("unexpected-skill", "resolved", True),
+        ("autosquash-conflict", "resolved", False),
+        ("residue", "accepted", False),
+    ],
+)
+def test_unreviewed_auto_accepts_should_wait_only_on_code_changing_decisions(kind, decision, waited):
+    """Test only a decision that changed code waits on a review round.
+
+    Given:
+        A hands-off run after round 1 and one decision of each kind and outcome.
+    When:
+        unreviewed_auto_accepts is called.
+    Then:
+        It should hold the decision exactly when it changed code and a round can review it.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _B1)
+    if kind == "churn":
+        state = _churned(state)
+    state = _decide(state, kind, "B1" if kind == "churn" else "abc1234", decision)
+
+    # Act
+    unreviewed = iterate.unreviewed_auto_accepts(state)
+
+    # Assert
+    assert (state["auto_accepted"][-1] in unreviewed) is waited
+
+
+def test_unreviewed_auto_accepts_should_clear_once_a_later_round_is_recorded():
+    """Test a round recorded after a decision reviews it.
+
+    Given:
+        A scope decision after round 1.
+    When:
+        Round 2 is recorded.
+    Then:
+        No decision should await review.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _finding("B1"))
+    state = _decide(state, "scope", "abc1234")
+
+    # Act
+    state, _ = _round(state)
+
+    # Assert
+    assert iterate.unreviewed_auto_accepts(state) == []
+
+
+def test_unresolved_churn_should_return_this_rounds_unadmitted_flags_without_a_decision():
+    """Test a decided churn flag stops being unresolved, and an admitted one never is.
+
+    Given:
+        Round 1 with unadmitted flags on B1 and B2, an admitted flag on B4,
+        and a churn decision for B2.
+    When:
+        unresolved_churn is called by default and with recorded=False.
+    Then:
+        By default only B1's flag; with recorded=False B1's and B2's; never B4's.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _B1, _finding("B2"), _finding("B4"))
+    state = _churned(state, "B1")
+    state = _churned(state, "B2")
+    state = _churned(state, "B4", admitted=True)
+    state = _decide(state, "churn", "B2", "accepted")
+
+    # Act
+    default = iterate.unresolved_churn(state)
+    unrecorded = iterate.unresolved_churn(state, recorded=False)
+
+    # Assert
+    assert [c["finding"] for c in default] == ["B1"]
+    assert [c["finding"] for c in unrecorded] == ["B1", "B2"]
+
+
+def test_unresolved_churn_should_ignore_an_earlier_rounds_flag():
+    """Test a churn flag belongs to the loop round it was raised in.
+
+    Given:
+        An unadmitted flag in round 1, then round 2.
+    When:
+        unresolved_churn is called.
+    Then:
+        It should return nothing.
+    """
+    # Act & assert
+    assert iterate.unresolved_churn(_earlier_rounds_churn()) == []
+
+
+def test_unresolved_churn_should_read_a_run_that_is_not_hands_off():
+    """Test unresolved_churn reads any run's flags.
+
+    Given:
+        An ordinary run after round 1 with an unadmitted flag on B1.
+    When:
+        unresolved_churn is called.
+    Then:
+        It should return the flag.
+    """
+    # Arrange
+    state, _ = _round(_state(), _B1)
+    state = _churned(state)
+
+    # Act & assert
+    assert [c["finding"] for c in iterate.unresolved_churn(state)] == ["B1"]
+
+
+def test_record_confirmation_should_refuse_a_hands_off_answer_with_no_recorded_decision():
+    """Test a hands-off answer must be recorded as a decision first.
+
+    Given:
+        A hands-off run whose confirmation asks about B3, with no decision recorded.
+    When:
+        record_confirmation confirms B3.
+    Then:
+        It should raise naming B3 and leave the state unchanged.
+    """
+    # Arrange
+    state = _confirm_round()
+    before = _snapshot(state)
+
+    # Act & assert
+    with pytest.raises(ValueError, match=re.escape("no matching decision for `B3`")):
+        iterate.record_confirmation(state, confirmed=["B3"], declined=[])
+    assert state == before
+
+
+def test_record_confirmation_should_refuse_a_hands_off_answer_that_contradicts_its_decision():
+    """Test a hands-off answer must match the decision recorded for it.
+
+    Given:
+        A hands-off run whose B3 was decided declined.
+    When:
+        record_confirmation confirms B3.
+    Then:
+        It should raise naming B3.
+    """
+    # Arrange
+    state = _decide(_confirm_round(), "confirm", "B3", "declined")
+
+    # Act & assert
+    with pytest.raises(ValueError, match="answer as recorded") as raised:
+        iterate.record_confirmation(state, confirmed=["B3"], declined=[])
+    assert "`B3`" in str(raised.value)
+
+
+def test_record_confirmation_should_continue_a_hands_off_run_even_when_nothing_is_declined():
+    """Test a hands-off confirmation always needs one more round.
+
+    Given:
+        A hands-off run whose B3 was decided confirmed.
+    When:
+        record_confirmation confirms B3.
+    Then:
+        It should return continue, leave nothing outstanding, and keep the run running.
+    """
+    # Arrange
+    state = _decide(_confirm_round(), "confirm", "B3", "confirmed")
+
+    # Act
+    state, outcome = iterate.record_confirmation(state, confirmed=["B3"], declined=[])
+
+    # Assert
+    assert outcome == "continue"
+    assert iterate.outstanding(state) == []
+    assert state["status"] == "running"
+
+
+def test_check_clean_finish_should_refuse_while_a_hands_off_decision_awaits_a_round():
+    """Test a decision that changed code holds the clean finish.
+
+    Given:
+        A clean round 1 on a hands-off run, then an accepted scope decision.
+    When:
+        check_clean_finish is called.
+    Then:
+        It should raise naming the decision.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state())
+    state = _decide(state, "scope", "abc1234")
+
+    # Act & assert
+    with pytest.raises(ValueError, match=re.escape("awaits a review round: scope `abc1234` (accepted)")):
+        iterate.check_clean_finish(state)
+
+
+def test_check_clean_finish_should_accept_once_a_later_round_reviewed_the_decision():
+    """Test a round recorded after the decision releases the clean finish.
+
+    Given:
+        An accepted scope decision after a clean round 1, then a clean round 2.
+    When:
+        check_clean_finish is called.
+    Then:
+        It should not raise.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state())
+    state = _decide(state, "scope", "abc1234")
+    state, _ = _round(state)
+
+    # Act & assert
+    iterate.check_clean_finish(state)
+
+
+@pytest.mark.parametrize(
+    ("kind", "decision"),
+    [("scope", "reverted"), ("residue", "accepted"), ("autosquash-conflict", "resolved")],
+)
+def test_check_clean_finish_should_accept_an_undoing_or_finalize_decision_after_a_clean_round(kind, decision):
+    """Test an undoing or finalize-pass decision does not wait on a round.
+
+    Given:
+        A clean round 1 on a hands-off run and an undoing or finalize-pass decision.
+    When:
+        check_clean_finish is called.
+    Then:
+        It should not raise.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state())
+    state = _decide(state, kind, "abc1234", decision)
+
+    # Act & assert
+    iterate.check_clean_finish(state)
+
+
+def test_check_clean_finish_should_accept_an_unexpected_skill_decided_in_the_finalize_pass():
+    """Test an unexpected skill resolved after the last clean round does not wait on a round.
+
+    Given:
+        A clean round 1 on a hands-off run, then an unexpected-skill decision
+        for the finalize pass's PR update.
+    When:
+        check_clean_finish is called.
+    Then:
+        It should not raise, and the decision should be listed but not seeded.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state())
+    state = _decide(state, "unexpected-skill", "pr", "resolved")
+
+    # Act
+    iterate.check_clean_finish(state)
+
+    # Assert
+    assert iterate.auto_accepted_since_last_round(state) == []
+    assert iterate.auto_accepted_since_last_round(state, finalize=True) == state["auto_accepted"]
+
+
+def test_unreviewed_auto_accepts_should_wait_on_an_unexpected_skill_decided_mid_loop():
+    """Test an unexpected skill resolved after a continue verdict waits on the next round.
+
+    Given:
+        A round 1 that returned continue on a hands-off run, then an
+        unexpected-skill decision.
+    When:
+        unreviewed_auto_accepts is called.
+    Then:
+        It should hold the decision.
+    """
+    # Arrange
+    state, _ = _round(_hands_off_state(), _B1)
+    state = _decide(state, "unexpected-skill", "implement", "resolved")
+
+    # Act
+    unreviewed = iterate.unreviewed_auto_accepts(state)
+
+    # Assert
+    assert unreviewed == state["auto_accepted"]
+
+
+def test_check_clean_finish_should_need_a_round_after_a_hands_off_confirmation():
+    """Test the agent's confirmation answers are reviewed by one more round before finishing.
+
+    Given:
+        A hands-off run that answered its confirmation of B3 itself.
+    When:
+        check_clean_finish is called before and after a clean round 2.
+    Then:
+        Before, it should raise naming the confirm decision; after, it should pass.
+    """
+    # Arrange
+    state = _answered_confirm_round()
+
+    # Act & assert
+    with pytest.raises(ValueError, match=re.escape("confirm `B3` (confirmed)")):
+        iterate.check_clean_finish(state)
+    state, _ = _round(state)
+    iterate.check_clean_finish(state)
+
+
+def _play_max_rounds(state):
+    state, _ = _round(state, _finding("B1"), _finding("B2"))
+    state = _decide(state, "scope", "abc1234")
+    return _round(state, _finding("B1"), closed=["B2"])[1]
+
+
+def _play_budget_wall_clock(state):
+    state = _decide(state, "scope", "abc1234")
+    return _round(state, _finding("B1"), now=T0 + timedelta(hours=1))[1]
+
+
+def _play_budget_tokens(state):
+    state = _decide(state, "scope", "abc1234")
+    return _round(state, _finding("B1"), tokens_used=1_000)[1]
+
+
+def _play_stall_rounds(state):
+    state, _ = _round(state, _finding("B1"))
+    state, _ = _round(state, _finding("B2"), rejected=["B1"])
+    state = _decide(state, "scope", "abc1234")
+    return _round(state, _finding("B3"), rejected=["B1", "B2"])[1]
+
+
+def _play_max_attempts(state):
+    state, _ = _round(state, _finding("B1"), _finding("B2"), _finding("B3"))
+    state, _ = _round(state, _finding("B1"), _finding("B3"), closed=["B2"])
+    state = _decide(state, "scope", "abc1234")
+    return _round(state, _finding("B1"), closed=["B3"])[1]
+
+
+def _play_regression_trip(state):
+    state, _ = _round(state, _B1)
+    regression_2 = _attributed("B2", "regression of B1@1 (abc1234)", reference="`src/mod.py:9`")
+    state, _ = _round(state, _B1, regression_2)
+    state = _decide(state, "scope", "abc1234")
+    return _round(state, _B1, regression_2, _attributed("B3", "regression of B1@2 (def5678)"))[1]
+
+
+def _play_displaced_problem(state):
+    state, _ = _round(state, _faceted("B1", "`src/a.py:1`", "correctness", "src", origin="baseline"))
+    state = _decide(state, "scope", "abc1234")
+    return _round(
+        state,
+        _faceted("B1", "`src/a.py:1`", "correctness", "src", origin="baseline"),
+        _faceted("B2", "`src/b.py:3`", "correctness", "src", origin="regression of B1@1 (abc1234)"),
+    )[1]
+
+
+@pytest.mark.parametrize(
+    ("condition", "state_kwargs", "play"),
+    [
+        ("max-rounds", {"caps": _caps(**{"max-rounds": 2, "max-attempts-per-finding": 9})}, _play_max_rounds),
+        ("budget", {"wall_clock": "1h", "tokens": None}, _play_budget_wall_clock),
+        ("budget", {"wall_clock": None, "tokens": 1_000}, _play_budget_tokens),
+        ("stall-rounds", {"caps": _caps(**{"stall-rounds": 2})}, _play_stall_rounds),
+        ("max-attempts-per-finding", {"caps": _caps(**{"max-attempts-per-finding": 2})}, _play_max_attempts),
+        ("regression-trip", {"caps": _caps(**{"regression-floor": 1, "regression-budget": 1.0})}, _play_regression_trip),
+        ("displaced-problem", {}, _play_displaced_problem),
+    ],
+    ids=[
+        "max-rounds",
+        "budget-wall-clock",
+        "budget-tokens",
+        "stall-rounds",
+        "max-attempts-per-finding",
+        "regression-trip",
+        "displaced-problem",
+    ],
+)
+def test_record_round_should_still_stop_a_hands_off_run_on_each_cap(condition, state_kwargs, play):
+    """Test hands-off mode resolves no cap: each still stops the run.
+
+    Given:
+        A hands-off run set up to trip one cap, with an auto-accepted decision
+        recorded before its final round.
+    When:
+        The final round is recorded.
+    Then:
+        It should stop on that cap, and the run should still be hands-off.
+    """
+    # Arrange
+    state = _hands_off_state(**state_kwargs)
+
+    # Act
+    verdict = play(state)
+
+    # Assert
+    assert (verdict.verdict, verdict.condition) == ("stop", condition)
+    assert state["auto_accept"] is True
+
+
+def test_record_round_should_stop_a_hands_off_run_at_the_overridden_max_rounds():
+    """Test an override of max-rounds replaces the config's cap for the run.
+
+    Given:
+        A hands-off run whose config sets max-rounds 2, overridden to 3.
+    When:
+        Three rounds are recorded, each closing the previous round's finding.
+    Then:
+        Round 2 should continue and round 3 stop on max-rounds.
+    """
+    # Arrange
+    state = _hands_off_state(
+        caps=_caps(**{"max-rounds": 2, "max-attempts-per-finding": 9}), overrides={"max-rounds": 3}
+    )
+    state, _ = _round(state, _finding("B1"))
+
+    # Act
+    state, second = _round(state, _finding("B2"), closed=["B1"])
+    state, third = _round(state, _finding("B3"), closed=["B2"])
+
+    # Assert
+    assert second.verdict == "continue"
+    assert (third.verdict, third.condition) == ("stop", "max-rounds")
+
+
+@pytest.mark.parametrize("stage", iterate.RETRIED_STAGES)
+def test_record_stage_should_still_escalate_a_hands_off_run_at_max_stage_attempts(stage):
+    """Test hands-off mode does not lift the stage-attempts cap.
+
+    Given:
+        A hands-off run with max-stage-attempts 3.
+    When:
+        The stage fails three times in a row.
+    Then:
+        It should retry twice and then escalate with reason stage-attempts at that stage.
+    """
+    # Arrange
+    state = _hands_off_state(caps=_caps(**{"max-stage-attempts": 3}))
+    outcomes = []
+
+    # Act
+    for _ in range(3):
+        state, outcome = iterate.record_stage(state, stage=stage, passed=False)
+        outcomes.append(outcome)
+
+    # Assert
+    assert outcomes == ["retry", "retry", "escalate"]
+    assert state["status"] == "escalated"
+    assert state["escalation"]["reason"] == "stage-attempts"
+    assert state["escalation"]["resume_step"] == stage
 
 
 # ---------------------------------------------------------------------------
@@ -8455,6 +9762,101 @@ def test_residue_in_text_should_find_nothing_in_a_rendered_per_round_block(resid
 
     # Assert
     assert hits == []
+
+
+def test_scrub_residue_should_replace_chain_ids_and_run_paths_and_keep_the_rest(residue_state):
+    """Test a rationale loses the chain's ids and the run's paths and keeps everything else.
+
+    Given:
+        Text naming B1 and a round document of issue #40, beside B10 and xB1.
+    When:
+        scrub_residue is called with the run's state.
+    Then:
+        B10 and xB1 should survive, B1 and the run's path prefixes should be
+        replaced, and the result should carry no id or path hit.
+    """
+    # Arrange
+    text = "B1 fixed per .sdlc/reviews/issue-#40/review-1/round-1.md; B10 and xB1 kept"
+
+    # Act
+    result = iterate.scrub_residue(text, residue_state)
+
+    # Assert
+    assert result == "… fixed per …/…round-1.md; B10 and xB1 kept"
+    assert not re.search(r"\bB1\b", result)
+    assert ".sdlc/reviews/issue-#40" not in result
+    assert iterate.residue_in_text(result, residue_state, kinds=("id", "path")) == []
+
+
+def test_scrub_residue_should_leave_a_phrase_and_another_runs_path(residue_state):
+    """Test only ids and this run's paths are scrubbed.
+
+    Given:
+        Text with a loop phrase, another issue's review path and another review's round path.
+    When:
+        scrub_residue is called.
+    Then:
+        It should return the text unchanged.
+    """
+    # Arrange
+    text = "Fixed per review. See .sdlc/reviews/issue-#41/ and review-2/round-1.md."
+
+    # Act & assert
+    assert iterate.scrub_residue(text, residue_state) == text
+
+
+def test_scrub_residue_should_use_the_ids_given():
+    """Test the ids passed replace the chain's.
+
+    Given:
+        A state with no rounds and the ids [B1].
+    When:
+        scrub_residue is called on "B1 and A1".
+    Then:
+        B1 should be replaced and A1 kept.
+    """
+    # Act
+    result = iterate.scrub_residue("B1 and A1", {"issue": 40, "rounds": []}, ids=["B1"])
+
+    # Assert
+    assert result == "… and A1"
+
+
+_SCRUB_STATE = {"issue": 40, "rounds": [{"document": ".sdlc/reviews/issue-#40/review-1/round-1.md"}]}
+_SCRUB_IDS = ["B1", "A1", "B3", "I4"]
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    st.lists(
+        st.one_of(
+            st.sampled_from(
+                [
+                    *_SCRUB_IDS,
+                    ".sdlc/reviews/issue-#40/",
+                    ".sdlc/iterate/issue-#40/state.json",
+                    "review-1/iterate.json",
+                ]
+            ),
+            st.text(st.sampled_from("x_1 .-(/")),
+        )
+    ).map("".join)
+)
+def test_scrub_residue_should_leave_no_id_or_path_hit(text):
+    """Test the scrubbed text always passes the lint's id and path checks.
+
+    Given:
+        Any text built from the chain's ids, the run's paths and filler.
+    When:
+        scrub_residue is called.
+    Then:
+        residue_in_text should find no id or path hit in the result.
+    """
+    # Act
+    result = iterate.scrub_residue(text, _SCRUB_STATE, ids=_SCRUB_IDS)
+
+    # Assert
+    assert iterate.residue_in_text(result, _SCRUB_STATE, kinds=("id", "path"), ids=_SCRUB_IDS) == []
 
 
 class TestResidueHit:
