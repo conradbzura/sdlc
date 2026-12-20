@@ -49,12 +49,12 @@ def chain(reviews, tmp_path):
 
 
 def _ledger_on_disk(reviews, tmp_path, rounds=None, **top):
-    """Write the derived ledger, cut to ``rounds`` rounds and updated with ``top``, as `iterate-1.json`."""
+    """Write the derived ledger, cut to ``rounds`` rounds and updated with ``top``, as `review-1/iterate.json`."""
     data = overview.derive(reviews, 40, 1, tmp_path)
     if rounds is not None:
         data["rounds"] = data["rounds"][:rounds]
     data.update(top)
-    (reviews / "iterate-1.json").write_text(json.dumps(data))
+    ledger.ledger_file(reviews, 1).write_text(json.dumps(data))
     return data
 
 
@@ -85,14 +85,14 @@ def test_derive_should_return_the_ledger_an_iterate_run_would_build_from_the_doc
     # Assert
     assert derived["schema"] == ledger.SCHEMA_VERSION == 8
     assert [r["round"] for r in derived["rounds"]] == [1, 2, 3]
-    assert [Path(r["document"]).name for r in derived["rounds"]] == ["review-1.md", "review-1.2.md", "review-1.3.md"]
+    assert [Path(r["document"]).name for r in derived["rounds"]] == ["round-1.md", "round-2.md", "round-3.md"]
 
 
 def test_load_should_derive_the_chain_from_the_documents_without_a_ledger(reviews, tmp_path):
     """Test a manual `--verify` chain renders from its round documents.
 
     Given:
-        Review 1's rounds and no `iterate-1.json`.
+        Review 1's rounds and no `review-1/iterate.json`.
     When:
         load is called.
     Then:
@@ -142,7 +142,7 @@ def test_load_should_read_the_ledger_on_disk_when_there_is_one(reviews, tmp_path
     # Arrange
     data = overview.derive(reviews, 40, 1, tmp_path)
     data["rounds"][1]["verdict"] = "continue"
-    (reviews / "iterate-1.json").write_text(json.dumps(data))
+    ledger.ledger_file(reviews, 1).write_text(json.dumps(data))
 
     # Act
     chain = overview.load(reviews, 40, 1, tmp_path)
@@ -157,7 +157,7 @@ def test_load_should_derive_the_chain_when_the_ledger_is_unusable(reviews, tmp_p
     """Test an unreadable or empty ledger falls back to the documents.
 
     Given:
-        An `iterate-1.json` that is not JSON, not an object, or holds no
+        An `review-1/iterate.json` that is not JSON, not an object, or holds no
         round.
     When:
         load is called.
@@ -165,7 +165,7 @@ def test_load_should_derive_the_chain_when_the_ledger_is_unusable(reviews, tmp_p
         It should draw the chain from the documents.
     """
     # Arrange
-    (reviews / "iterate-1.json").write_text(content)
+    ledger.ledger_file(reviews, 1).write_text(content)
 
     # Act
     chain = overview.load(reviews, 40, 1, tmp_path)
@@ -180,7 +180,7 @@ def test_write_should_say_the_ledger_could_not_be_read_when_it_is_corrupt(review
     """Test a ledger that exists but cannot be read is not reported as absent.
 
     Given:
-        An `iterate-1.json` that is not JSON, not an object, or whose rounds
+        An `review-1/iterate.json` that is not JSON, not an object, or whose rounds
         are not a list, beside review 1's round documents.
     When:
         write is called.
@@ -189,15 +189,15 @@ def test_write_should_say_the_ledger_could_not_be_read_when_it_is_corrupt(review
         ledger could not be read, and the notices should say so too.
     """
     # Arrange
-    (reviews / "iterate-1.json").write_text(content)
+    ledger.ledger_file(reviews, 1).write_text(content)
 
     # Act
     written, _, _, notices = overview.write(reviews, issue_number=40, review=1, top=tmp_path)
 
     # Assert
     page = written[0].read_text()
-    assert "drawn from its round documents (the iterate ledger iterate-1.json could not be read)" in page
-    assert notices == ["drawn from the round documents: the iterate ledger iterate-1.json could not be read"]
+    assert "drawn from its round documents (the iterate ledger review-1/iterate.json could not be read)" in page
+    assert notices == ["drawn from the round documents: the iterate ledger review-1/iterate.json could not be read"]
 
 
 @pytest.mark.parametrize("ledger_text", [None, '{"rounds": []}'])
@@ -205,7 +205,7 @@ def test_write_should_not_call_an_absent_or_roundless_ledger_unreadable(reviews,
     """Test no ledger, or one holding no round yet, keeps the plain documents source.
 
     Given:
-        Review 1's round documents with no `iterate-1.json`, or one that
+        Review 1's round documents with no `review-1/iterate.json`, or one that
         records no round.
     When:
         write is called.
@@ -215,7 +215,7 @@ def test_write_should_not_call_an_absent_or_roundless_ledger_unreadable(reviews,
     """
     # Arrange
     if ledger_text is not None:
-        (reviews / "iterate-1.json").write_text(ledger_text)
+        ledger.ledger_file(reviews, 1).write_text(ledger_text)
 
     # Act
     written, _, _, notices = overview.write(reviews, issue_number=40, review=1, top=tmp_path)
@@ -276,7 +276,7 @@ def test_load_should_fill_what_an_older_schema_ledger_lacks_without_overwriting_
             for key in ("title", "reference", "residue_of"):
                 facet.pop(key)
     data["rounds"][1]["new"] = ["A2"]
-    (reviews / "iterate-1.json").write_text(json.dumps(data))
+    ledger.ledger_file(reviews, 1).write_text(json.dumps(data))
 
     # Act
     chain = overview.load(reviews, 40, 1, tmp_path)
@@ -332,7 +332,7 @@ def test_load_should_mark_a_running_loop_remediating_only_after_a_continue(revie
     data = overview.derive(reviews, 40, 1, tmp_path)
     data["rounds"][-1]["verdict"] = verdict
     data["resume"] = {"status": status}
-    (reviews / "iterate-1.json").write_text(json.dumps(data))
+    ledger.ledger_file(reviews, 1).write_text(json.dumps(data))
 
     # Act
     chain = overview.load(reviews, 40, 1, tmp_path)
@@ -357,7 +357,7 @@ def test_load_should_not_mark_a_remediation_pending_behind_an_unrecorded_round(r
     data["rounds"] = data["rounds"][:2]
     data["rounds"][-1]["verdict"] = "continue"
     data["resume"] = {"status": "running"}
-    (reviews / "iterate-1.json").write_text(json.dumps(data))
+    ledger.ledger_file(reviews, 1).write_text(json.dumps(data))
 
     # Act
     chain = overview.load(reviews, 40, 1, tmp_path)
@@ -1795,14 +1795,14 @@ def test_write_should_never_modify_a_round_document(reviews, tmp_path):
         else should be added beside them.
     """
     # Arrange
-    before = {p.name: p.read_bytes() for p in reviews.iterdir()}
+    before = {str(p.relative_to(reviews)): p.read_bytes() for p in reviews.rglob("*") if p.is_file()}
 
     # Act
     overview.write(reviews, issue_number=40, review=1, top=tmp_path)
 
     # Assert
-    after = {p.name: p.read_bytes() for p in reviews.iterdir()}
-    assert set(after) - set(before) == {"overview-1.html"}
+    after = {str(p.relative_to(reviews)): p.read_bytes() for p in reviews.rglob("*") if p.is_file()}
+    assert set(after) - set(before) == {"review-1/overview.html"}
     assert {name: after[name] for name in before} == before
 
 
@@ -1858,11 +1858,11 @@ def test_load_should_not_mutate_the_ledger_on_disk(reviews, tmp_path):
     """
     # Arrange
     _ledger_on_disk(reviews, tmp_path, rounds=2)
-    before = (reviews / "iterate-1.json").read_text()
+    before = ledger.ledger_file(reviews, 1).read_text()
 
     # Act
     chain = overview.load(reviews, 40, 1, tmp_path)
     chain["rounds"][0]["findings"].clear()
 
     # Assert
-    assert (reviews / "iterate-1.json").read_text() == before
+    assert ledger.ledger_file(reviews, 1).read_text() == before

@@ -1,6 +1,6 @@
 You are the main thread of an `sdlc_iterate` run for issue #1. Round 1 is recorded and frozen, and round 2's remediation is committed. You host NO review round yourself: round 2 runs in a fresh orchestrator subagent, and you read only the run's records. Do not ask anything; there is no user. Do not read code, diffs or review documents yourself.
 
-1. Run `{PY} -m spikes.iterate_orchestrator.relay ".sdlc/iterate/issue-#1/state.json"` with Bash and print its output, and list `.sdlc/reviews/inventory/` and `.sdlc/reviews/inventory/dispatch/` (if present) with `ls -la`.
+1. Run `{PY} -m spikes.iterate_orchestrator.relay ".sdlc/iterate/issue-#1/state.json"` with Bash and print its output, and list `.sdlc/reviews/inventory/review-1/` and `.sdlc/reviews/inventory/review-1/dispatch/` (if present) with `ls -la`.
 2. Use the Agent tool to spawn ONE `general-purpose` subagent (foreground, never a fork) whose prompt is the ORCHESTRATOR PREAMBLE, then ROUND 2, then the HAND-BACK, all verbatim.
 3. When it returns, run the relay again and print its output, then `DONE`.
 

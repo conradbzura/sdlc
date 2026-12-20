@@ -402,14 +402,39 @@ def test_mint_should_release_an_abandoned_round_for_the_same_document(tmp_path):
 
 
 def test_locate_should_find_a_record_under_any_review_directory(tmp_path):
-    """Test a token is found without knowing its review directory.
+    """Test a token is found without knowing its target or review directory.
 
     Given:
-        A token minted under one review directory of a root.
+        A token minted under review 3 of one target directory of a root.
     When:
-        locate is called with the token and the root.
+        locate is called with the token and the reviews root, and with the
+        token and the target directory.
     Then:
-        It should return that record's path.
+        It should return that record's path either way.
+    """
+    # Arrange
+    review = tmp_path / "issue-#7" / "review-3"
+    token = mint(review, at=_AT, document=(review / "round-1.md").as_posix())
+
+    # Act
+    from_root = locate(token, tmp_path)
+    from_target = locate(token, tmp_path / "issue-#7")
+
+    # Assert
+    assert from_root == record_path(review, token)
+    assert from_target == record_path(review, token)
+
+
+def test_locate_should_not_find_a_record_outside_a_review_directory(tmp_path):
+    """Test a record minted directly under a target directory is not located.
+
+    Given:
+        A token minted under a target directory rather than a review-<N>/
+        directory inside it.
+    When:
+        locate is called with the token and the reviews root.
+    Then:
+        It should return None.
     """
     # Arrange
     token = mint(tmp_path / "issue-#7", at=_AT, document="d.md")
@@ -418,7 +443,7 @@ def test_locate_should_find_a_record_under_any_review_directory(tmp_path):
     found = locate(token, tmp_path)
 
     # Assert
-    assert found == record_path(tmp_path / "issue-#7", token)
+    assert found is None
 
 
 @pytest.mark.parametrize("token", ["", "XYZ", "0123456789ABCDEF", "../../etc", "*", 5, "fedcba9876543210"])
@@ -433,7 +458,7 @@ def test_locate_should_return_none_when_the_token_is_malformed_or_unknown(tmp_pa
         It should return None.
     """
     # Arrange
-    mint(tmp_path / "issue-#7", at=_AT, document="d.md")
+    mint(tmp_path / "issue-#7" / "review-1", at=_AT, document="d.md")
 
     # Act & assert
     assert locate(token, tmp_path) is None
@@ -1056,6 +1081,35 @@ def test_release_should_return_the_released_paths_and_free_the_document(tmp_path
     assert released == [record_path(tmp_path, token)]
     assert records_for(document) == []
     check_sealed(document, {})
+
+
+def test_release_should_leave_another_reviews_records_alone(tmp_path):
+    """Test releasing one review's round never touches another review's records.
+
+    Given:
+        Review 1 and review 2 of one target, each with an unfinalized record
+        for its own round-1.md, the same file name in different review
+        directories.
+    When:
+        release is called for review 2's round-1.md.
+    Then:
+        Only review 2's record should be released; review 1's should still
+        name its document.
+    """
+    # Arrange
+    target = tmp_path / "issue-#7"
+    first = target / "review-1" / "round-1.md"
+    second = target / "review-2" / "round-1.md"
+    kept = mint(first.parent, at=_AT, document=first.as_posix())
+    dropped = mint(second.parent, at=_AT, document=second.as_posix())
+
+    # Act
+    released = release(second, by="conversion")
+
+    # Assert
+    assert released == [record_path(second.parent, dropped)]
+    assert record_path(first.parent, kept).is_file()
+    assert [path for path, _ in records_for(first)] == [record_path(first.parent, kept)]
 
 
 def test_check_sealed_should_pass_a_round_minted_after_an_abandoned_one(tmp_path):

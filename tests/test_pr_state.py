@@ -134,6 +134,30 @@ _ISSUE_LEVEL_FINDING = textwrap.dedent(
 )
 
 
+def _write_round(directory, review, round, text):
+    """Write ``text`` as round ``round`` of review ``review`` and return its path."""
+    path = pr_state.round_path(Path(directory), review, round)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def _fake_gh_process(responses):
+    """Build a fake ``subprocess.run`` that answers each ``gh`` command from ``responses``.
+
+    ``responses`` maps a tuple of gh args (without ``gh``) to its stdout; an
+    unmapped command fails the test.
+    """
+
+    def fake(command, **kwargs):
+        key = tuple(command[1:])
+        if command[0] != "gh" or key not in responses:
+            raise AssertionError(f"unexpected command: {command}")
+        return subprocess.CompletedProcess(command, 0, stdout=responses[key], stderr="")
+
+    return fake
+
+
 def _make_fake_run_gh(responses):
     """Build a fake _run_gh that maps argument tuples to canned outputs.
 
@@ -365,7 +389,7 @@ def test_dispatch_should_load_latest_local_review_for_issue(tmp_path, monkeypatc
     """Test dispatch loads the latest local review document for an issue.
 
     Given:
-        Issue 7 has a local review-1.md with a blocking finding.
+        Issue 7 has a local review-1/round-1.md with a blocking finding.
     When:
         dispatch(7) is called with the default review selector.
     Then:
@@ -375,7 +399,7 @@ def test_dispatch_should_load_latest_local_review_for_issue(tmp_path, monkeypatc
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
 
     def fail(args, allow_failure=False):
         raise AssertionError(f"dispatch should not call gh: {args}")
@@ -398,7 +422,7 @@ def test_dispatch_should_load_explicit_iteration_when_review_is_int(
     """Test dispatch loads the given iteration when review is an int.
 
     Given:
-        Issue 7 has review-1.md and review-2.md.
+        Issue 7 has review-1/round-1.md and review-2/round-1.md.
     When:
         dispatch(7, review=1) is called.
     Then:
@@ -408,9 +432,9 @@ def test_dispatch_should_load_explicit_iteration_when_review_is_int(
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
     second = _BLOCKING_FINDING.replace("### B1", "### B2")
-    (directory / "review-2.md").write_text(_review_document(blocking=second))
+    _write_round(directory, 2, 1, _review_document(blocking=second))
 
     # Act
     result = pr_state.dispatch(7, review=1)
@@ -425,7 +449,7 @@ def test_dispatch_should_raise_when_explicit_iteration_missing(tmp_path, monkeyp
     """Test dispatch raises ValueError for a missing explicit iteration.
 
     Given:
-        Issue 7 has only review-1.md.
+        Issue 7 has only review-1/round-1.md.
     When:
         dispatch(7, review=9) is called.
     Then:
@@ -435,7 +459,7 @@ def test_dispatch_should_raise_when_explicit_iteration_missing(tmp_path, monkeyp
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
     responses = {
         ("repo", "view", "--json", _REPO_VIEW_FIELDS): _REPO_NOT_FORK,
         ("pr", "view", "7", "--json", "number,headRefName,url"): None,
@@ -487,7 +511,7 @@ def test_dispatch_should_convert_when_review_is_a_pr_url(tmp_path, monkeypatch, 
     # Assert
     assert isinstance(result, ReviewFindings)
     assert result.issue_number == 7
-    assert (tmp_path / ".sdlc" / "reviews" / "issue-#7" / "review-1.md").is_file()
+    assert (tmp_path / ".sdlc" / "reviews" / "issue-#7" / "review-1" / "round-1.md").is_file()
 
 
 def test_dispatch_should_raise_for_malformed_pr_url(mocker):
@@ -1934,7 +1958,6 @@ def test_parse_review_document_should_keep_an_em_dash_inside_a_blocking_title(
     )
 
 
-
 def test_render_outline_should_keep_the_enumeration_and_drop_the_bodies(tmp_path):
     """Test the outline carries every finding but none of their prose.
 
@@ -2551,18 +2574,22 @@ def test_render_outline_should_keep_an_unnumbered_cross_cutting_section(tmp_path
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("review-3.md", 3),
-        (".sdlc/reviews/issue-#40/review-3.2.md", 3),
-        ("review-3.meta.json", None),
-        ("notes.md", None),
-        ("review-x.md", None),
+        ("review-3/round-1.md", 3),
+        (".sdlc/reviews/issue-#40/review-3/round-2.md", 3),
+        ("review-3/round-1.meta.json", None),
+        ("review-3/overview.html", None),
+        ("review-3/notes.md", None),
+        ("round-1.md", None),
+        ("review-x/round-1.md", None),
     ],
 )
 def test_iteration_of_should_name_the_review_a_round_document_belongs_to(name, expected):
     """Test the round-file naming is read in one place.
 
     Given:
-        A round-1 name, a later-round path, a metadata file and two other names.
+        A round-1 path, a later-round path, a metadata file, another file in a
+        review directory, a round name outside one, and a non-numeric review
+        directory.
     When:
         iteration_of is called.
     Then:
@@ -2587,26 +2614,24 @@ _directory_prefixes = st.lists(
 
 @given(
     review=st.integers(min_value=1),
-    round=st.none() | st.integers(min_value=2),
+    round=st.integers(min_value=1),
     prefix=_directory_prefixes,
 )
 @settings(max_examples=100)
 def test_iteration_of_should_recover_the_review_number_from_any_round_document_name(
     review, round, prefix
 ):
-    """Test every round document's name yields the review it belongs to.
+    """Test every round document's path yields the review it belongs to.
 
     Given:
-        Any review number N >= 1, no round or any round k >= 2, and any
-        directory prefix.
+        Any review number N >= 1, any round k >= 1, and any directory prefix.
     When:
-        iteration_of is called on `<prefix>review-N.md` or
-        `<prefix>review-N.k.md`.
+        iteration_of is called on `<prefix>review-N/round-k.md`.
     Then:
         It should return N.
     """
     # Arrange
-    name = f"review-{review}.md" if round is None else f"review-{review}.{round}.md"
+    name = f"review-{review}/round-{round}.md"
 
     # Act
     result = pr_state.iteration_of(prefix + name)
@@ -2617,7 +2642,7 @@ def test_iteration_of_should_recover_the_review_number_from_any_round_document_n
 
 @given(
     review=st.integers(min_value=1),
-    round=st.none() | st.integers(min_value=2),
+    round=st.integers(min_value=1),
     prefix=_directory_prefixes,
     ending=st.sampled_from([".meta.json", ".bak", ".md.bak", ".x.md", ".1.2.md"]),
 )
@@ -2628,16 +2653,16 @@ def test_iteration_of_should_return_none_for_any_other_ending_of_a_round_stem(
     """Test a name that only begins like a round document is not one.
 
     Given:
-        Any round document stem `review-N` or `review-N.k`, under any
-        directory prefix, ending in something other than `.md`: a metadata
-        suffix, a backup suffix, or an extra dot segment.
+        Any round document stem `review-N/round-k`, under any directory
+        prefix, ending in something other than `.md`: a metadata suffix, a
+        backup suffix, or an extra dot segment.
     When:
         iteration_of is called on it.
     Then:
         It should return None.
     """
     # Arrange
-    stem = f"review-{review}" if round is None else f"review-{review}.{round}"
+    stem = f"review-{review}/round-{round}"
     # Act
     result = pr_state.iteration_of(prefix + stem + ending)
 
@@ -2666,16 +2691,28 @@ def test_iterations_should_count_each_review_once_across_its_round_files(tmp_pat
     """Test a review's later rounds contribute its number once, and other files nothing.
 
     Given:
-        review-1.md, review-3.md, review-3.2.md and review-3.10.md, plus
-        review-x.md and notes.md.
+        review-1/round-1.md, review-3/round-1.md, review-3/round-2.md and
+        review-3/round-10.md, plus review-5/round-2.md with no round 1,
+        review-x/round-1.md and notes.md.
     When:
         iterations is called with that directory.
     Then:
-        It should return [1, 3].
+        It should return [1, 3]: a review directory without round 1 is not a
+        review.
     """
     # Arrange
-    for name in ["review-1.md", "review-3.md", "review-3.2.md", "review-3.10.md", "review-x.md", "notes.md"]:
-        (tmp_path / name).write_text("# Review\n")
+    for name in [
+        "review-1/round-1.md",
+        "review-3/round-1.md",
+        "review-3/round-2.md",
+        "review-3/round-10.md",
+        "review-5/round-2.md",
+        "review-x/round-1.md",
+        "notes.md",
+    ]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# Review\n")
 
     # Act
     found = pr_state.iterations(7, tmp_path)
@@ -2684,37 +2721,58 @@ def test_iterations_should_count_each_review_once_across_its_round_files(tmp_pat
     assert found == [1, 3]
 
 
-# Sets of (review, round) pairs; `_round_name` writes each as its round file.
+def test_iterations_should_not_count_a_review_directory_holding_only_a_dispatch_record(tmp_path):
+    """Test an interrupted round's directory consumes no review number.
+
+    Given:
+        review-1/round-1.md, and a review-2/ holding only a dispatch record.
+    When:
+        iterations is called with that directory.
+    Then:
+        It should return [1].
+    """
+    # Arrange
+    _write_round(tmp_path, 1, 1, "# Review\n")
+    dispatch_record.mint(
+        pr_state.review_dir(tmp_path, 2),
+        at=_AT,
+        document=pr_state.round_path(tmp_path, 2, 1).as_posix(),
+    )
+
+    # Act
+    found = pr_state.iterations(7, tmp_path)
+
+    # Assert
+    assert found == [1]
+
+
+# Sets of (review, round) pairs; `_write_round` writes each as its round file.
 _review_rounds = st.sets(st.tuples(st.integers(1, 30), st.integers(1, 12)), max_size=12)
-
-
-def _round_name(review, round):
-    return f"review-{review}.md" if round == 1 else f"review-{review}.{round}.md"
 
 
 @given(_review_rounds)
 @settings(max_examples=100)
 def test_iterations_should_return_the_sorted_unique_reviews_of_any_round_files(pairs):
-    """Test the iteration numbers are exactly the reviews named, sorted, each once.
+    """Test the iteration numbers are exactly the reviews with a round 1, sorted, each once.
 
     Given:
-        Any set of `review-<n>.md` and `review-<n>.<k>.md` names.
+        Any set of `review-<n>/round-<k>.md` files.
     When:
         iterations is called on a directory holding them.
     Then:
-        It should return the sorted, distinct `<n>` of those names.
+        It should return the sorted, distinct `<n>` whose round 1 is present.
     """
     # Arrange
     with tempfile.TemporaryDirectory() as raw:
         directory = Path(raw)
         for review, round in pairs:
-            (directory / _round_name(review, round)).write_text("# Review\n")
+            _write_round(directory, review, round, "# Review\n")
 
         # Act
         found = pr_state.iterations(7, directory)
 
     # Assert
-    assert found == sorted({review for review, _ in pairs})
+    assert found == sorted({review for review, round in pairs if round == 1})
 
 
 def test_rounds_should_be_empty_when_the_directory_is_missing(tmp_path):
@@ -2734,20 +2792,32 @@ def test_rounds_should_be_empty_when_the_directory_is_missing(tmp_path):
     assert found == []
 
 
-def test_rounds_should_list_round_one_only_from_the_plain_review_file(tmp_path):
-    """Test round 1 is review-N.md alone; review-N.1.md and other reviews' files are not rounds.
+def test_rounds_should_list_only_canonical_round_names_of_the_review(tmp_path):
+    """Test a round is round-<k>.md alone; round-0.md, round-02.md and other reviews' files are not rounds.
 
     Given:
-        review-2.md, review-2.1.md, review-2.3.md, review-2.notes.md,
-        review-20.2.md and review-1.4.md.
+        review-2/ holding round-1.md, round-0.md, round-02.md, round-3.md,
+        round-3.meta.json and notes.md, plus review-20/round-2.md and
+        review-1/round-4.md.
     When:
         rounds is called for review 2.
     Then:
         It should return [1, 3].
     """
     # Arrange
-    for name in ["review-2.md", "review-2.1.md", "review-2.3.md", "review-2.notes.md", "review-20.2.md", "review-1.4.md"]:
-        (tmp_path / name).write_text("# Review\n")
+    for name in [
+        "review-2/round-1.md",
+        "review-2/round-0.md",
+        "review-2/round-02.md",
+        "review-2/round-3.md",
+        "review-2/round-3.meta.json",
+        "review-2/notes.md",
+        "review-20/round-2.md",
+        "review-1/round-4.md",
+    ]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# Review\n")
 
     # Act
     found = pr_state.rounds(tmp_path, 2)
@@ -2756,18 +2826,18 @@ def test_rounds_should_list_round_one_only_from_the_plain_review_file(tmp_path):
     assert found == [1, 3]
 
 
-def test_rounds_should_omit_round_one_when_the_plain_review_file_is_absent(tmp_path):
-    """Test a later round without review-N.md does not imply round 1.
+def test_rounds_should_omit_round_one_when_its_file_is_absent(tmp_path):
+    """Test a later round without round-1.md does not imply round 1.
 
     Given:
-        review-2.2.md only.
+        review-2/round-2.md only.
     When:
         rounds is called for review 2.
     Then:
         It should return [2].
     """
     # Arrange
-    (tmp_path / "review-2.2.md").write_text("# Review\n")
+    _write_round(tmp_path, 2, 2, "# Review\n")
 
     # Act
     found = pr_state.rounds(tmp_path, 2)
@@ -2783,19 +2853,17 @@ def test_rounds_should_return_the_sorted_unique_rounds_of_one_review(pairs, revi
 
     Given:
         Any set of (n, k) pairs, k from 1 to 12, each written as
-        `review-<n>.md` for k = 1 and `review-<n>.<k>.md` otherwise, and
-        any review number.
+        `review-<n>/round-<k>.md`, and any review number.
     When:
         rounds is called on a directory holding them.
     Then:
-        It should return the sorted rounds of that review's names alone,
-        round 1 for `review-<review>.md`.
+        It should return the sorted rounds of that review's files alone.
     """
     # Arrange
     with tempfile.TemporaryDirectory() as raw:
         directory = Path(raw)
         for n, k in pairs:
-            (directory / _round_name(n, k)).write_text("# Review\n")
+            _write_round(directory, n, k, "# Review\n")
 
         # Act
         found = pr_state.rounds(directory, review)
@@ -2826,16 +2894,16 @@ _AT = "2026-01-01T00:00:00Z"
 
 
 def _phased_round(directory, *, finalized, sealed):
-    """Write review-1.md as a phased round: a dispatch record names it.
+    """Write review 1's round 1 as a phased round: a dispatch record names it.
 
     ``finalized`` marks the record's finalize phase served; ``sealed``
     writes its token on the header's `**Round token:**` line.
     """
-    directory.mkdir(parents=True, exist_ok=True)
-    document = directory / "review-1.md"
-    token = dispatch_record.mint(directory, at=_AT, document=document.as_posix())
+    document = pr_state.round_path(directory, 1, 1)
+    document.parent.mkdir(parents=True, exist_ok=True)
+    token = dispatch_record.mint(document.parent, at=_AT, document=document.as_posix())
     if finalized:
-        path = dispatch_record.record_path(directory, token)
+        path = dispatch_record.record_path(document.parent, token)
         dispatch_record.advance(path, dispatch_record.load(path), "finalized", at=_AT)
     body = _review_document(blocking=_BLOCKING_FINDING)
     if sealed:
@@ -2870,7 +2938,7 @@ def test_parse_review_document_should_raise_when_a_phased_round_lacks_its_token(
     """Test a phased round written without its finalized token is refused.
 
     Given:
-        A review-1.md that a dispatch record names, whose header carries no
+        A round-1.md that a dispatch record names, whose header carries no
         token, the record finalized or not.
     When:
         parse_review_document is called.
@@ -2889,7 +2957,7 @@ def test_parse_review_document_should_raise_when_the_sealing_token_was_never_fin
     """Test a header token is a seal only once its round was finalized.
 
     Given:
-        A phased review-1.md whose header carries its token, but whose
+        A phased round-1.md whose header carries its token, but whose
         record was never finalized.
     When:
         parse_review_document is called.
@@ -2908,7 +2976,7 @@ def test_parse_review_document_should_parse_a_sealed_round(tmp_path):
     """Test a sealed phased round parses.
 
     Given:
-        A phased review-1.md sealed by its finalized token, with metadata
+        A phased round-1.md sealed by its finalized token, with metadata
         recording the same token.
     When:
         parse_review_document is called.
@@ -2930,7 +2998,7 @@ def test_parse_review_document_should_parse_a_finalized_round_whose_records_were
     """Test finalized metadata stands in for a dispatch record that was not kept.
 
     Given:
-        A sealed phased review-1.md whose metadata records its token and
+        A sealed phased round-1.md whose metadata records its token and
         `finalized_at`, and whose `dispatch/` directory is then removed.
     When:
         parse_review_document is called.
@@ -2942,7 +3010,7 @@ def test_parse_review_document_should_parse_a_finalized_round_whose_records_were
     Path(pr_state.metadata_path(document)).write_text(
         json.dumps({"round_token": token, "finalized_at": _AT})
     )
-    shutil.rmtree(tmp_path / dispatch_record.DISPATCH_DIR)
+    shutil.rmtree(document.parent / dispatch_record.DISPATCH_DIR)
 
     # Act
     result = pr_state.parse_review_document(document, 7, 1)
@@ -2955,7 +3023,7 @@ def test_parse_review_document_should_refuse_a_round_whose_record_is_unreadable(
     """Test a corrupted dispatch record fails closed rather than unphasing its round.
 
     Given:
-        A sealed phased review-1.md whose round.json is then truncated, and
+        A sealed phased round-1.md whose round.json is then truncated, and
         no metadata recording a round token.
     When:
         parse_review_document is called.
@@ -2965,7 +3033,7 @@ def test_parse_review_document_should_refuse_a_round_whose_record_is_unreadable(
     """
     # Arrange
     document, token = _phased_round(tmp_path, finalized=True, sealed=True)
-    path = dispatch_record.record_path(tmp_path, token)
+    path = dispatch_record.record_path(document.parent, token)
     path.write_text(path.read_text()[:20])
 
     # Act & assert
@@ -2977,7 +3045,7 @@ def test_parse_review_document_should_refuse_a_lost_record_without_finalized_met
     """Test metadata that only proves dispatch does not stand in for a lost record.
 
     Given:
-        A sealed phased review-1.md whose metadata records its token but no
+        A sealed phased round-1.md whose metadata records its token but no
         `finalized_at`, and whose `dispatch/` directory is then removed.
     When:
         parse_review_document is called.
@@ -2987,7 +3055,7 @@ def test_parse_review_document_should_refuse_a_lost_record_without_finalized_met
     # Arrange
     document, token = _phased_round(tmp_path, finalized=True, sealed=True)
     Path(pr_state.metadata_path(document)).write_text(json.dumps({"round_token": token}))
-    shutil.rmtree(tmp_path / dispatch_record.DISPATCH_DIR)
+    shutil.rmtree(document.parent / dispatch_record.DISPATCH_DIR)
 
     # Act & assert
     with pytest.raises(dispatch_record.UnsealedRound):
@@ -2998,7 +3066,7 @@ def test_parse_review_document_should_let_a_live_unfinalized_record_decide(tmp_p
     """Test finalized metadata does not override a record that exists.
 
     Given:
-        A sealed phased review-1.md whose record was never finalized, but
+        A sealed phased round-1.md whose record was never finalized, but
         whose metadata claims `finalized_at`.
     When:
         parse_review_document is called.
@@ -3041,7 +3109,7 @@ def test_parse_review_document_should_read_an_unsealed_round_when_not_sealed(tmp
     """Test a reader that only shows a document can read an unsealed round.
 
     Given:
-        A phased review-1.md whose header lacks its token.
+        A phased round-1.md whose header lacks its token.
     When:
         parse_review_document is called with sealed=False.
     Then:
@@ -3061,7 +3129,7 @@ def test_parse_review_document_should_name_the_record_that_made_a_round_phased(t
     """Test the unsealed refusal says where the claim on the document lives.
 
     Given:
-        A review-1.md an unfinalized dispatch record names, with no token.
+        A round-1.md an unfinalized dispatch record names, with no token.
     When:
         parse_review_document is called.
     Then:
@@ -3219,7 +3287,7 @@ def test_load_review_findings_should_raise_when_the_latest_round_is_unsealed(tmp
     """Test the reader every consumer loads through refuses an unsealed round.
 
     Given:
-        Issue 7's review-1.md is a phased round whose header lacks its token.
+        Issue 7's review-1/round-1.md is a phased round whose header lacks its token.
     When:
         load_review_findings(7) is called.
     Then:
@@ -3238,19 +3306,20 @@ def test_load_review_findings_should_load_the_latest_iteration(tmp_path, monkeyp
     """Test load_review_findings loads the highest iteration when none is given.
 
     Given:
-        Issue 7 has review-1.md and review-2.md, the latter naming finding B2.
+        Issue 7 has review-1/round-1.md and review-2/round-1.md, the latter
+        naming finding B2.
     When:
         load_review_findings(7) is called with no explicit iteration.
     Then:
-        It should load review-2.md (the latest) and report iteration 2.
+        It should load review 2 (the latest) and report iteration 2.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
     second = _BLOCKING_FINDING.replace("### B1", "### B2")
-    (directory / "review-2.md").write_text(_review_document(blocking=second))
+    _write_round(directory, 2, 1, _review_document(blocking=second))
 
     # Act
     result = pr_state.load_review_findings(7)
@@ -3264,21 +3333,21 @@ def test_load_review_findings_should_load_the_latest_round(tmp_path, monkeypatch
     """Test load_review_findings loads a review's highest round.
 
     Given:
-        Issue 7 has review-1.md, review-1.2.md and review-1.3.md, each naming
-        a different finding.
+        Issue 7 has review-1/ holding round-1.md, round-2.md and round-3.md,
+        each naming a different finding.
     When:
         load_review_findings(7, iteration=1) is called.
     Then:
-        It should load review-1.3.md and report iteration 1, round 3.
+        It should load review-1/round-3.md and report iteration 1, round 3.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
     for round in (2, 3):
         body = _BLOCKING_FINDING.replace("### B1", f"### B{round}")
-        (directory / f"review-1.{round}.md").write_text(_review_document(blocking=body))
+        _write_round(directory, 1, round, _review_document(blocking=body))
 
     # Act
     result = pr_state.load_review_findings(7, iteration=1)
@@ -3286,16 +3355,17 @@ def test_load_review_findings_should_load_the_latest_round(tmp_path, monkeypatch
     # Assert
     assert (result.iteration, result.round) == (1, 3)
     assert result.findings[0].id == "B3"
-    assert result.path.endswith("review-1.3.md")
+    assert result.path.endswith("review-1/round-3.md")
 
 
 def test_load_review_findings_should_report_round_one_for_an_unversioned_document(
     tmp_path, monkeypatch
 ):
-    """Test a document with no round suffix is read as round 1.
+    """Test round 1's document is read as round 1 whatever its pass line says.
 
     Given:
-        Issue 7 has only review-1.md, whose pass line says a later pass.
+        Issue 7 has only review-1/round-1.md, whose pass line says a later
+        pass.
     When:
         load_review_findings(7) is called.
     Then:
@@ -3309,7 +3379,7 @@ def test_load_review_findings_should_report_round_one_for_an_unversioned_documen
     document = _review_document(blocking=_BLOCKING_FINDING).replace(
         "## Tier 1", "**Pass 4** — 1 blocking open.\n\n## Tier 1", 1
     )
-    (directory / "review-1.md").write_text(document)
+    _write_round(directory, 1, 1, document)
 
     # Act
     result = pr_state.load_review_findings(7)
@@ -3324,22 +3394,22 @@ def test_load_review_findings_should_take_the_latest_round_of_the_latest_review(
     """Test the default load picks the latest review, then its latest round.
 
     Given:
-        Issue 7 has review-1.md with a third round, and review-2.md with a
-        second round naming finding B9.
+        Issue 7 has review 1 with a third round, and review 2 with a second
+        round naming finding B9.
     When:
         load_review_findings(7) is called with no iteration.
     Then:
-        It should load review-2.2.md.
+        It should load review-2/round-2.md.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
     plain = _review_document(blocking=_BLOCKING_FINDING)
-    for name in ("review-1.md", "review-1.3.md", "review-2.md"):
-        (directory / name).write_text(plain)
-    (directory / "review-2.2.md").write_text(
-        _review_document(blocking=_BLOCKING_FINDING.replace("### B1", "### B9"))
+    for review, round in ((1, 1), (1, 3), (2, 1)):
+        _write_round(directory, review, round, plain)
+    _write_round(
+        directory, 2, 2, _review_document(blocking=_BLOCKING_FINDING.replace("### B1", "### B9"))
     )
 
     # Act
@@ -3354,7 +3424,8 @@ def test_next_iteration_should_ignore_later_rounds(tmp_path, monkeypatch):
     """Test a later round does not advance the review number.
 
     Given:
-        Issue 7 has review-1.md and review-1.2.md and no review 2.
+        Issue 7 has review-1/round-1.md and review-1/round-2.md and no
+        review 2.
     When:
         _next_iteration(7) is called.
     Then:
@@ -3364,8 +3435,8 @@ def test_next_iteration_should_ignore_later_rounds(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    for name in ("review-1.md", "review-1.2.md"):
-        (directory / name).write_text(_review_document(blocking=_BLOCKING_FINDING))
+    for round in (1, 2):
+        _write_round(directory, 1, round, _review_document(blocking=_BLOCKING_FINDING))
 
     # Act
     result = pr_state._next_iteration(7)
@@ -3376,17 +3447,17 @@ def test_next_iteration_should_ignore_later_rounds(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("round", "expected"),
-    [(1, "review-3.md"), (2, "review-3.2.md"), (11, "review-3.11.md")],
+    [(1, "review-3/round-1.md"), (2, "review-3/round-2.md"), (11, "review-3/round-11.md")],
 )
 def test_round_path_should_name_the_file_for_a_round(tmp_path, round, expected):
-    """Test round_path maps a round to its filename.
+    """Test round_path maps a round to its file inside the review's directory.
 
     Given:
-        A review directory, review number 3 and a round.
+        A target directory, review number 3 and a round.
     When:
         round_path is called.
     Then:
-        It should name review-3.md for round 1 and review-3.<round>.md after.
+        It should name review-3/round-<round>.md, round 1 included.
     """
     # Act
     result = pr_state.round_path(tmp_path, 3, round)
@@ -3398,8 +3469,8 @@ def test_round_path_should_name_the_file_for_a_round(tmp_path, round, expected):
 @pytest.mark.parametrize(
     ("document", "expected"),
     [
-        (".sdlc/reviews/issue-#40/review-1.md", ".sdlc/reviews/issue-#40/review-1.meta.json"),
-        (".sdlc/reviews/issue-#40/review-1.3.md", ".sdlc/reviews/issue-#40/review-1.3.meta.json"),
+        (".sdlc/reviews/issue-#40/review-1/round-1.md", ".sdlc/reviews/issue-#40/review-1/round-1.meta.json"),
+        (".sdlc/reviews/issue-#40/review-1/round-3.md", ".sdlc/reviews/issue-#40/review-1/round-3.meta.json"),
     ],
 )
 def test_metadata_path_should_sit_beside_the_round_document(document, expected):
@@ -3451,7 +3522,7 @@ def test_latest_round_should_order_rounds_numerically(tmp_path):
 
     Given:
         Review 1 with rounds 1, 2, 9 and 10 on disk, plus a stray
-        review-1.1.md and another review's round.
+        review-1/round-011.md and another review's round 50.
     When:
         latest_round is called for review 1.
     Then:
@@ -3459,14 +3530,16 @@ def test_latest_round_should_order_rounds_numerically(tmp_path):
     """
     # Arrange
     for name in (
-        "review-1.md",
-        "review-1.1.md",
-        "review-1.2.md",
-        "review-1.9.md",
-        "review-1.10.md",
-        "review-11.5.md",
+        "review-1/round-1.md",
+        "review-1/round-2.md",
+        "review-1/round-9.md",
+        "review-1/round-10.md",
+        "review-1/round-011.md",
+        "review-11/round-50.md",
     ):
-        (tmp_path / name).write_text("")
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
 
     # Act
     result = pr_state.latest_round(tmp_path, 1)
@@ -3486,7 +3559,7 @@ def test_latest_round_should_be_none_when_the_review_is_absent(tmp_path):
         It should return None.
     """
     # Arrange
-    (tmp_path / "review-2.md").write_text("")
+    _write_round(tmp_path, 2, 1, "")
 
     # Act
     result = pr_state.latest_round(tmp_path, 1)
@@ -3511,7 +3584,7 @@ def test_latest_round_should_return_the_maximum_round_written(rounds):
     with tempfile.TemporaryDirectory() as raw:
         directory = Path(raw)
         for round in {1} | rounds:
-            pr_state.round_path(directory, 4, round).write_text("")
+            _write_round(directory, 4, round, "")
 
         # Act
         result = pr_state.latest_round(directory, 4)
@@ -3525,19 +3598,19 @@ def test_load_review_findings_should_load_an_explicit_iteration(tmp_path, monkey
     """Test load_review_findings loads the exact iteration requested.
 
     Given:
-        Issue 7 has review-1.md and review-2.md.
+        Issue 7 has review-1/round-1.md and review-2/round-1.md.
     When:
         load_review_findings(7, iteration=1) is called.
     Then:
-        It should load review-1.md regardless of the later iteration.
+        It should load review 1 regardless of the later iteration.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
     second = _BLOCKING_FINDING.replace("### B1", "### B2")
-    (directory / "review-2.md").write_text(_review_document(blocking=second))
+    _write_round(directory, 2, 1, _review_document(blocking=second))
 
     # Act
     result = pr_state.load_review_findings(7, iteration=1)
@@ -3553,7 +3626,7 @@ def test_load_review_findings_should_raise_when_explicit_iteration_missing(
     """Test load_review_findings raises when the requested iteration is absent.
 
     Given:
-        Issue 7 has only review-1.md.
+        Issue 7 has only review-1/round-1.md.
     When:
         load_review_findings(7, iteration=5) is called.
     Then:
@@ -3563,7 +3636,7 @@ def test_load_review_findings_should_raise_when_explicit_iteration_missing(
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
 
     # Act & assert
     with pytest.raises(ValueError, match="iteration 5 not found"):
@@ -3576,7 +3649,7 @@ def test_load_review_findings_should_raise_when_dir_has_no_reviews(
     """Test load_review_findings raises when the dir holds no review files.
 
     Given:
-        Issue 7's review directory exists but contains no review-<n>.md file.
+        Issue 7's review directory exists but contains no review-<n>/round-1.md.
     When:
         load_review_findings(7) is called.
     Then:
@@ -3589,8 +3662,78 @@ def test_load_review_findings_should_raise_when_dir_has_no_reviews(
     (directory / "notes.txt").write_text("not a review")
 
     # Act & assert
-    with pytest.raises(ValueError, match="no review-<iteration>.md"):
+    with pytest.raises(ValueError, match=re.escape("no review-<#>/round-1.md")):
         pr_state.load_review_findings(7)
+
+
+def test_flat_reviews_should_list_only_flat_round_documents(tmp_path):
+    """Test flat_reviews finds flat round documents and nothing nested or unrelated.
+
+    Given:
+        A target directory holding review-7.md, review-7.2.md,
+        review-7.meta.json, notes.md and a nested review-1/round-1.md.
+    When:
+        flat_reviews is called on it.
+    Then:
+        It should return the two flat round documents, sorted.
+    """
+    # Arrange
+    for name in ("review-7.md", "review-7.2.md", "review-7.meta.json", "notes.md"):
+        (tmp_path / name).write_text("")
+    _write_round(tmp_path, 1, 1, "")
+
+    # Act
+    found = pr_state.flat_reviews(tmp_path)
+
+    # Assert
+    assert found == [tmp_path / "review-7.2.md", tmp_path / "review-7.md"]
+
+
+def test_require_nested_should_pass_a_nested_or_missing_directory(tmp_path):
+    """Test require_nested is silent for a directory with no flat review.
+
+    Given:
+        A nested target directory, a missing one, and None.
+    When:
+        require_nested is called on each.
+    Then:
+        It should raise nothing.
+    """
+    # Arrange
+    _write_round(tmp_path, 1, 1, "")
+
+    # Act & assert
+    pr_state.require_nested(tmp_path)
+    pr_state.require_nested(tmp_path / "absent")
+    pr_state.require_nested(None)
+
+
+def test_load_review_findings_should_raise_flat_layout_when_a_flat_review_remains(
+    tmp_path, monkeypatch
+):
+    """Test a directory still holding a flat-layout review is refused, not misread.
+
+    Given:
+        Issue 7's review directory holding review-1/round-1.md and a flat
+        review-7.md beside it.
+    When:
+        load_review_findings(7) is called.
+    Then:
+        It should raise FlatLayout, a ValueError, naming the flat file and the
+        migration command.
+    """
+    # Arrange
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
+    (directory / "review-7.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+
+    # Act & assert
+    with pytest.raises(pr_state.FlatLayout) as raised:
+        pr_state.load_review_findings(7)
+    assert isinstance(raised.value, ValueError)
+    assert "review-7.md" in str(raised.value)
+    assert pr_state.MIGRATE_COMMAND in str(raised.value)
 
 
 def test_load_review_findings_should_load_from_an_explicit_directory(
@@ -3599,26 +3742,26 @@ def test_load_review_findings_should_load_from_an_explicit_directory(
     """Test load_review_findings reads from an explicit directory when given.
 
     Given:
-        A slug directory `.sdlc/reviews/server/` holding review-1.md, with no
+        A slug directory `.sdlc/reviews/server/` holding review-1/round-1.md, with no
         issue-#7 directory present.
     When:
         load_review_findings(7, directory=<slug dir>) is called.
     Then:
-        It should load review-1.md from the explicit directory and carry that
+        It should load review 1 from the explicit directory and carry that
         directory's path in the result.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "server"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
 
     # Act
     result = pr_state.load_review_findings(7, directory=directory)
 
     # Assert
     assert result.findings[0].id == "B1"
-    assert result.path == str(directory / "review-1.md")
+    assert result.path == str(pr_state.round_path(directory, 1, 1))
 
 
 def test_load_review_findings_should_load_an_explicit_iteration_from_directory(
@@ -3627,20 +3770,20 @@ def test_load_review_findings_should_load_an_explicit_iteration_from_directory(
     """Test load_review_findings reads an explicit iteration from a directory.
 
     Given:
-        A slug directory holding review-1.md and review-2.md.
+        A slug directory holding review-1/round-1.md and review-2/round-1.md.
     When:
         load_review_findings(7, iteration=1, directory=<slug dir>) is called.
     Then:
-        It should load review-1.md from the explicit directory regardless of
+        It should load review 1 from the explicit directory regardless of
         the later iteration.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "server"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
     second = _BLOCKING_FINDING.replace("### B1", "### B2")
-    (directory / "review-2.md").write_text(_review_document(blocking=second))
+    _write_round(directory, 2, 1, _review_document(blocking=second))
 
     # Act
     result = pr_state.load_review_findings(7, iteration=1, directory=directory)
@@ -3656,21 +3799,21 @@ def test_load_review_findings_should_load_latest_from_directory(
     """Test load_review_findings reads the latest iteration from a directory.
 
     Given:
-        A slug directory holding review-1.md and review-2.md, the latter naming
+        A slug directory holding review-1/round-1.md and review-2/round-1.md, the latter naming
         finding B2.
     When:
         load_review_findings(7, directory=<slug dir>) is called with no explicit
         iteration.
     Then:
-        It should load review-2.md (the latest) and report iteration 2.
+        It should load review 2 (the latest) and report iteration 2.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "server"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
     second = _BLOCKING_FINDING.replace("### B1", "### B2")
-    (directory / "review-2.md").write_text(_review_document(blocking=second))
+    _write_round(directory, 2, 1, _review_document(blocking=second))
 
     # Act
     result = pr_state.load_review_findings(7, directory=directory)
@@ -3707,7 +3850,7 @@ def test_load_review_findings_should_raise_when_iteration_missing_in_directory(
     """Test load_review_findings raises when an iteration is absent in the dir.
 
     Given:
-        A slug directory holding only review-1.md.
+        A slug directory holding only review-1/round-1.md.
     When:
         load_review_findings(7, iteration=5, directory=<slug dir>) is called.
     Then:
@@ -3717,7 +3860,7 @@ def test_load_review_findings_should_raise_when_iteration_missing_in_directory(
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "server"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_review_document(blocking=_BLOCKING_FINDING))
+    _write_round(directory, 1, 1, _review_document(blocking=_BLOCKING_FINDING))
 
     # Act & assert
     with pytest.raises(ValueError, match="iteration 5 not found"):
@@ -3735,7 +3878,7 @@ def test_convert_pr_review_to_document_should_write_and_round_trip(
     When:
         convert_pr_review_to_document is called.
     Then:
-        It should write review-1.md under issue-#7 and return ReviewFindings
+        It should write review-1/round-1.md under issue-#7 and return ReviewFindings
         carrying both converted findings, each parsed as `basis: unrecorded`
         with no escalation.
     """
@@ -3767,7 +3910,7 @@ def test_convert_pr_review_to_document_should_write_and_round_trip(
     )
 
     # Assert
-    written = tmp_path / ".sdlc" / "reviews" / "issue-#7" / "review-1.md"
+    written = pr_state.round_path(tmp_path / ".sdlc" / "reviews" / "issue-#7", 1, 1)
     assert written.is_file()
     assert result.issue_number == 7
     assert result.iteration == 1
@@ -3786,11 +3929,11 @@ def test_convert_pr_review_to_document_should_release_an_abandoned_rounds_claim(
 
     Given:
         Issue 7's review directory, where a round was dispatched for
-        review-1.md and abandoned before consolidation: its unfinalized
-        dispatch record names review-1.md and step 2's metadata records its
-        token, but no document was written.
+        review-1/round-1.md and abandoned before consolidation: its
+        unfinalized dispatch record names that document and step 2's
+        metadata records its token, but no document was written.
     When:
-        A PR's review feedback is converted, which writes review-1.md.
+        A PR's review feedback is converted, which writes review-1/round-1.md.
     Then:
         The abandoned record should be deleted, the metadata should no
         longer record a round token, and the converted document should be
@@ -3798,10 +3941,10 @@ def test_convert_pr_review_to_document_should_release_an_abandoned_rounds_claim(
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
-    directory = Path(".sdlc/reviews/issue-#7")
-    directory.mkdir(parents=True)
-    token = dispatch_record.mint(directory, at=_AT, document=(directory / "review-1.md").as_posix())
-    Path(pr_state.metadata_path(directory / "review-1.md")).write_text(
+    document = pr_state.round_path(Path(".sdlc/reviews/issue-#7"), 1, 1)
+    document.parent.mkdir(parents=True)
+    token = dispatch_record.mint(document.parent, at=_AT, document=document.as_posix())
+    Path(pr_state.metadata_path(document)).write_text(
         json.dumps({"round_token": token, "pass": 1})
     )
     reviews = [{"author": {"login": "bob"}, "body": "Fix the doc gap."}]
@@ -3819,8 +3962,8 @@ def test_convert_pr_review_to_document_should_release_an_abandoned_rounds_claim(
 
     # Assert
     assert len(result.findings) == 1
-    assert not dispatch_record.record_path(directory, token).exists()
-    assert pr_state.read_metadata(pr_state.metadata_path(directory / "review-1.md")) == {"pass": 1}
+    assert not dispatch_record.record_path(document.parent, token).exists()
+    assert pr_state.read_metadata(pr_state.metadata_path(document)) == {"pass": 1}
 
 
 def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
@@ -3835,7 +3978,7 @@ def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
     Then:
         The written document should carry a pass line, a Retired ids line and
         a Composition line naming at least one role. It is a first-class
-        `review-<iteration>.md` that `sdlc_review --verify` will seed from,
+        `review-<iteration>/round-1.md` that `sdlc_review --verify` will seed from,
         and without these three step 2 cannot read `<k>`, step 10(c) has
         nothing to bump, `max(retired ∪ open) + 1` has half its input, and the
         role inheritance falls back without saying so. Nothing raises on their
@@ -3868,7 +4011,7 @@ def test_convert_pr_review_to_document_should_carry_the_header_a_rereview_reads(
     )
 
     # Assert
-    written = tmp_path / ".sdlc" / "reviews" / "issue-#7" / "review-1.md"
+    written = pr_state.round_path(tmp_path / ".sdlc" / "reviews" / "issue-#7", 1, 1)
     document = written.read_text()
     assert "**Pass 1** — 1 blocking," in document
     assert "**Retired ids** — none." in document
@@ -3906,7 +4049,7 @@ def test_convert_pr_review_to_document_should_carry_an_empty_incidental_tier(
     )
 
     # Assert
-    written = tmp_path / ".sdlc" / "reviews" / "issue-#7" / "review-1.md"
+    written = pr_state.round_path(tmp_path / ".sdlc" / "reviews" / "issue-#7", 1, 1)
     text = written.read_text()
     assert "## Tier 2 — Advisory" in text
     assert "## Tier 3 — Incidental" in text
@@ -3919,18 +4062,18 @@ def test_convert_pr_review_to_document_should_use_the_next_iteration(
     """Test convert_pr_review_to_document writes the next iteration, never over.
 
     Given:
-        Issue 7 already has review-1.md, and PR 42 (closing issue 7) has
-        review feedback.
+        Issue 7 already has review-1/round-1.md, and PR 42 (closing issue 7)
+        has review feedback.
     When:
         convert_pr_review_to_document is called.
     Then:
-        It should write review-2.md and leave review-1.md untouched.
+        It should write review-2/round-1.md and leave review 1 untouched.
     """
     # Arrange
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text("existing round one")
+    _write_round(directory, 1, 1, "existing round one")
     responses = {
         _closing_graphql_args("conradbzura", "sdlc", 42): _closing_payload([7]),
         _graphql_args("conradbzura", "sdlc", 42): _graphql_payload([]),
@@ -3946,8 +4089,46 @@ def test_convert_pr_review_to_document_should_use_the_next_iteration(
 
     # Assert
     assert result.iteration == 2
-    assert (directory / "review-2.md").is_file()
-    assert (directory / "review-1.md").read_text() == "existing round one"
+    assert pr_state.round_path(directory, 2, 1).is_file()
+    assert pr_state.round_path(directory, 1, 1).read_text() == "existing round one"
+
+
+def test_convert_pr_review_to_document_should_refuse_a_target_in_the_flat_layout(
+    tmp_path, monkeypatch, mocker
+):
+    """Test a conversion never writes a nested review beside flat ones.
+
+    Given:
+        Issue 7's directory still holds a flat-layout review-7.md, and PR 42
+        (closing issue 7) has review feedback.
+    When:
+        convert_pr_review_to_document is called.
+    Then:
+        It should raise FlatLayout naming the migration, and create no
+        review-<#>/ directory.
+    """
+    # Arrange
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
+    directory.mkdir(parents=True)
+    (directory / "review-7.md").write_text("a flat round one")
+    responses = {
+        _closing_graphql_args("conradbzura", "sdlc", 42): _closing_payload([7]),
+        _graphql_args("conradbzura", "sdlc", 42): _graphql_payload([]),
+        ("pr", "view", "42", "--json", "reviews"): _reviews_payload([]),
+    }
+    mocker.patch.object(pr_state.subprocess, "run", _fake_gh_process(responses))
+    repo = pr_state.Repo(owner="conradbzura", name="sdlc", repo_flag=None)
+
+    # Act
+    with pytest.raises(pr_state.FlatLayout) as raised:
+        pr_state.convert_pr_review_to_document(
+            "https://github.com/conradbzura/sdlc/pull/42", repo=repo
+        )
+
+    # Assert
+    assert pr_state.MIGRATE_COMMAND in str(raised.value)
+    assert not list(directory.glob("review-*/"))
 
 
 def test_next_iteration_should_be_one_for_empty_issue_directory(tmp_path, monkeypatch):
@@ -3974,7 +4155,7 @@ def test_next_iteration_should_follow_the_highest_issue_round(tmp_path, monkeypa
     """Test _next_iteration returns max + 1 over an issue directory's rounds.
 
     Given:
-        Issue 7 already has review-1.md and review-2.md.
+        Issue 7 already has review-1/round-1.md and review-2/round-1.md.
     When:
         _next_iteration(7) is called.
     Then:
@@ -3984,8 +4165,8 @@ def test_next_iteration_should_follow_the_highest_issue_round(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "issue-#7"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text("round one")
-    (directory / "review-2.md").write_text("round two")
+    _write_round(directory, 1, 1, "round one")
+    _write_round(directory, 2, 1, "round two")
 
     # Act
     result = pr_state._next_iteration(7)
@@ -4023,7 +4204,8 @@ def test_next_iteration_should_follow_the_highest_explicit_directory_round(
     """Test _next_iteration returns max + 1 over an explicit slug directory.
 
     Given:
-        A slug directory that already holds review-1.md and review-2.md.
+        A slug directory that already holds review-1/round-1.md and
+        review-2/round-1.md.
     When:
         _next_iteration(0, directory=<slug dir>) is called.
     Then:
@@ -4034,8 +4216,8 @@ def test_next_iteration_should_follow_the_highest_explicit_directory_round(
     monkeypatch.chdir(tmp_path)
     directory = tmp_path / ".sdlc" / "reviews" / "server"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text("round one")
-    (directory / "review-2.md").write_text("round two")
+    _write_round(directory, 1, 1, "round one")
+    _write_round(directory, 2, 1, "round two")
 
     # Act
     result = pr_state._next_iteration(0, directory=directory)
@@ -6709,7 +6891,6 @@ def test_render_outline_should_keep_the_origin_line(tmp_path):
     # Assert
     assert "**Origin:** latent" in outline
     assert "**Issue:**" not in outline
-
 
 
 # ---------------------------------------------------------------------------

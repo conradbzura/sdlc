@@ -144,10 +144,10 @@ _FROZEN = {
 
 
 def _write_rounds(root: Path) -> list[str]:
-    directory = root / ".sdlc/reviews/issue-#40"
+    directory = root / ".sdlc/reviews/issue-#40/review-1"
     directory.mkdir(parents=True)
     paths = []
-    for name, text, head in (("review-1.md", _ROUND_1, "a" * 40), ("review-1.2.md", _ROUND_2, "b" * 40)):
+    for name, text, head in (("round-1.md", _ROUND_1, "a" * 40), ("round-2.md", _ROUND_2, "b" * 40)):
         (directory / name).write_text(text)
         (directory / name.replace(".md", ".meta.json")).write_text(json.dumps({"head": head}))
         paths.append(str(directory / name))
@@ -219,15 +219,15 @@ def test_ledger_path_should_key_the_ledger_by_review_not_by_issue():
     When:
         ledger_path is called for each.
     Then:
-        It should return iterate-1.json and iterate-2.json in the issue's review directory.
+        It should return `iterate.json` in each review's own `review-<#>/` directory of the issue's review directory.
     """
     # Act
     first = ledger.ledger_path(40, 1, Path("/repo"))
     second = ledger.ledger_path(40, 2, Path("/repo"))
 
     # Assert
-    assert first == Path("/repo/.sdlc/reviews/issue-#40/iterate-1.json")
-    assert second == Path("/repo/.sdlc/reviews/issue-#40/iterate-2.json")
+    assert first == Path("/repo/.sdlc/reviews/issue-#40/review-1/iterate.json")
+    assert second == Path("/repo/.sdlc/reviews/issue-#40/review-2/iterate.json")
 
 
 @pytest.mark.parametrize(
@@ -250,7 +250,7 @@ def test_load_should_return_the_ledger_object_or_none(tmp_path, content, expecte
         It should return the object, and ``None`` for anything else.
     """
     # Arrange
-    path = tmp_path / "iterate-1.json"
+    path = tmp_path / "iterate.json"
     if content is not None:
         path.write_text(content)
 
@@ -262,14 +262,14 @@ def test_update_recorded_should_replace_a_ledger_that_is_not_an_object(tmp_path)
     """Test a non-object ledger is replaced by a stamped one rather than raising.
 
     Given:
-        An `iterate-1.json` holding a JSON list.
+        An `iterate.json` holding a JSON list.
     When:
         update_recorded is called.
     Then:
         The file should hold a stamped ledger with the new recorded section.
     """
     # Arrange
-    path = tmp_path / "iterate-1.json"
+    path = tmp_path / "iterate.json"
     path.write_text("[]")
     recorded = {"hypotheses": [], "commits": []}
 
@@ -293,7 +293,7 @@ def test_load_recorded_should_return_an_empty_section_without_one(tmp_path, cont
         It should return the empty section.
     """
     # Arrange
-    path = tmp_path / "iterate-1.json"
+    path = tmp_path / "iterate.json"
     if content is not None:
         path.write_text(content)
 
@@ -711,7 +711,8 @@ def test_build_should_ignore_another_reviews_rounds(tmp_path):
     """
     # Arrange
     paths = _write_rounds(tmp_path)
-    other = tmp_path / ".sdlc/reviews/issue-#40/review-2.md"
+    other = tmp_path / ".sdlc/reviews/issue-#40/review-2/round-1.md"
+    other.parent.mkdir()
     other.write_text(_ROUND_1)
     state = _state(paths)
     state["rounds"].append({"document": str(other), "round": 1, "loop_round": 3, "verdict": {}})
@@ -823,7 +824,7 @@ def test_parse_round_should_return_none_when_the_document_is_missing(tmp_path):
         It should return None.
     """
     # Act & assert
-    assert ledger.parse_round(str(tmp_path / "review-1.md"), 40, 1) is None
+    assert ledger.parse_round(str(tmp_path / "review-1/round-1.md"), 40, 1) is None
 
 
 def test_parse_round_should_return_none_when_the_document_is_malformed(tmp_path):
@@ -837,7 +838,8 @@ def test_parse_round_should_return_none_when_the_document_is_malformed(tmp_path)
         It should return None.
     """
     # Arrange
-    path = tmp_path / "review-1.md"
+    path = tmp_path / "review-1/round-1.md"
+    path.parent.mkdir()
     path.write_text("# Review\n\n## Tier 1 — Blocking\n\n```\nunclosed\n")
 
     # Act & assert
@@ -908,12 +910,12 @@ def test_build_should_rebuild_any_history_but_the_recorded_fields(rounds, dispos
     with tempfile.TemporaryDirectory() as scratch:
         # Arrange
         root = Path(scratch)
-        directory = root / ".sdlc/reviews/issue-#40"
+        directory = root / ".sdlc/reviews/issue-#40/review-1"
         directory.mkdir(parents=True)
         summaries = []
         previous: dict = {}
         for index, open_findings in enumerate(rounds):
-            name = "review-1.md" if index == 0 else f"review-1.{index + 1}.md"
+            name = f"round-{index + 1}.md"
             closed = sorted(set(previous) - set(open_findings)) if index else []
             seeded = {f: d for f, d in dispositions[index].items() if f in previous} if index else {}
             (directory / name).write_text(_render_round(open_findings, closed, seeded))
@@ -966,13 +968,13 @@ def test_write_should_leave_only_the_ledger(tmp_path):
         The directory should hold only the ledger, which reads back equal.
     """
     # Arrange
-    path = tmp_path / "issue-#40/iterate-1.json"
+    path = tmp_path / "issue-#40/review-1/iterate.json"
 
     # Act
     ledger.write(path, {"schema": 1})
 
     # Assert
-    assert [p.name for p in path.parent.iterdir()] == ["iterate-1.json"]
+    assert [p.name for p in path.parent.iterdir()] == ["iterate.json"]
     assert json.loads(path.read_text()) == {"schema": 1}
 
 
@@ -988,7 +990,7 @@ def test_write_should_raise_and_leave_no_temporary_file_for_unserialisable_data(
         left behind.
     """
     # Arrange
-    path = tmp_path / "issue-#40/iterate-1.json"
+    path = tmp_path / "issue-#40/review-1/iterate.json"
 
     # Act & assert
     with pytest.raises(TypeError):
@@ -1007,7 +1009,7 @@ def test_update_recorded_should_create_a_stamped_ledger_or_replace_the_section(t
         It should create a stamped file, then replace only the section.
     """
     # Arrange
-    path = tmp_path / "iterate-1.json"
+    path = tmp_path / "iterate.json"
 
     # Act
     ledger.update_recorded(path, _recorded())
@@ -1033,7 +1035,13 @@ def test_current_review_should_name_the_last_rounds_review_or_none():
         It should return 2, and None for the run with no rounds.
     """
     # Arrange
-    state = {"rounds": [{"document": "d/review-1.md"}, {"document": "d/review-1.2.md"}, {"document": "d/review-2.md"}]}
+    state = {
+        "rounds": [
+            {"document": "d/review-1/round-1.md"},
+            {"document": "d/review-1/round-2.md"},
+            {"document": "d/review-2/round-1.md"},
+        ]
+    }
 
     # Act & assert
     assert ledger.current_review(state) == 2
@@ -1097,11 +1105,11 @@ _GRAPH_STATUS = {"status": "stale", "commit": "c" * 40, "reason": "graph at cccc
 @pytest.fixture
 def faceted(tmp_path):
     """The ledger of a one-round review whose findings carry facets and whose metadata records the graph."""
-    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory = tmp_path / ".sdlc/reviews/issue-#40/review-1"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_FACETED)
-    (directory / "review-1.meta.json").write_text(json.dumps({"head": "a" * 40, "graph": _GRAPH_STATUS}))
-    state = _state([str(directory / "review-1.md")] * 2)
+    (directory / "round-1.md").write_text(_FACETED)
+    (directory / "round-1.meta.json").write_text(json.dumps({"head": "a" * 40, "graph": _GRAPH_STATUS}))
+    state = _state([str(directory / "round-1.md")] * 2)
     state["rounds"] = state["rounds"][:1]
     state["graph"] = {
         "auto_update": "suppressed",
@@ -1170,10 +1178,10 @@ def test_build_should_not_list_a_name_that_only_begins_with_the_reserved_word(tm
         file) should be listed as unresolved.
     """
     # Arrange
-    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory = tmp_path / ".sdlc/reviews/issue-#40/review-1"
     directory.mkdir(parents=True)
-    (directory / "review-1.md").write_text(_FACETED.replace("**Subsystem:** core", "**Subsystem:** unresolved-legacy"))
-    state = _state([str(directory / "review-1.md")] * 2)
+    (directory / "round-1.md").write_text(_FACETED.replace("**Subsystem:** core", "**Subsystem:** unresolved-legacy"))
+    state = _state([str(directory / "round-1.md")] * 2)
     state["rounds"] = state["rounds"][:1]
 
     # Act
@@ -1279,7 +1287,7 @@ def test_build_should_list_a_rounds_deferrals_apart_from_its_open_counts(tmp_pat
         not deferred.
     """
     # Arrange
-    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory = tmp_path / ".sdlc/reviews/issue-#40/review-1"
     directory.mkdir(parents=True)
     text = _ROUND_1.replace(
         "**Basis:** defect — `pytest tests/test_app.py` — 1 failed\n",
@@ -1287,9 +1295,9 @@ def test_build_should_list_a_rounds_deferrals_apart_from_its_open_counts(tmp_pat
         "**Escalated:** unconfirmed after repair — pytest tests/test_app.py passed at abc1234\n",
         1,
     )
-    (directory / "review-1.md").write_text(text)
-    (directory / "review-1.meta.json").write_text(json.dumps({"head": "a" * 40}))
-    state = _state([str(directory / "review-1.md")] * 2)
+    (directory / "round-1.md").write_text(text)
+    (directory / "round-1.meta.json").write_text(json.dumps({"head": "a" * 40}))
+    state = _state([str(directory / "round-1.md")] * 2)
     state["rounds"] = state["rounds"][:1]
 
     # Act
@@ -1349,13 +1357,13 @@ _FLOOR = {
 @pytest.fixture
 def controlled(tmp_path):
     """The ledger of a review whose round 1 was followed by a control round over the same head, then round 2."""
-    directory = tmp_path / ".sdlc/reviews/issue-#40"
+    directory = tmp_path / ".sdlc/reviews/issue-#40/review-1"
     directory.mkdir(parents=True)
     paths = []
     for name, text, head in (
-        ("review-1.md", _ROUND_1, "a" * 40),
-        ("review-1.2.md", _ROUND_1, "a" * 40),
-        ("review-1.3.md", _ROUND_2, "b" * 40),
+        ("round-1.md", _ROUND_1, "a" * 40),
+        ("round-2.md", _ROUND_1, "a" * 40),
+        ("round-3.md", _ROUND_2, "b" * 40),
     ):
         (directory / name).write_text(text)
         (directory / name.replace(".md", ".meta.json")).write_text(json.dumps({"head": head}))
@@ -2119,7 +2127,11 @@ def test_summary_counts_should_sum_over_reviews_and_count_only_rejections_still_
     second = _counts_ledger({"closed": ["B7"], "regressions": [{"id": "B8"}], "latent": ["A8"], "rejected": ["A3"]})
     state = {
         "status": "running", "ended": None, "escalation": None, "history": [], "reverts": [],
-        "rounds": [{"document": "review-1.md"}, {"document": "review-1.2.md", "control": True}, {"document": "review-2.md", "gating": []}],
+        "rounds": [
+            {"document": "review-1/round-1.md"},
+            {"document": "review-1/round-2.md", "control": True},
+            {"document": "review-2/round-1.md", "gating": []},
+        ],
     }
 
     # Act
@@ -2142,7 +2154,7 @@ def test_summary_counts_should_not_count_a_gating_advisory_as_debt():
     """
     # Arrange
     findings = {"A1": {"severity": "advisory"}, "A2": {"severity": "advisory"}, "I1": {"severity": "incidental"}}
-    state = {"status": "running", "ended": None, "escalation": None, "history": [], "rounds": [{"document": "review-1.md", "gating": ["A1"]}]}
+    state = {"status": "running", "ended": None, "escalation": None, "history": [], "rounds": [{"document": "review-1/round-1.md", "gating": ["A1"]}]}
 
     # Act
     counts = ledger.summary_counts(state, [_counts_ledger({"findings": findings})])
@@ -2217,7 +2229,7 @@ def test_round_lines_should_give_each_counted_rounds_attribution_noise_and_model
             "noise": "above noise",
             "models": models,
         },
-    ) | {"noise_floor": {"document": "d/review-1.2.md"}}
+    ) | {"noise_floor": {"document": "d/review-1/round-2.md"}}
 
     # Act
     lines = ledger.round_lines([entry])
@@ -2530,14 +2542,14 @@ def test_ledger_path_should_name_the_ledger_file_of_the_issues_review_directory(
     When:
         ledger_path and ledger_file are called for review 2.
     Then:
-        Both should name `iterate-2.json` in that directory.
+        Both should name `iterate.json` in that directory's `review-2/` directory.
     """
     # Act
     by_issue = ledger.ledger_path(40, 2, tmp_path)
     by_directory = ledger.ledger_file(tmp_path / ".sdlc/reviews/issue-#40", 2)
 
     # Assert
-    assert by_issue == by_directory == tmp_path / ".sdlc/reviews/issue-#40/iterate-2.json"
+    assert by_issue == by_directory == tmp_path / ".sdlc/reviews/issue-#40/review-2/iterate.json"
 
 
 def test_id_order_should_sort_by_prefix_then_number():
@@ -2810,7 +2822,7 @@ def test_build_should_record_only_the_ids_a_round_newly_rejected(tmp_path):
     text = second.read_text()
     tier3 = text[text.index("## Tier 3") : text.index("## Closed this round")]
     second.write_text(text.replace(tier3, "## Tier 3 — Incidental\n\n").replace("## Cross-cutting", rejected + "## Cross-cutting"))
-    third = second.with_name("review-1.3.md")
+    third = second.with_name("round-3.md")
     third.write_text(second.read_text())
     state = _state(paths + [str(third)])
     state["rounds"].append({"document": str(third), "round": 3, "loop_round": 3, "verdict": {"verdict": "continue"}})
@@ -2837,7 +2849,7 @@ def test_build_should_record_each_rounds_token_spend_when_known(tmp_path):
     """
     # Arrange
     paths = _write_rounds(tmp_path)
-    third = Path(paths[1]).with_name("review-1.3.md")
+    third = Path(paths[1]).with_name("round-3.md")
     third.write_text(Path(paths[1]).read_text())
     state = _state(paths + [str(third)])
     state["rounds"][1]["tokens_source"] = "reported"

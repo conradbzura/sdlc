@@ -1,4 +1,4 @@
-"""The per-review iterate ledger, ``.sdlc/reviews/issue-#<N>/iterate-<#>.json``.
+"""The per-review iterate ledger, ``.sdlc/reviews/issue-#<N>/review-<#>/iterate.json``.
 
 One file per review number, not per issue: one issue directory can hold
 several reviews, and each round's origins are relative to its own review's
@@ -182,8 +182,8 @@ def ledger_path(issue_number: int, review: int, root: Path | None = None) -> Pat
 
 
 def ledger_file(directory: Path, review: int) -> Path:
-    """Return the ledger of review ``review`` in the review directory ``directory``."""
-    return directory / f"iterate-{review}.json"
+    """Return the ledger of review ``review`` in the target directory ``directory``."""
+    return pr_state.review_dir(directory, review) / "iterate.json"
 
 
 def load(path: Path) -> dict | None:

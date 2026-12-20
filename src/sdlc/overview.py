@@ -1,8 +1,8 @@
 """The findings overview: a review's rounds rendered as one self-contained HTML page.
 
-`sdlc_review_overview` writes ``overview-<#>.html`` beside a review's
+`sdlc_review_overview` writes ``review-<#>/overview.html`` beside a review's
 rounds. The page is drawn deterministically from the review's iterate ledger
-(``iterate-<#>.json``) or, where no iterate run wrote one, from a ledger
+(``review-<#>/iterate.json``) or, where no iterate run wrote one, from a ledger
 derived from the round documents (`derive`); no round document is modified.
 The views, their boundaries and the sanitizing that makes the page shareable
 are described by each function here and by AGENTS.md's **The findings
@@ -407,7 +407,7 @@ def write(
     """Render review ``review`` under ``directory``; return the paths written, the round lines and two notes.
 
     ``top`` is the repository top, resolved once by the caller. Writes
-    ``overview-<#>.html``, and ``findings-overlay-<#>.json`` when the
+    ``review-<#>/overview.html``, and ``review-<#>/findings-overlay.json`` when the
     knowledge graph is current for the latest round's head; otherwise the
     overlay note says why no overlay was written, and an overlay an earlier
     render left is removed, since it names the findings of an earlier round.
@@ -441,16 +441,17 @@ def write(
     notices += redacted
     page = render(shown, findings=payload, layers=layers, notes=redacted)
     written = []
-    path = directory / f"overview-{review}.html"
-    dispatch_record.write_text(path, page, prefix=f".overview-{review}.", suffix=".html.tmp")
+    folder = pr_state.review_dir(directory, review)
+    path = folder / "overview.html"
+    dispatch_record.write_text(path, page, prefix=".overview.", suffix=".html.tmp")
     written.append(path)
     note = ""
-    overlay_path = directory / f"findings-overlay-{review}.json"
+    overlay_path = folder / "findings-overlay.json"
     if built is not None:
         dispatch_record.write_text(
             overlay_path,
             json.dumps(built, indent=1) + "\n",
-            prefix=f".findings-overlay-{review}.",
+            prefix=".findings-overlay.",
             suffix=".json.tmp",
         )
         written.append(overlay_path)
@@ -911,7 +912,7 @@ def _load(directory: Path, issue_number: int, review: int, repo: Path) -> dict:
         if not derived["rounds"]:
             raise ValueError(f"review {review} has no round under {directory.as_posix()}")
         unreadable = path.exists() and (recorded is None or (rounds and not isinstance(rounds, list)))
-        return {**derived, "source": "documents"} | ({"unreadable_ledger": path.name} if unreadable else {})
+        return {**derived, "source": "documents"} | ({"unreadable_ledger": path.relative_to(directory).as_posix()} if unreadable else {})
     view = copy.deepcopy(recorded)
     view["source"] = "ledger"
     by_name = {Path(r["document"]).name: r for r in derived["rounds"]}

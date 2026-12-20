@@ -25,6 +25,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from sdlc import pr_state
+
 INVENTORY = '''"""A tiny in-memory inventory."""
 
 
@@ -150,7 +152,7 @@ def build(root: Path) -> None:
 
 
 def seed(root: Path) -> Path:
-    path = root / ".sdlc" / "reviews" / "inventory" / "review-1.md"
+    path = pr_state.round_path(root / ".sdlc" / "reviews" / "inventory", 1, 1)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(SEEDED)
     return path

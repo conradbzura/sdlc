@@ -22,7 +22,7 @@ from spikes.iterate_orchestrator import fixture, prompts
 from .helpers import write_state
 
 SPIKE = prompts.HERE
-_DOCUMENT = ".sdlc/reviews/issue-#1/review-1.2.md"
+_DOCUMENT = ".sdlc/reviews/issue-#1/review-1/round-2.md"
 
 
 @pytest.fixture
@@ -313,7 +313,7 @@ def test_orchestrator_should_raise_when_the_round_document_has_no_review_number(
     """Test a document name `iteration_of` does not read fails loudly.
 
     Given:
-        A recorded round whose document is not named `review-<#>[.<k>].md`.
+        A recorded round whose document is not a `review-<#>/round-<k>.md` path.
     When:
         orchestrator is called.
     Then:

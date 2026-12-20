@@ -1,4 +1,4 @@
-"""``findings-overlay-<#>.json``: a review's open findings laid over the knowledge graph.
+"""``review-<#>/findings-overlay.json``: a review's open findings laid over the knowledge graph.
 
 The overlay follows Understand-Anything's ``diff-overlay.json`` pattern: it
 names graph nodes and never edits the graph. Per node and per layer it holds

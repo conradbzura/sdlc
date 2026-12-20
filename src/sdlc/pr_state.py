@@ -340,7 +340,7 @@ class ReviewFindings:
     # every existing constructor keeps working.
     orphaned_ids: list[str] = field(default_factory=list)
     # Which round of review `iteration` this document is. Round 1 is
-    # `review-<N>.md`; each re-review writes `review-<N>.<k>.md` beside it
+    # `review-<N>/round-1.md`; each re-review writes `round-<k>.md` beside it
     # rather than rewriting the last one, so the round is a fact about the
     # FILE and is read from its name, never from the pass line inside it.
     round: int = 1
@@ -365,7 +365,7 @@ class ReviewFindings:
         The header carries the document's actual path (``self.path``), the
         issue number, and iteration so the agent can re-read the document.
         The path is emitted verbatim rather than reconstructed, so a paths-mode
-        ``<slug>/review-<#>.md`` document renders correctly (in the
+        ``<slug>/review-<#>/round-<k>.md`` document renders correctly (in the
         issue-keyed case ``self.path`` already equals that reconstruction).
         Findings are emitted blocking first, then advisory, then
         incidental — the order in which a consumer spends attention,
@@ -691,41 +691,122 @@ def reviews_dir(issue_number: int) -> Path:
     return dispatch_record.REVIEWS_ROOT / f"issue-#{issue_number}"
 
 
+MIGRATE_COMMAND = "uv run python -m sdlc.migrate"
+
+# One spelling per number: no leading zero and no round 0, so two names can
+# never claim the same review or round.
+_REVIEW_DIR = re.compile(r"review-([1-9]\d*)")
+_ROUND_NAME = re.compile(r"round-([1-9]\d*)\.md")
+# A flat round artifact: round 1 has only the unnumbered spelling, and
+# neither the review number nor a later round's has a leading zero.
+_FLAT_ROUND = re.compile(r"review-([1-9]\d*)(?:\.([2-9]|[1-9]\d+))?(\.meta\.json|\.md)")
+
+
+class FlatLayout(ValueError):
+    """A target directory still holds reviews in the flat layout.
+
+    Every artifact of review ``<N>`` lives under ``review-<N>/``; a directory
+    holding a flat ``review-<N>.md`` predates that layout and is read by
+    nothing until it is migrated. ``paths`` are the flat round documents found.
+    """
+
+    def __init__(self, directory: Path, paths: list[Path]) -> None:
+        names = ", ".join(path.name for path in paths[:5])
+        more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+        super().__init__(
+            f"{directory} holds reviews in the flat layout ({names}{more}); "
+            f"every review now lives in its own review-<#>/ directory. Run "
+            f"`{MIGRATE_COMMAND}` from the repository top to migrate them."
+        )
+        self.directory = directory
+        self.paths = paths
+
+
+def flat_round(name: str) -> tuple[int, int, str] | None:
+    """Return the review, round and suffix of a flat-layout round file ``name``, or ``None``.
+
+    ``review-<N>.md`` is round 1 of review ``<N>`` and ``review-<N>.<k>.md`` its
+    round ``<k>``, each with its ``.meta.json`` beside it; the suffix is
+    ``.md`` or ``.meta.json``. Only the unnumbered spelling is round 1, and a
+    review or round number has no leading zero and no review is numbered 0,
+    so ``review-<N>.1.md``, ``review-<N>.02.md``, ``review-04.md`` and
+    ``review-0.md`` are not round files.
+    """
+    match = _FLAT_ROUND.fullmatch(name)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2) or 1), match.group(3)
+
+
+def flat_reviews(directory: Path) -> list[Path]:
+    """Return the flat-layout round documents (``review-<N>[.<k>].md``) in ``directory``.
+
+    These are exactly the round documents the migration moves, so a directory
+    the migration has cleared holds none.
+    """
+    if not Path(directory).is_dir():
+        return []
+    return sorted(
+        path for path in Path(directory).iterdir()
+        if path.is_file() and (flat := flat_round(path.name)) is not None and flat[2] == ".md"
+    )
+
+
+def require_nested(directory: Path | None) -> None:
+    """Raise `FlatLayout` when ``directory`` still holds a flat-layout review."""
+    if directory is None:
+        return
+    flat = flat_reviews(directory)
+    if flat:
+        raise FlatLayout(Path(directory), flat)
+
+
+def review_dir(directory: Path, iteration: int) -> Path:
+    """Return the directory holding every artifact of review ``iteration``."""
+    return Path(directory) / f"review-{iteration}"
+
+
 def iterations(
     issue_number: int, directory: Path | None = None
 ) -> list[int]:
-    """Return the sorted iteration numbers present for the review directory.
+    """Return the sorted review numbers present in the target directory.
 
-    Globs ``review-*.md`` in the review directory and parses the trailing
-    integer from each filename. When ``directory`` is given, that explicit
-    directory is scanned; otherwise the issue-keyed ``reviews_dir`` applies.
-    Returns an empty list when the directory is absent or holds no parseable
-    ``review-<int>.md`` or ``review-<int>.<round>.md`` file.
+    A review is a ``review-<N>/`` directory holding ``round-1.md``. When
+    ``directory`` is given, that explicit directory is scanned; otherwise the
+    issue-keyed ``reviews_dir`` applies. A ``review-<N>/`` whose round 1 was
+    never written — an interrupted round that created the directory, or one
+    holding only a dispatch record — is not a review and consumes no number.
+    Returns an empty list when the directory is absent or holds none.
     """
     if directory is None:
         directory = reviews_dir(issue_number)
     if not directory.is_dir():
         return []
-    # A later round, `review-<N>.<k>.md`, belongs to review `<N>` and is not a
-    # review of its own, so it contributes `<N>` and nothing else.
-    found = {iteration_of(path) for path in directory.glob("review-*.md")}
-    return sorted(i for i in found if i is not None)
+    found = []
+    for path in directory.iterdir():
+        match = _REVIEW_DIR.fullmatch(path.name)
+        if match and (path / "round-1.md").is_file():
+            found.append(int(match.group(1)))
+    return sorted(found)
 
 
 def iteration_of(path: str | Path) -> int | None:
-    """Return the review a round document's filename belongs to, or ``None``.
+    """Return the review a round document belongs to, or ``None``.
 
-    ``review-<N>.md`` and ``review-<N>.<k>.md`` both belong to review
-    ``<N>``; any other name is not a review round document.
+    ``review-<N>/round-<k>.md`` belongs to review ``<N>``; any other path is
+    not a review round document.
     """
-    match = re.fullmatch(r"review-(\d+)(?:\.\d+)?\.md", Path(path).name)
-    return int(match.group(1)) if match else None
+    path = Path(path)
+    review = _REVIEW_DIR.fullmatch(path.parent.name)
+    if review is None or _ROUND_NAME.fullmatch(path.name) is None:
+        return None
+    return int(review.group(1))
 
 
 def _latest_iteration(
     issue_number: int, directory: Path | None = None
 ) -> int | None:
-    """Return the highest iteration for the review directory, or ``None``."""
+    """Return the highest review number under the target directory, or ``None``."""
     found = iterations(issue_number, directory)
     return found[-1] if found else None
 
@@ -746,15 +827,15 @@ def _next_iteration(
 
 def _round_of(path: str | Path) -> int:
     """Return the round a review document's filename names, defaulting to 1."""
-    match = re.fullmatch(r"review-\d+\.(\d+)", Path(path).stem)
+    match = _ROUND_NAME.fullmatch(Path(path).name)
     return int(match.group(1)) if match else 1
 
 
 def metadata_path(document: str | Path) -> str:
     """Return the reviewed-state metadata path that sits beside a round ``document``.
 
-    ``review-<N>.md`` records its state in ``review-<N>.meta.json`` and
-    ``review-<N>.<k>.md`` in ``review-<N>.<k>.meta.json``.
+    ``review-<N>/round-<k>.md`` records its state in
+    ``review-<N>/round-<k>.meta.json``.
     """
     return f"{str(document).removesuffix('.md')}.meta.json"
 
@@ -779,30 +860,28 @@ def write_metadata(path: str | Path, metadata: dict) -> None:
 def round_path(directory: Path, iteration: int, round: int) -> Path:
     """Return the document path for ``round`` of review ``iteration``.
 
-    Round 1 is ``review-<N>.md`` — the name every document had before rounds
-    were separate files, so a document written then is read as round 1 with no
-    migration. Every later round is ``review-<N>.<k>.md``.
+    Every round of review ``<N>`` is ``review-<N>/round-<k>.md``, round 1
+    included.
     """
     if round < 1:
         raise ValueError(f"review round must be 1 or greater, got {round}")
-    name = f"review-{iteration}.md" if round == 1 else f"review-{iteration}.{round}.md"
-    return directory / name
+    return review_dir(directory, iteration) / f"round-{round}.md"
 
 
 def rounds(directory: Path, iteration: int) -> list[int]:
     """Return the sorted rounds present on disk for review ``iteration``.
 
-    ``review-<N>.1.md`` is deliberately not a round: round 1 has exactly one
-    name, so two files can never both claim it.
+    A round is a ``round-<k>.md`` in ``review-<N>/``. ``round-0.md`` and a
+    zero-padded name such as ``round-02.md`` are not rounds: each round has
+    exactly one name, so two files can never both claim it.
     """
-    if not directory.is_dir():
+    folder = review_dir(directory, iteration)
+    if not folder.is_dir():
         return []
     found: list[int] = []
-    if (directory / f"review-{iteration}.md").is_file():
-        found.append(1)
-    for path in directory.glob(f"review-{iteration}.*.md"):
-        match = re.fullmatch(rf"review-{iteration}\.(\d+)", path.stem)
-        if match and int(match.group(1)) >= 2:
+    for path in folder.iterdir():
+        match = _ROUND_NAME.fullmatch(path.name)
+        if match and path.is_file():
             found.append(int(match.group(1)))
     return sorted(found)
 
@@ -1877,17 +1956,17 @@ def load_review_findings(
 ) -> ReviewFindings:
     """Load and parse a local review document.
 
-    When ``directory`` is given, ``review-*.md`` is globbed and resolved under
-    that explicit directory (the slug-aware paths-mode and PR-mode location the
-    server supplies); when ``None``, behavior is exactly as the issue-keyed
-    ``reviews_dir(issue_number)`` location. With ``iteration=None`` the latest
-    review is loaded; with an explicit integer, that review. Either way the
-    document returned is the review's LATEST ROUND — ``review-<N>.<k>.md`` for
-    the highest ``k`` on disk, or ``review-<N>.md`` when no later round exists. Raises ``ValueError`` with a clear
-    message naming the actual directory when it is absent, holds no
-    ``review-*.md``, or the requested explicit iteration's file does not exist,
-    or `dispatch_record.UnsealedRound` (a ``ValueError``) for a phased round
-    its header does not seal.
+    When ``directory`` is given, its ``review-<N>/`` directories are resolved
+    (the slug-aware paths-mode and PR-mode location the server supplies); when
+    ``None``, the issue-keyed ``reviews_dir(issue_number)`` location applies.
+    With ``iteration=None`` the latest review is loaded; with an explicit
+    integer, that review. Either way the document returned is the review's
+    LATEST ROUND — ``review-<N>/round-<k>.md`` for the highest ``k`` on disk.
+    Raises ``ValueError`` with a clear message naming the actual directory
+    when it is absent, holds no review, or the requested explicit iteration
+    does not exist; `FlatLayout` (a ``ValueError``) when the directory still
+    holds a flat-layout review; or `dispatch_record.UnsealedRound` (a
+    ``ValueError``) for a phased round its header does not seal.
     """
     if directory is None:
         directory = reviews_dir(issue_number)
@@ -1896,13 +1975,13 @@ def load_review_findings(
             f"No review documents found: directory {directory} does not "
             "exist. Run sdlc_review on the target first."
         )
+    require_nested(directory)
     if iteration is None:
         latest = _latest_iteration(issue_number, directory)
         if latest is None:
             raise ValueError(
                 f"No review documents found: {directory} contains no "
-                "review-<iteration>.md file. Run sdlc_review on the target "
-                "first."
+                "review-<#>/round-1.md. Run sdlc_review on the target first."
             )
         iteration = latest
     latest = latest_round(directory, iteration)
@@ -1965,7 +2044,7 @@ def _render_github_findings_as_document(
         "",
         # The three header lines below are load-bearing for everything a
         # re-review does with this file, and it IS a first-class
-        # `review-<iteration>.md` that `sdlc_review --verify <iteration>` will
+        # round 1 of a review that `sdlc_review --verify <#>` will
         # seed from. Without the pass line step 2 cannot read `<k>` and step
         # 10(c) has nothing to bump; without `Retired ids` the
         # `max(retired ∪ open) + 1` rule has only half its input; without a
@@ -2069,7 +2148,8 @@ def convert_pr_review_to_document(
     writes it, then parses it back and returns the result.
 
     Raises ``ValueError`` when ``pr_url`` is not a GitHub PR URL, or when the
-    PR has no closing issue (there is no issue directory to write under).
+    PR has no closing issue (there is no issue directory to write under), and
+    `FlatLayout` when the issue directory still holds a flat-layout review.
     """
     match = _PR_URL.search(pr_url)
     if match is None:
@@ -2093,8 +2173,9 @@ def convert_pr_review_to_document(
         issue_number, iteration, pr_url, threads, body_findings
     )
     directory = reviews_dir(issue_number)
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"review-{iteration}.md"
+    require_nested(directory)
+    path = round_path(directory, iteration, 1)
+    path.parent.mkdir(parents=True, exist_ok=True)
     # The path is the next unused one, so a round abandoned after its
     # dispatch may still claim it; the converted document is not that round.
     dispatch_record.release(path, by="conversion")
@@ -2336,10 +2417,12 @@ def _try_local_review(
 
     Returns ``None`` (rather than raising) when the directory or the requested
     iteration is absent, so callers can fall through to a ``gh``-based path.
+    Raises `FlatLayout` when the directory still holds a flat-layout review.
     """
     directory = reviews_dir(issue_number)
     if not directory.is_dir():
         return None
+    require_nested(directory)
     if iteration is None:
         latest = _latest_iteration(issue_number)
         if latest is None:

@@ -592,7 +592,7 @@ async def test_sdlc_review_consolidate_should_carry_the_confirmation_answers_int
 # Attribution, reverts, churn and the ledger
 # ---------------------------------------------------------------------------
 
-LEDGER = Path(".sdlc/reviews/issue-#40/iterate-1.json")
+LEDGER = Path(".sdlc/reviews/issue-#40/review-1/iterate.json")
 
 # Exit 1 when the defect holds: src/app.py returns 99.
 _ARTIFACT = "if grep -q 'return 99' src/app.py; then exit 1; fi"
@@ -613,9 +613,9 @@ def _write_attributed_round(root, round, *findings, head=None):
     """Write round ``round`` of review 1 for issue #40 and its metadata; return its relative path."""
     blocking = "".join(_finding_md(f[0], **f[1]) for f in findings if f[0].startswith("B"))
     advisory = "".join(_finding_md(f[0], **f[1]) for f in findings if f[0].startswith("A"))
-    directory = root / ".sdlc/reviews/issue-#40"
+    directory = root / ".sdlc/reviews/issue-#40/review-1"
     directory.mkdir(parents=True, exist_ok=True)
-    name = "review-1.md" if round == 1 else f"review-1.{round}.md"
+    name = f"round-{round}.md"
     (directory / name).write_text(
         "# Review\n\nComposition: `2` reviewer(s) per role across role(s) `general-purpose`.\n\n"
         f"## Tier 1 — Blocking\n\n{blocking}## Tier 2 — Advisory\n\n{advisory}"
@@ -664,7 +664,7 @@ async def test_sdlc_iterate_round_should_write_the_reviews_ledger(git_repo):
     When:
         sdlc_iterate_round records round 1.
     Then:
-        iterate-1.json should exist, stamped, with round 1 as its baseline.
+        review-1/iterate.json should exist, stamped, with round 1 as its baseline.
     """
     # Arrange
     await sdlc_iterate_gate(40, approved_files=["src/**"])
@@ -694,7 +694,7 @@ async def test_sdlc_iterate_round_should_write_the_rounds_models_into_the_ledger
     When:
         sdlc_iterate_round records it.
     Then:
-        iterate-1.json should record round 1's reviewers sonnet, the
+        review-1/iterate.json should record round 1's reviewers sonnet, the
         consolidator opus from the gate, no remediator, a note that with no
         recorded session the reviewers were not checked, and the gate's
         model settings.

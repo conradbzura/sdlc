@@ -1,8 +1,8 @@
 """Archived review chains, and the iterate ledger derived from them.
 
-A chain is one review's round documents in order: ``review-<#>.md``,
-``review-<#>.2.md``, … under ``.sdlc/reviews/issue-#<N>/``. The spike feeds a
-chain to the real `sdlc.ledger.build` through a minimal run state, so the
+A chain is one review's round documents in order: ``round-1.md``,
+``round-2.md``, … under ``.sdlc/reviews/issue-#<N>/review-<#>/``. The spike
+feeds a chain to the real `sdlc.ledger.build` through a minimal run state, so the
 ledger it renders is the one an iterate run would write, then adds what the
 overview needs and the ledger does not hold (see `build_ledger`).
 """
@@ -154,7 +154,7 @@ def build_ledger(chain: Chain, repo: Path, natures: dict[str, str] | None = None
     * ``stated_residues``: the residue pairs the round document states.
 
     Document paths are written relative to the repository, as
-    ``.sdlc/reviews/issue-#<N>/<name>``.
+    ``.sdlc/reviews/issue-#<N>/review-<#>/<name>``.
     """
     natures = natures or {}
     state = {
@@ -243,7 +243,7 @@ def _relativise(built: dict, chain: Chain) -> None:
         if document is None:
             return None
         path = Path(document)
-        return f".sdlc/reviews/issue-#{chain.issue}/{path.name}"
+        return f".sdlc/reviews/issue-#{chain.issue}/{path.parent.name}/{path.name}"
 
     built["baseline"]["document"] = rel(built["baseline"]["document"])
     for record in built["rounds"]:

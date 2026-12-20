@@ -3,7 +3,7 @@ name: implement-continue
 description: >
   Continue an in-progress GitHub PR that has no local review document yet.
   Invoked by the `sdlc_implement` MCP endpoint when a PR is in scope and no
-  `.sdlc/reviews/issue-#<N>/review-<iteration>.md` exists for its closing
+  `.sdlc/reviews/issue-#<N>/review-<#>/round-<k>.md` exists for its closing
   issue. Checks out the PR branch, identifies remaining work against the
   linked issue, and enters planning phase to design the next slice of
   execution.

@@ -53,7 +53,7 @@ def test_seeded_should_parse_as_a_review_document_with_two_blocking_and_one_advi
         general-purpose role.
     """
     # Arrange
-    path = tmp_path / "review-1.md"
+    path = tmp_path / "round-1.md"
     path.write_text(fixture.SEEDED)
 
     # Act

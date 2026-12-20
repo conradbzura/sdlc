@@ -26,19 +26,23 @@ from pathlib import Path
 
 from sdlc.server import mcp
 
-from spikes.iterate_orchestrator.release import Refused, Registry
+from spikes.iterate_orchestrator.release import Refused, Registry, is_round_document
 
 
 def _registry(document: str) -> Registry:
-    """Return the registry for a round document directly under a review directory of the cwd.
+    """Return the registry for a round document of a review of the cwd.
 
-    `_locate` finds a round by globbing ``.sdlc/reviews/*/dispatch/<token>``
-    from the working directory, so a document anywhere else would register a
-    round no later call can find: it is refused here instead.
+    `_locate` finds a round by globbing
+    ``.sdlc/reviews/*/review-*/dispatch/<token>`` from the working directory,
+    so a document anywhere else would register a round no later call can
+    find: it is refused here instead.
     """
     path = Path(document)
-    if path.resolve().parent.parent != Path(".sdlc/reviews").resolve():
-        raise Refused(f"Refused (document): {document} is not under .sdlc/reviews/<review>/ of the working directory")
+    if not is_round_document(path):
+        raise Refused(
+            f"Refused (document): {document} is not a round document "
+            ".sdlc/reviews/<target>/review-<#>/round-<k>.md of the working directory"
+        )
     return Registry(path.parent)
 
 
@@ -110,7 +114,7 @@ def main() -> None:
 
 
 def _locate(token: str) -> Registry:
-    for match in Path(".sdlc/reviews").glob(f"*/dispatch/{token}/round.json"):
+    for match in Path(".sdlc/reviews").glob(f"*/review-*/dispatch/{token}/round.json"):
         return Registry(match.parents[2])
     raise Refused(f"Refused (token): no round is registered under {token!r}")
 

@@ -42,7 +42,7 @@ def moved(tmp_path):
         "rounds": [
             {
                 "round": 1,
-                "document": "review-1.md",
+                "document": "review-1/round-1.md",
                 "findings": {
                     "C1": facet("blocking", reference=f"`{_PATH}:7`"),
                     "K1": facet("advisory", reference=f"`{_PATH}:11`"),
@@ -54,7 +54,7 @@ def moved(tmp_path):
             },
             {
                 "round": 2,
-                "document": "review-1.2.md",
+                "document": "review-1/round-2.md",
                 "findings": {
                     "K1": facet("advisory", reference=f"`{_PATH}:11`"),
                     "N": facet("advisory", inflow="unrecorded", reference=f"`{_PATH}:13`"),

@@ -1,7 +1,7 @@
 """The round token and dispatch record a phased review round is keyed on.
 
 `sdlc_review` mints a token for every round that has a write target and
-writes ``<review dir>/dispatch/<token>/round.json`` before returning phase 1.
+writes ``<target dir>/review-<#>/dispatch/<token>/round.json`` before returning phase 1.
 `sdlc_review_register` adds the reviewers to it before any is spawned,
 `sdlc_review_consolidate` refuses a round with none and returns the record,
 and `sdlc_review_finalize` marks the round finalized. The record lives on
@@ -61,7 +61,7 @@ class UnsealedRound(ValueError):
 
 
 def record_path(directory: Path, token: str) -> Path:
-    """Return where the dispatch record for ``token`` lives under a review directory."""
+    """Return where the dispatch record for ``token`` lives under a review's ``review-<N>/`` directory."""
     return Path(directory) / DISPATCH_DIR / token / RECORD_NAME
 
 
@@ -94,10 +94,16 @@ def mint(review_dir: Path, *, at: str, **fields) -> str:
 
 
 def locate(token: str, root: Path = REVIEWS_ROOT) -> Path | None:
-    """Return the record path for ``token`` under any review directory, or ``None``."""
+    """Return the record path for ``token`` under any review, or ``None``.
+
+    A record lives in its own review's directory,
+    ``<target>/review-<N>/dispatch/<token>/round.json``. ``root`` is the
+    reviews root, whose children are the targets, or one target directory.
+    """
     if not isinstance(token, str) or not _TOKEN.fullmatch(token):
         return None
-    hits = sorted(Path(root).glob(f"*/{DISPATCH_DIR}/{token}/{RECORD_NAME}"))
+    tail = f"review-*/{DISPATCH_DIR}/{token}/{RECORD_NAME}"
+    hits = sorted([*Path(root).glob(f"*/{tail}"), *Path(root).glob(tail)])
     return hits[0] if hits else None
 
 

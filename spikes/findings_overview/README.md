@@ -53,7 +53,7 @@ What it shows on these chains:
 
 ## `findings-overlay.json`
 
-One overlay per review, written next to its ledger, for the review's latest round (`overlay.build` produces any round). `build` writes it as `findings-overlay-<review #>.json` beside `iterate-<review #>.json` under `--out/issue-#<N>/`; `findings-overlay.json` names the format. It follows `diff-overlay.json`: it names graph nodes and never edits the graph.
+One overlay per review, written next to its ledger, for the review's latest round (`overlay.build` produces any round). `build` writes it as `findings-overlay.json` beside `iterate.json` under `--out/issue-#<N>/review-<review #>/`, mirroring the review's own directory. It follows `diff-overlay.json`: it names graph nodes and never edits the graph.
 
 ```json
 {
@@ -61,9 +61,9 @@ One overlay per review, written next to its ledger, for the review's latest roun
   "kind": "findings-overlay",
   "generatedAt": "<ISO timestamp>",
   "graphCommit": "<sha the graph was built at>",
-  "ledger": ".sdlc/reviews/issue-#<N>/iterate-<#>.json",
+  "ledger": ".sdlc/reviews/issue-#<N>/review-<#>/iterate.json",
   "round": 2,
-  "document": ".sdlc/reviews/issue-#<N>/review-<#>.2.md",
+  "document": ".sdlc/reviews/issue-#<N>/review-<#>/round-2.md",
   "nodes": { "function:src/sdlc/attribution.py:subsystems_of": [{ "id": "B8", "tier": "blocking", "nature": "docs-drift" }] },
   "layers": { "layer:docs": { "findings": ["A17", "A21", "A27"], "tiers": { "advisory": 3 } } },
   "unanchored": [],
@@ -158,7 +158,7 @@ To draw these views from the ledger alone, the spike had to add four things the 
 
 - The overview spans rounds, but a review document is one round and is never modified once written. An appendix would either be stale in every earlier round or re-rendered into each new one.
 - The review document is the largest artifact in the pipeline. Its outline is injected into `--verify` and `implement --review`, and this page is 270 KB for eight chains. An appendix would cost every consumer and serve none of them, since no consumer acts on a chart.
-- The overview is deterministic from the ledger, so it belongs with the deterministic tools. The tool would be `sdlc_review_overview(<target>, review=<#>)`: no LLM step, no gate. It would write `overview-<#>.html` and `findings-overlay-<#>.json` beside `iterate-<#>.json`, and return their paths and a one-line summary per round. The iterate run's final report would print that summary and link the page. For chains with no ledger (manual `--verify` chains, like these), the tool would derive one from the round documents exactly as `chains.build_ledger` does.
+- The overview is deterministic from the ledger, so it belongs with the deterministic tools. The tool would be `sdlc_review_overview(<target>, review=<#>)`: no LLM step, no gate. It would write `overview.html` and `findings-overlay.json` beside `iterate.json` in the review's `review-<#>/` directory, and return their paths and a one-line summary per round. The iterate run's final report would print that summary and link the page. For chains with no ledger (manual `--verify` chains, like these), the tool would derive one from the round documents exactly as `chains.build_ledger` does.
 
 **Dashboard integration: not justified now.**
 
@@ -176,8 +176,8 @@ Filed as #50: the tool, the ledger additions, the residue line and the overlay s
 
 The work the spike handed on, as listed for the follow-up (all but the re-measure shipped in #50):
 
-- **The `sdlc_review_overview` tool and its views.** A deterministic tool that writes `overview-<#>.html` beside the ledger, with the alluvial chart, open findings by origin, the subsystem × nature heatmap, the causal graph, the findings timeline and the optional layer view, deriving a ledger from the round documents when no iterate run wrote one.
+- **The `sdlc_review_overview` tool and its views.** A deterministic tool that writes `review-<#>/overview.html` beside the ledger, with the alluvial chart, open findings by origin, the subsystem × nature heatmap, the causal graph, the findings timeline and the optional layer view, deriving a ledger from the round documents when no iterate run wrote one.
 - **The ledger additions.** Per finding `title` and `reference`; per round `rejected` and `outcomes`; and a schema bump.
 - **The recorded residue relation.** A field for the "raised anew as" relation consolidators now write in prose, kept distinct from an `established` regression.
-- **The overlay, written only beside a current graph.** `findings-overlay-<#>.json` as specified above, with `remediates` paired from `Remediates:` trailers.
+- **The overlay, written only beside a current graph.** `review-<#>/findings-overlay.json` as specified above, with `remediates` paired from `Remediates:` trailers.
 - **The cross-model `nature` re-measure.** Once iterate chains carry consolidator-assigned natures, with a second grader from another model, dropping any category below 80%, running the graders with `--bare` and `--strict-mcp-config` so no user-level context reaches them, measuring `security` and `performance`, measuring how often the displaced-problem check fires now that `correctness` absorbs `contract`, and testing the `correctness` ↔ `docs-drift` boundary: `correctness`'s "breaks what its callers or readers rely on" literally overlaps a docstring or skill that states something false, which `docs-drift`'s tie-breaker settles by a prose-only repair.

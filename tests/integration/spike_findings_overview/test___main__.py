@@ -43,8 +43,8 @@ def test_build_should_write_the_ledger_overlay_hints_and_overview_for_each_multi
     cli.main(["build", "--reviews", str(reviews), "--repo", str(repo), "--out", str(out)])
 
     # Assert
-    ledger = json.loads((out / "issue-#40/iterate-1.json").read_text())
-    overlay = json.loads((out / "issue-#40/findings-overlay-1.json").read_text())
+    ledger = json.loads((out / "issue-#40/review-1/iterate.json").read_text())
+    overlay = json.loads((out / "issue-#40/review-1/findings-overlay.json").read_text())
     evaluation = json.loads((out / "hint-evaluation.json").read_text())
     page = (out / "overview.html").read_text()
     assert [r["round"] for r in ledger["rounds"]] == [1, 2]
@@ -78,7 +78,7 @@ def test_build_should_skip_a_chain_whose_rounds_record_no_head_and_build_the_res
     cli.main(["build", "--reviews", str(reviews), "--repo", str(repo), "--out", str(out)])
 
     # Assert
-    assert (out / "issue-#40/iterate-1.json").exists()
+    assert (out / "issue-#40/review-1/iterate.json").exists()
     assert not (out / "issue-#42").exists()
     assert "skipping chain 42.1: round 1 records no head" in capsys.readouterr().err
     assert "Issue #42" not in (out / "overview.html").read_text()

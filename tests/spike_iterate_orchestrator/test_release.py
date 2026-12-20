@@ -50,7 +50,7 @@ def _dispatch_dir(registry, token):
 
 
 def _ledger_seeded():
-    seeded = SEEDED_RELATIVE.with_name("review-1.2.md")
+    seeded = SEEDED_RELATIVE.with_name("round-2.md")
     seeded.write_text(
         SEEDED_RELATIVE.read_text().replace(
             "## Rejected in earlier passes\n\nnone", "## Rejected in earlier passes\n\n- `B9` — rejected in pass 1: not a defect"
@@ -143,7 +143,7 @@ def test_rejected_ledger_should_return_the_section_body_or_none(tmp_path, ledger
         absent.
     """
     # Arrange
-    document = tmp_path / "review-1.md"
+    document = tmp_path / "round-1.md"
     document.write_text(f"# Review\n\n{ledger}")
 
     # Act
@@ -285,8 +285,9 @@ class TestRegistry:
 
         Given:
             A copy of the seeded document outside `.sdlc/reviews`, a path in
-            the review directory that does not exist, or a copy directly in
-            `.sdlc/reviews`.
+            the review directory that does not exist, or a copy in a
+            `review-1/` directly under `.sdlc/reviews`, with no target
+            directory.
         When:
             register is called with it.
         Then:
@@ -295,9 +296,9 @@ class TestRegistry:
         """
         # Arrange
         seeded = {
-            "outside": root / "elsewhere" / "review-1.md",
-            "missing": SEEDED_RELATIVE.with_name("review-9.md"),
-            "reviews-root": root / ".sdlc" / "reviews" / "review-1.md",
+            "outside": root / "elsewhere" / "review-1" / "round-1.md",
+            "missing": SEEDED_RELATIVE.with_name("round-9.md"),
+            "reviews-root": root / ".sdlc" / "reviews" / "review-1" / "round-1.md",
         }[where]
         if where != "missing":
             seeded.parent.mkdir(parents=True, exist_ok=True)
@@ -828,7 +829,7 @@ class TestRegistry:
         """
         # Arrange
         token = registry.register(
-            ".sdlc/reviews/inventory/review-1.3.md", str(_ledger_seeded()), reviewers(r1=["B1"], r2=["B2"])
+            ".sdlc/reviews/inventory/review-1/round-3.md", str(_ledger_seeded()), reviewers(r1=["B1"], r2=["B2"])
         )
         registry.submit(token, "r1", "none")
 
@@ -851,7 +852,7 @@ class TestRegistry:
         """
         # Arrange
         token = registry.register(
-            ".sdlc/reviews/inventory/review-1.3.md", str(_ledger_seeded()), reviewers(r1=["B1"], r2=["B2"])
+            ".sdlc/reviews/inventory/review-1/round-3.md", str(_ledger_seeded()), reviewers(r1=["B1"], r2=["B2"])
         )
         registry.submit(token, "r2", "none")
 

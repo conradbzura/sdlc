@@ -133,7 +133,7 @@ def test_discover_should_order_chains_by_issue_then_review_and_rounds_by_round(r
     write_chain(reviews, 42, 2, [document()])
     write_chain(reviews, 42, 1, [document()] * 10)
     for k in range(3, 10):
-        (reviews / "issue-#42" / f"review-1.{k}.md").unlink()
+        pr_state.round_path(reviews / "issue-#42", 1, k).unlink()
     write_chain(reviews, 9, 1, [document()])
 
     # Act
@@ -141,7 +141,7 @@ def test_discover_should_order_chains_by_issue_then_review_and_rounds_by_round(r
 
     # Assert
     assert [c.key for c in found] == ["9.1", "42.1", "42.2"]
-    assert [p.name for p in found[1].documents] == ["review-1.md", "review-1.2.md", "review-1.10.md"]
+    assert [p.name for p in found[1].documents] == ["round-1.md", "round-2.md", "round-10.md"]
 
 
 def test_discover_should_ignore_other_directories_and_files(reviews):
@@ -158,8 +158,8 @@ def test_discover_should_ignore_other_directories_and_files(reviews):
     """
     # Arrange
     for name in ("snapshot-1", "issue-#x"):
-        (reviews / name).mkdir()
-        (reviews / name / "review-1.md").write_text(document())
+        pr_state.review_dir(reviews / name, 1).mkdir(parents=True)
+        pr_state.round_path(reviews / name, 1, 1).write_text(document())
     write_chain(reviews, 5, 1, [document()], heads=["a" * 40])
     (reviews / "issue-#5" / "notes.md").write_text("notes")
 
@@ -462,17 +462,17 @@ def test_build_ledger_should_write_repository_relative_document_paths(built):
     When:
         The baseline's and each round's document are read.
     Then:
-        Each should be `.sdlc/reviews/issue-#40/<name>`.
+        Each should be `.sdlc/reviews/issue-#40/review-1/<name>`.
     """
     # Act
     paths = [built["baseline"]["document"], *(r["document"] for r in built["rounds"])]
 
     # Assert
     assert paths == [
-        ".sdlc/reviews/issue-#40/review-1.md",
-        ".sdlc/reviews/issue-#40/review-1.md",
-        ".sdlc/reviews/issue-#40/review-1.2.md",
-        ".sdlc/reviews/issue-#40/review-1.3.md",
+        ".sdlc/reviews/issue-#40/review-1/round-1.md",
+        ".sdlc/reviews/issue-#40/review-1/round-1.md",
+        ".sdlc/reviews/issue-#40/review-1/round-2.md",
+        ".sdlc/reviews/issue-#40/review-1/round-3.md",
     ]
 
 

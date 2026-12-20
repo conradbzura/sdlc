@@ -338,9 +338,9 @@ class ResidueHit:
         return f"{self.where}: {self.kind} `{self.match}` — {line}"
 
 
-def state_path(issue_number: int, root: Path | None = None) -> Path:
-    """Return the state file of the iterate run for ``issue_number``."""
-    return (root or Path(".")) / STATE_ROOT / f"issue-#{issue_number}" / "state.json"
+def state_path(issue_number: int, state_root: Path = STATE_ROOT) -> Path:
+    """Return the state file of ``issue_number``'s run under the state directory ``state_root``."""
+    return Path(state_root) / f"issue-#{issue_number}" / "state.json"
 
 
 def load(path: Path) -> dict:
@@ -2285,20 +2285,15 @@ def artifact_patterns(state: dict) -> list[str]:
     """Return the regular expressions that match a path to this run's artifacts.
 
     The run's issue directories under ``.sdlc/reviews/`` and
-    ``.sdlc/iterate/``, the ledger of each review it recorded and the file
-    name of each round document. Each holds the run's literal numbers, so a
-    template form (``issue-#<N>``, ``review-<iteration>.md``) never matches.
+    ``.sdlc/iterate/``, and the ``review-<#>/`` directory of each review it
+    recorded, which holds every artifact of that review. Each holds the run's
+    literal numbers, so a template form (``issue-#<N>``, ``review-<#>/``)
+    never matches.
     """
     patterns = [
         rf"\.sdlc/(?:reviews|iterate)/issue-#{state['issue']}(?!\d)",
     ]
-    names: list[str] = []
-    for summary in state["rounds"]:
-        name = PurePath(summary["document"]).name
-        if name not in names:
-            names.append(name)
-    patterns += [rf"(?<![\w.-])iterate-{n}\.json" for n in reviews_of(state)]
-    patterns += [rf"(?<![\w.-]){re.escape(name)}" for name in names]
+    patterns += [rf"(?<![\w.-])review-{n}/" for n in reviews_of(state)]
     return patterns
 
 
